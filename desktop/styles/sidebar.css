@@ -1,119 +1,138 @@
 
-/* ---------- sidebar ---------- */
-/* The aside carries no horizontal padding of its own: each row (header,
-   sections, footer) owns its inset, so the scrolling sessions list can
-   run its scrollbar at the sidebar's true edge instead of trapping it
-   inside a shared padding box. */
-aside {
-  /* How far in from the aside's edges the sessions list and the footer sit.
-     The header keeps its own, wider inset for the icon buttons. */
-  --sidebar-inset: 12px;
+/* Keep insets on children so the session scrollbar reaches the sidebar edge.
+   The child selector keeps other `aside`s, such as the conversation
+   overview, from taking the sidebar's look and its `--sidebar-edge` anchor. */
+.app > aside {
+  --sidebar-content-inset: 8px;
+  anchor-name: --sidebar-edge;
   display: grid;
-  grid-template-rows: auto minmax(0, 1fr) auto;
-  gap: 14px;
+  grid-template-rows: auto auto minmax(0, 1fr) auto;
+  gap: 0;
   min-width: 0;
   min-height: 0;
   overflow: hidden;
-  padding-bottom: 14px;
-  border-right: 1px solid var(--color-separator);
+  border-right: 1px solid var(--color-seam);
   background: var(--color-bg-surface);
   color: var(--color-text-secondary);
-  /* The width-resize grab strip on the right edge positions against the
-     aside itself. */
   position: relative;
   visibility: visible;
   transition: visibility 0s linear;
 }
 
-/* Drag-to-resize handle on the sidebar's right edge. A thin strip floated
-   above the seam with a col-resize cursor; it tints on hover and while
-   dragging. Wired imperatively by frontend/sidebar_resize.mbt; the narrow
-   layout hides it with the other resize handles. */
+/* Fixed anchoring lets the hit area straddle the edge without being clipped
+   by the sidebar's overflow. */
 .sidebar-resize-handle {
-  position: absolute;
-  top: 0;
-  bottom: 0;
-  right: 0;
+  position: fixed;
+  position-anchor: --sidebar-edge;
+  top: anchor(top);
+  bottom: anchor(bottom);
+  left: anchor(right);
+  transform: translateX(-50%);
   width: var(--resize-handle-width);
   z-index: 3;
   cursor: col-resize;
 }
-.sidebar-resize-handle:hover,
-html.is-resizing .sidebar-resize-handle {
-  background: var(--color-accent-soft);
+
+/* The fixed history controls and sidebar toggle share the shell header.
+   Its leading edge stays clear for them and the native controls; the
+   Chat/Work switch takes the trailing edge. */
+.sidebar-header {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  height: var(--topbar-height);
+  padding-inline: var(--sidebar-toggle-reserved-width) var(--sidebar-header-inset);
 }
 
-/* The fixed shell toggle needs a header even without native titlebar controls. */
-.sidebar-header {
-  height: var(--topbar-height);
-  border-bottom: 1px solid var(--color-separator);
+.sidebar-mode {
+  /* Keep the switch's padding and gap out of the native window drag region. */
+  -webkit-app-region: no-drag;
+  display: flex;
+  gap: var(--titlebar-control-gap);
+  box-sizing: border-box;
+  height: var(--sidebar-mode-height);
+  padding: var(--sidebar-mode-padding);
+  border-radius: var(--radius-control);
+  background: var(--color-bg-subtle);
+}
+.sidebar-mode-option {
+  --icon-size: var(--titlebar-icon-size);
+  display: grid;
+  place-items: center;
+  flex: none;
+  width: var(--titlebar-control-size);
+  height: var(--titlebar-control-size);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-text-muted);
+  cursor: pointer;
+}
+.sidebar-mode-option:hover {
+  color: var(--color-text-primary);
+}
+.sidebar-mode-option.active {
+  background: var(--color-bg-surface);
+  color: var(--color-text-primary);
+  box-shadow: 0 0 0 1px var(--color-seam);
+}
+.sidebar-mode-option:focus-visible {
+  outline: 2px solid var(--color-focus-ring);
+  outline-offset: 2px;
 }
 
 .sidebar-main {
   display: grid;
-  /* One scroll lane holds every peer section. Independent folds keep a long
-     source manageable without turning Codex and OpenSeek into nested panes. */
   align-content: start;
   min-width: 0;
   min-height: 0;
   overflow-y: auto;
   overflow-x: hidden;
-  /* The scroll box spans to the sidebar's edge, and the rows inside it stop
-     `--sidebar-inset` short of it however the platform draws its scrollbar. A
-     classic bar (Windows, Linux) fills the stable gutter and holds the rows
-     off the edge on its own; an overlay bar (macOS) floats above the content
-     and reserves nothing, so there the whole inset has to be real padding.
-     `--scrollbar-lane` is the measured width of the gutter the bar claims. */
-  padding-top: 0;
-  padding-right: max(0px, var(--sidebar-inset) - var(--scrollbar-lane));
+  border-top: 1px solid var(--color-border);
+  padding-top: var(--space-3);
+  padding-bottom: 0.8em;
+  padding-right: max(0px, var(--sidebar-content-inset) - var(--scrollbar-lane));
   scrollbar-gutter: stable;
 }
-.sidebar-section {
+.sidebar-main[data-auto-hide-scrollbar]:not([data-scrolling]) {
+  scrollbar-color: transparent transparent;
+}
+@media (prefers-reduced-motion: no-preference) {
+  .sidebar-main[data-auto-hide-scrollbar]:not([data-scrolling]) {
+    transition: scrollbar-color 250ms ease-out;
+  }
+}
+.sidebar-list,
+.sidebar-section-entries,
+.sidebar-conversation-list,
+.sidebar-disclosure {
   display: grid;
-  gap: 4px;
+  row-gap: var(--sidebar-conversation-gap);
   min-width: 0;
-  /* The outer scroll lane owns the right inset — its gutter and padding add
-     up to `--sidebar-inset` between them. Keep only the matching left inset
-     here so nested sections do not double the empty space on the right. */
-  padding: 0 0 0 var(--sidebar-inset);
+}
+.sidebar-list {
+  --sidebar-conversation-gap: calc(1em / 3);
+  /* The scroll container already accounts for the right inset. */
+  padding-left: var(--sidebar-content-inset);
+}
+.sidebar-work-list {
+  --sidebar-section-entry-gap: var(--space-6);
+}
+.sidebar-section-entries {
+  row-gap: var(--sidebar-section-entry-gap, var(--sidebar-conversation-gap));
+  overflow: clip;
 }
 
-.sidebar-heading {
-  padding: 0 8px;
-  margin-bottom: 4px;
-  color: var(--color-text-muted);
-  font-size: var(--font-size-xs);
-  font-weight: 500;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
-  line-height: 20px;
-}
-
-/* the console's account row in the sidebar footer */
-.console-account {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 8px;
-  color: var(--color-text-secondary);
-  font-size: var(--font-size-sm);
-}
 .console-avatar {
   flex: none;
-  width: 16px;
-  height: 16px;
+  width: var(--icon-size, var(--icon-md));
+  height: var(--icon-size, var(--icon-md));
   border-radius: 50%;
-}
-.console-login {
-  flex: 1 1 auto;
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
 }
 .console-account-action {
   flex: none;
-  padding: 2px 6px;
+  padding: var(--space-1) var(--space-3);
   border: none;
   background: none;
   color: var(--color-text-muted);
@@ -127,82 +146,94 @@ html.is-resizing .sidebar-resize-handle {
   opacity: 0.5;
   cursor: default;
 }
-.console-notice {
-  padding: 2px 8px 6px;
-  color: var(--color-warning);
-  font-size: var(--font-size-xs);
-}
 
 .conversation-row {
+  --row-bg: var(--color-bg-surface);
+  position: relative;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-3);
   min-width: 0;
-  min-height: 32px;
-  padding: 0 8px;
-  border-radius: var(--radius-sm);
-  color: var(--color-text-secondary);
+  min-height: 2em;
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-control);
+  color: var(--color-text-primary);
   font-size: var(--font-size-md);
   cursor: pointer;
 }
+.sidebar-conversation {
+  min-width: 0;
+}
+.sidebar-conversation > .conversation-row {
+  /* Keep row DOM and state while the browser skips off-screen content.
+     These single-line rows reserve their normal minimum height. */
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 2em;
+}
+.sidebar-context-trigger {
+  display: flex;
+  align-self: stretch;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.conversation-content {
+  display: flex;
+  align-items: center;
+  align-self: stretch;
+  flex: 1 1 auto;
+  gap: var(--space-2);
+  min-width: 0;
+}
+.conversation-content > .sidebar-label,
 .conversation-row > .sidebar-label {
   flex: 1 1 auto;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.conversation-rename-editor {
-  flex: 1 1 auto;
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  min-width: 0;
-  flex-wrap: wrap;
+.conversation-row > .sidebar-notice {
+  white-space: normal;
+  overflow-wrap: anywhere;
+  user-select: text;
 }
-.conversation-rename-editor > .conversation-rename {
-  flex: 1 1 auto;
-  min-width: 0;
-  padding: 2px 4px;
-  border: 1px solid var(--color-accent-border);
-  border-radius: var(--radius-sm);
-  outline: none;
-  background: var(--color-bg-primary);
-  color: var(--color-text-primary);
-  font: inherit;
-}
-.conversation-rename-action {
-  flex: 0 0 auto;
-  padding: 2px 4px;
+.conversation-open {
+  padding: 0;
   border: 0;
-  border-radius: var(--radius-sm);
   background: transparent;
-  color: var(--color-accent-strong);
+  color: inherit;
   font: inherit;
-  font-size: var(--font-size-xs);
+  text-align: start;
   cursor: pointer;
 }
-.conversation-rename-action:hover:not(:disabled) {
-  background: var(--color-accent-soft);
+.conversation-open:focus-visible {
+  outline: 2px solid var(--color-focus-ring);
+  outline-offset: 2px;
+  border-radius: var(--radius-control);
 }
-.conversation-rename-action:disabled {
-  color: var(--color-text-muted);
-  cursor: default;
-  opacity: 0.6;
+/* The title edited in place: the field takes the title's own box and type,
+   so the text does not move when editing starts. */
+.conversation-row.renaming {
+  cursor: text;
 }
-.conversation-rename-error {
-  flex: 0 0 100%;
-  color: var(--color-danger);
-  font-size: var(--font-size-xs);
-  line-height: var(--line-height-tight);
+.conversation-rename-input {
+  align-self: stretch;
+  margin: var(--space-1) 0;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  color: var(--color-text-primary);
+  font: inherit;
+  outline: 1px solid var(--color-accent-border);
+  outline-offset: 2px;
 }
-
 .conversation-row:hover {
-  background: var(--color-bg-subtle);
+  --row-bg: var(--color-bg-subtle);
+  background: var(--row-bg);
 }
 
 .conversation-row.active {
-  background: var(--color-accent-soft);
-  color: var(--color-accent-strong);
+  --row-bg: var(--color-conversation-selected);
+  background: var(--row-bg);
 }
 
 .conversation-row.load-failed {
@@ -213,7 +244,7 @@ html.is-resizing .sidebar-resize-handle {
   width: 12px;
   height: 12px;
   border: 2px solid var(--color-border);
-  border-top-color: var(--color-accent-strong);
+  border-top-color: var(--color-accent);
   border-radius: 50%;
   animation: conversation-load-spin 0.8s linear infinite;
 }
@@ -232,7 +263,7 @@ html.is-resizing .sidebar-resize-handle {
   display: flex;
   align-items: center;
   justify-content: center;
-  gap: 10px;
+  gap: var(--space-5);
   min-height: 100%;
   color: var(--color-text-secondary);
 }
@@ -250,27 +281,25 @@ html.is-resizing .sidebar-resize-handle {
   cursor: default;
 }
 
-/* Hover-revealed archive control on a durable row. Kept in layout
-   (visibility, not display) so the label doesn't shift as it appears. */
+/* Hover-revealed row action button. Kept in layout on workspace rows so their
+   controls stay aligned; conversation rows overlay `.row-actions` instead. */
 .row-archive {
   --icon-size: var(--icon-md);
   flex: 0 0 auto;
   display: grid;
   place-items: center;
-  width: 20px;
-  height: 20px;
+  width: 1.5rem;
+  height: 1.5rem;
   padding: 0;
   border: 0;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-control);
   background: transparent;
   color: var(--color-text-muted);
   font-size: var(--font-size-sm);
   line-height: var(--line-height-tight);
   cursor: pointer;
+  pointer-events: auto;
   visibility: hidden;
-}
-.conversation-row:hover .row-archive {
-  visibility: visible;
 }
 .row-archive:hover {
   background: var(--color-hover-subtle);
@@ -288,116 +317,167 @@ html.is-resizing .sidebar-resize-handle {
   background: var(--color-danger-soft);
   color: var(--color-danger);
 }
-/* A conversation row's trailing slot: two right-aligned groups — what the
-   row is (status glyphs) and what can be done to it (buttons) — stacked in
-   one grid cell. The cell takes the width of the wider group, so hovering
-   swaps one for the other without nudging the title, and a row with no
-   glyphs and no actions renders no slot at all (no reserved gutter). */
+/* Status icons stay in flow when present so titles never overlap them; when
+   idle, `.row-trailing` drops out of flex layout so titles use the full row
+   width and `.row-actions` overlays the trailing edge on hover or focus. */
 .row-trailing {
   flex: 0 0 auto;
-  display: grid;
+  display: flex;
   align-items: center;
-  justify-items: end;
+  gap: var(--space-3);
 }
-.row-trailing > * {
-  grid-area: 1 / 1;
+.row-trailing:has(> .row-status:empty) {
+  display: contents;
 }
+/* Collapse empty trailing slots at rest so idle rows use the full width for
+   their titles instead of reserving space for hidden hover actions. */
+.conversation-row:not(:hover):not(:focus-within):not(
+    :has(.row-menu-button[aria-expanded="true"])
+  )
+  .row-trailing:not(:has(.row-status > *)) {
+  display: none;
+}
+
+.sidebar-run-status {
+  --icon-size: var(--icon-md);
+  flex: 0 0 auto;
+  display: grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+}
+.sidebar-run-status.running { color: var(--color-text-secondary); }
+.sidebar-run-status.running .icon {
+  animation: spinRunDot 0.9s linear infinite;
+}
+.sidebar-run-status.needs-input { color: var(--color-warning); }
+.sidebar-run-status.completed { color: var(--color-text-secondary); }
+.sidebar-run-status.failed { color: var(--color-danger); }
+
+/* Compact PR status indicator placed inside `.row-status` so it stays in flow
+   at rest without overlapping titles and cleanly yields to the hover-overlaid
+   `.row-actions` menu. */
+.row-pr-status {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-1);
+  line-height: var(--line-height-tight);
+}
+.row-pr-icon {
+  --icon-size: var(--icon-md);
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  color: var(--color-text-muted);
+}
+.row-pr-icon.open {
+  color: var(--color-success);
+}
+.row-pr-icon.draft {
+  color: var(--color-warning);
+}
+.row-pr-icon.merged {
+  color: var(--color-pr-merged);
+}
+.row-pr-icon.closed {
+  color: var(--color-danger);
+}
+.row-pr-icon.unknown {
+  color: var(--color-text-muted);
+}
+.row-pr-count {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
+  line-height: var(--line-height-tight);
+}
+
 .row-status,
 .row-actions {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: var(--space-3);
 }
-/* Both groups stay in layout (visibility, not display) so the cell keeps
-   one width across the swap. An open menu keeps its trigger visible while
-   the pointer moves into the floating surface. */
-.conversation-row:hover .row-trailing:has(.row-actions) .row-status {
+.row-status:empty {
+  display: none;
+}
+.row-actions {
+  pointer-events: none;
   visibility: hidden;
 }
-.conversation-row.loading .row-trailing {
-  display: flex;
-  gap: 6px;
+.conversation-row:not(.loading) .row-actions {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-end: 0;
+  padding-inline: 1rem var(--space-2);
+  border-radius: 0 var(--radius-control) var(--radius-control) 0;
+  background: linear-gradient(
+    to right,
+    transparent,
+    var(--row-bg) 1rem
+  );
 }
-.conversation-row.loading:hover .row-trailing:has(.row-actions) .row-status {
-  visibility: visible;
-}
+/* Reveal actions on hover, focus, or while the overflow menu is open; swap out
+   the status icon except while loading so the spinner stays beside the menu. */
+.conversation-row:is(:hover, :focus-within, :has(.row-menu-button[aria-expanded="true"])) {
+  & .row-actions,
+  & .row-archive {
+    visibility: visible;
+  }
 
-/* Section headings disclose their hierarchy. A section-owned creation action
-   is a labeled row beneath its heading, not another ambiguous plus in chrome. */
-.section-heading {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  margin-bottom: 0;
-  border-radius: var(--radius-sm);
+  &:not(.loading) .row-trailing:has(.row-actions) .row-status {
+    visibility: hidden;
+  }
 }
-.section-heading:not(:first-child) {
-  margin-top: 14px;
-}
-.section-heading > .sidebar-label {
-  flex: 1 1 auto;
-}
-/* Every peer conversation section uses the same heading disclosure. */
-.section-heading.collapsible {
-  cursor: pointer;
-  user-select: none;
-}
-.section-heading.collapsible > .sidebar-label::after {
-  content: " ▾";
-}
-.section-heading.collapsible.collapsed > .sidebar-label::after {
-  content: " ▸";
-}
-.section-primary-action {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  width: 100%;
-  min-height: 34px;
-  margin: 0 0 4px;
-  padding: 0 8px;
-  border: 1px dashed var(--color-border);
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--color-text-secondary);
-  font: inherit;
-  font-size: var(--font-size-sm);
-  text-align: left;
-  cursor: pointer;
-}
-.section-primary-action:hover:not(:disabled) {
-  border-color: var(--color-accent-border);
-  background: var(--color-accent-soft);
+.row-menu-button[aria-expanded="true"] {
   color: var(--color-text-primary);
 }
-.section-primary-action:focus-visible {
-  outline: 2px solid var(--color-focus-ring);
-  outline-offset: -2px;
+
+.sidebar-disclosure {
+  transition: row-gap var(--disclosure-duration) ease;
 }
-.section-primary-action:disabled {
-  cursor: default;
-  opacity: 0.5;
+.sidebar-disclosure.is-collapsed {
+  row-gap: 0;
+}
+.sidebar-disclosure-content {
+  interpolate-size: allow-keywords;
+  block-size: auto;
+  overflow: clip;
+  transition: block-size var(--disclosure-duration) ease;
+}
+.sidebar-disclosure-content[aria-hidden="true"] {
+  block-size: 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .sidebar-disclosure,
+  .sidebar-disclosure-content {
+    transition: none;
+  }
 }
 
-/* An attached workspace: a folder row whose main disclosure button folds its
-   conversations. The hover controls remain separate siblings, so opening the
-   action menu or starting a chat cannot also toggle the project. */
 .workspace-row {
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-4);
   min-width: 0;
-  min-height: 32px;
-  padding: 0 8px;
-  border-radius: var(--radius-sm);
-  color: var(--color-text-secondary);
-  font-size: var(--font-size-md);
+  min-height: 1.75rem;
+  padding: 0 var(--space-4);
+  border-radius: var(--radius-control);
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+}
+.workspace-content {
+  display: flex;
+  align-self: stretch;
+  flex: 1 1 auto;
+  min-width: 0;
 }
 .workspace-disclosure {
   flex: 1 1 auto;
   display: flex;
   align-items: center;
-  gap: 8px;
+  gap: var(--space-3);
   min-width: 0;
   align-self: stretch;
   padding: 0;
@@ -408,28 +488,50 @@ html.is-resizing .sidebar-resize-handle {
   text-align: left;
   cursor: pointer;
 }
+.workspace-disclosure:hover {
+  color: var(--color-text-secondary);
+}
 .workspace-disclosure > .sidebar-label {
-  flex: 1 1 auto;
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
+  font-weight: 500;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.workspace-disclosure > .sidebar-icon {
-  color: var(--color-text-muted);
+.workspace-row.active .workspace-disclosure > .sidebar-label {
+  font-weight: 600;
+}
+.workspace-chevron {
+  --icon-size: var(--icon-sm);
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: inherit;
+  transition: transform var(--disclosure-duration) ease;
+}
+.workspace-chevron svg {
+  stroke: currentColor;
+  stroke-width: 0.35;
+  stroke-linejoin: round;
+}
+.workspace-disclosure[aria-expanded="false"] > .workspace-chevron {
+  transform: rotate(-90deg);
+}
+@media (prefers-reduced-motion: reduce) {
+  .workspace-chevron {
+    transition: none;
+  }
 }
 .workspace-disclosure:focus-visible,
 .project-show-more:focus-visible {
   outline: 2px solid var(--color-focus-ring);
   outline-offset: -2px;
-  border-radius: var(--radius-sm);
-}
-.workspace-row:hover {
-  background: var(--color-bg-subtle);
+  border-radius: var(--radius-control);
 }
 .workspace-row.active {
-  background: var(--color-bg-subtle);
-  color: var(--color-text-primary);
-  font-weight: 500;
+  color: var(--color-text-secondary);
 }
 .workspace-row:hover .row-archive {
   visibility: visible;
@@ -439,75 +541,19 @@ html.is-resizing .sidebar-resize-handle {
    pointer moves into the floating surface. */
 .workspace-menu-button[aria-expanded="true"] {
   visibility: visible;
-}
-.workspace-menu-button[aria-expanded="true"] {
   background: var(--color-hover-subtle);
   color: var(--color-text-primary);
 }
-/* Worktree affordances: the sidebar row's branch glyph and the composer's
-   launch-mode chip. The archive-discard confirmation reuses the shared
-   modal styles. */
-/* The row's worktree glyph, shown when the registry mapping (or the local
-   binding) names one; the name it stands for is in the row's own tooltip,
-   which stays reachable when hover swaps this glyph out. Display only — the
-   environment lives and dies with its conversation. A fixed slot, so the
-   title keeps the rest of the row no matter how long the name is. */
-.worktree-mark {
-  --icon-size: var(--icon-sm);
-  flex: 0 0 auto;
-  display: grid;
-  place-items: center;
-  width: 20px;
-  height: 20px;
-  color: var(--color-text-muted);
-}
-/* The composer's launch-mode chip: Local ⇄ Worktree while the conversation
-   can still choose; fixed to the worktree's name once bound. */
-.composer-worktree {
-  --icon-size: var(--icon-sm);
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
-  margin: 0;
-  padding: 1px 8px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-pill);
+.project-show-more {
+  width: 100%;
+  min-height: 2em;
+  padding: 0 var(--space-4);
+  border: 0;
+  border-radius: var(--radius-control);
   background: transparent;
   color: var(--color-text-muted);
   font: inherit;
   font-size: var(--font-size-xs);
-  line-height: var(--line-height-normal);
-  white-space: nowrap;
-}
-button.composer-worktree {
-  cursor: pointer;
-}
-button.composer-worktree:hover {
-  border-color: var(--color-accent-border);
-  color: var(--color-text-primary);
-}
-.composer-worktree.on {
-  border-color: var(--color-accent-border);
-  background: var(--color-accent-soft);
-  color: var(--color-accent-strong);
-}
-
-/* A conversation nested under its workspace row: the twisty cell and the row
-   gap make up the rest of the indent, landing the title under its
-   workspace's. */
-.conversation-row.nested {
-  padding-left: 16px;
-}
-.project-show-more {
-  width: 100%;
-  min-height: 28px;
-  padding: 0 8px 0 36px;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--color-text-muted);
-  font: inherit;
-  font-size: var(--font-size-md);
   text-align: left;
   cursor: pointer;
 }
@@ -523,215 +569,61 @@ button.composer-worktree:hover {
   background: transparent;
 }
 
-/* A sub-run in flight, docked above the composer: what is running, how far it
-   has gotten, and what it is doing right now. It is status, not content — no
-   durable event describes a child's progress — so it sits with the composer's
-   other live run state rather than in the scroller. Quiet by default, with a
-   pulsing dot so a stalled child still reads as attached rather than as a
-   frozen line. The dock collapses to nothing when no child is running. */
-.subrun-dock {
+#project-picker-dialog {
+  --dialog-max-height: min(40rem, calc(100dvh - 2rem));
+  height: var(--dialog-max-height);
+}
+#project-picker-dialog[open] {
+  grid-template-rows: auto minmax(0, 1fr) auto;
+  grid-template-areas:
+    "header close"
+    "body body"
+    "footer footer";
+}
+#project-picker-dialog .picker-content {
   display: flex;
   flex-direction: column;
-}
-.subrun-dock:empty {
-  display: none;
-}
-.subrun-lane {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  min-width: 0;
-  padding: 4px 2px;
-  color: var(--color-text-muted);
-  font-size: var(--font-size-sm);
-}
-.subrun-mark {
-  flex: 0 0 auto;
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: var(--color-text-secondary);
-  animation: lane-pulse 1.6s ease-in-out infinite;
-}
-/* `lane-pulse` is defined in base.css — shared with the composer's running
-   row. */
-.subrun-name {
-  flex: 0 0 auto;
-  color: var(--color-text-secondary);
-  font-weight: 600;
-}
-.subrun-detail {
-  display: flex;
-  align-items: baseline;
-  gap: 8px;
-  min-width: 0;
-}
-.subrun-step {
-  flex: 0 0 auto;
-}
-.subrun-activity {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-}
-
-/* Every conversation row leads with the twisty cell — a button when the
-   conversation folded sub-run transcripts under it, an empty box otherwise,
-   so titles line up either way. The chevron points down when open and right
-   when closed. */
-.row-twisty {
-  --icon-size: var(--icon-sm);
-  flex: 0 0 14px;
-  display: grid;
-  place-items: center;
-  width: 14px;
-  height: 14px;
   padding: 0;
-  border: 0;
-  border-radius: 3px;
-  background: transparent;
-  color: var(--color-text-muted);
-  cursor: pointer;
 }
-.row-twisty .icon {
-  transform: rotate(-90deg);
-  transition: transform 0.12s ease;
-}
-.row-twisty.expanded .icon {
-  transform: none;
-}
-button.row-twisty:hover {
-  background: var(--color-hover-subtle);
-  color: var(--color-text-primary);
-}
-.row-twisty.spacer {
-  cursor: inherit;
-}
-
-/* A sub-run transcript under the conversation that launched it: a step
-   further in than its parent, and quieter — it is that turn's evidence, not
-   a conversation of its own. */
-.conversation-row.subrun {
-  padding-left: 28px;
-  color: var(--color-text-muted);
-}
-.conversation-row.subrun.nested {
-  padding-left: 36px;
-}
-.conversation-row.subrun.active {
-  color: var(--color-accent-strong);
-}
-
-/* The host-backed project picker: a compact native-dialog treatment around
-   the location bar, directory browser, and inline folder creation. */
-.picker-backdrop {
-  background: color-mix(
-    in srgb,
-    var(--color-text-primary) 20%,
-    transparent
-  );
-  backdrop-filter: blur(7px) saturate(0.9);
-}
-.modal.picker-modal {
-  display: flex;
-  flex-direction: column;
-  width: min(680px, calc(100vw - 48px));
-  height: min(560px, calc(100vh - 48px));
-  padding: 0;
-  overflow: hidden;
-  border-radius: var(--radius-lg);
-  box-shadow: 0 24px 80px -24px rgba(20, 23, 26, 0.42),
-    0 8px 28px -12px rgba(20, 23, 26, 0.28);
-}
-.picker-header {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  min-height: 62px;
-  padding: 10px 14px 10px 16px;
-  border-bottom: 1px solid var(--color-border-subtle);
-  background: color-mix(
-    in srgb,
-    var(--color-bg-surface) 94%,
-    var(--color-bg-subtle)
-  );
-}
-.picker-header-leading {
-  display: flex;
-  align-items: center;
-  min-width: 0;
-  gap: 11px;
-}
-.picker-header-icon {
-  --icon-size: var(--icon-lg);
-  display: grid;
-  place-items: center;
+#project-picker-dialog .picker-content > :not(.picker-browser) {
   flex: none;
-  width: 34px;
-  height: 34px;
-  border: 1px solid var(--color-accent-border);
-  border-radius: 10px;
-  background: var(--color-accent-soft);
-  color: var(--color-accent-strong);
 }
-.picker-header-copy {
-  min-width: 0;
+.picker-content > :is(.ssh-locations, .picker-location-bar, .picker-browser) {
+  padding-inline: 1rem;
 }
-.picker-header .modal-title {
-  font-size: 15px;
-  font-weight: 650;
-  line-height: 1.3;
+.picker-content > .ssh-locations {
+  padding-block-start: var(--space-5);
+}
+#project-picker-dialog .picker-footer {
+  grid-area: footer;
+  margin: 0 !important;
+  background: transparent !important;
 }
 .picker-subtitle {
-  margin-top: 1px;
   color: var(--color-text-secondary);
   font-size: var(--font-size-xs);
   line-height: 1.35;
 }
-.picker-close {
-  --icon-size: var(--icon-md);
-  display: grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: 0;
-  border-radius: var(--radius-sm);
-  background: transparent;
-  color: var(--color-text-muted);
-  cursor: pointer;
-}
-.picker-close:hover {
-  background: var(--color-hover-subtle);
-  color: var(--color-text-primary);
-}
-.picker-close:focus-visible {
-  outline: 1px solid var(--color-focus-ring);
-  outline-offset: 1px;
-}
 .picker-location-bar {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 9px 12px;
-  border-bottom: 1px solid var(--color-border);
-  background: var(--color-bg-subtle);
+  gap: var(--space-4);
+  padding-block: var(--space-4);
 }
-.picker-crumbs {
-  display: flex;
+.picker-crumbs,
+.picker-path-editor {
   flex: 1 1 auto;
   align-items: center;
   min-width: 0;
-  overflow-x: auto;
-  gap: 1px;
-  min-height: 32px;
-  padding: 2px 5px;
+  min-height: 2.5rem;
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-sm);
-  background: var(--color-bg-surface);
-  box-shadow: 0 1px 2px rgba(20, 23, 26, 0.04);
+  border-radius: var(--radius-control);
+}
+.picker-crumbs {
+  display: flex;
+  overflow-x: auto;
+  gap: var(--space-1);
+  padding: var(--space-1) var(--space-2);
   scrollbar-width: none;
 }
 .picker-crumbs::-webkit-scrollbar {
@@ -739,28 +631,22 @@ button.row-twisty:hover {
 }
 .picker-path-editor {
   display: grid;
-  grid-template-columns: 22px minmax(0, 1fr) 26px;
-  flex: 1 1 auto;
-  align-items: center;
-  min-width: 0;
-  min-height: 32px;
-  padding: 2px 3px 2px 7px;
-  border: 1px solid var(--color-focus-ring);
-  border-radius: var(--radius-sm);
-  background: var(--color-bg-surface);
-  box-shadow: 0 0 0 2px
-    color-mix(in srgb, var(--color-focus-ring) 16%, transparent);
+  grid-template-columns: 22px minmax(0, 1fr) 2rem;
+  padding: var(--space-1) var(--space-2) var(--space-1) var(--space-4);
+}
+.picker-path-editor:focus-within {
+  border-color: var(--color-focus-ring);
 }
 .picker-path-editor-icon {
   --icon-size: var(--icon-sm);
   display: grid;
   place-items: center;
-  color: var(--color-accent-strong);
+  color: var(--color-text-secondary);
 }
 .picker-path-editor input {
   width: 100%;
-  height: 26px;
-  padding: 0 5px;
+  height: 2rem;
+  padding: 0 var(--space-2);
   border: 0;
   background: transparent;
   font-size: var(--font-size-sm);
@@ -769,11 +655,11 @@ button.row-twisty:hover {
   --icon-size: var(--icon-xs);
   display: grid;
   place-items: center;
-  width: 24px;
-  height: 24px;
+  width: 1.75rem;
+  height: 1.75rem;
   padding: 0;
   border: 0;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-control);
   background: transparent;
   color: var(--color-text-muted);
   cursor: pointer;
@@ -782,15 +668,11 @@ button.row-twisty:hover {
   background: var(--color-hover-subtle);
   color: var(--color-text-primary);
 }
-.picker-path-editor-cancel:focus-visible {
-  outline: 1px solid var(--color-focus-ring);
-  outline-offset: 1px;
-}
 .picker-crumb {
   flex: none;
-  padding: 3px 6px;
+  padding: var(--space-2) var(--space-3);
   border: none;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-control);
   background: transparent;
   color: var(--color-text-secondary);
   font: inherit;
@@ -820,41 +702,42 @@ button.row-twisty:hover {
   display: inline-flex;
   flex: none;
   align-items: center;
-  gap: 6px;
-  min-height: 32px;
-  padding: 0 9px;
+  gap: var(--space-3);
+  min-height: 2.5rem;
+  padding: 0 var(--space-4);
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-sm);
-  background: var(--color-bg-surface);
-  box-shadow: 0 1px 2px rgba(20, 23, 26, 0.04);
+  border-radius: var(--radius-control);
   color: var(--color-text-primary);
   font: inherit;
   font-size: var(--font-size-sm);
   cursor: pointer;
 }
 .picker-new-folder:not(:disabled):hover {
-  background: var(--color-bg-canvas);
-  color: var(--color-text-primary);
+  background: var(--color-bg-subtle);
 }
-.picker-new-folder:focus-visible {
-  outline: 1px solid var(--color-focus-ring);
-  outline-offset: 1px;
+.picker-content :is(
+  .project-source-select [data-slot="select-trigger"],
+  .ssh-add-host,
+  .picker-crumb,
+  .picker-path-editor-cancel,
+  .picker-new-folder
+):focus-visible {
+  box-shadow: inset 0 0 0 2px var(--color-focus-ring);
 }
 .picker-browser {
   display: flex;
   flex: 1 1 auto;
   min-height: 0;
-  padding: 12px;
-  background: var(--color-bg-surface);
+  padding-block-end: 1rem;
 }
 .picker-list {
-  flex: 1 1 320px;
+  --picker-folder-icon-width: 20px;
+  flex: 1 1 23rem;
   min-height: 0;
   overflow-y: auto;
+  overscroll-behavior: none;
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-sm);
-  background: var(--color-bg-surface);
-  box-shadow: 0 1px 2px rgba(20, 23, 26, 0.035);
+  border-radius: var(--radius-surface);
 }
 .picker-list-heading {
   position: sticky;
@@ -863,14 +746,12 @@ button.row-twisty:hover {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  min-height: 30px;
-  padding: 0 11px 0 42px;
-  border-bottom: 1px solid var(--color-border);
-  background: color-mix(
-    in srgb,
-    var(--color-bg-subtle) 88%,
-    var(--color-bg-surface)
-  );
+  min-height: 2.25rem;
+  padding-inline:
+    calc(var(--space-5) + var(--picker-folder-icon-width) + var(--space-4))
+    var(--space-5);
+  border-bottom: 1px solid var(--color-divider);
+  background: var(--color-bg-canvas);
   color: var(--color-text-secondary);
   font-size: var(--font-size-xs);
   font-weight: 600;
@@ -880,18 +761,17 @@ button.row-twisty:hover {
   font-weight: var(--font-weight-regular);
 }
 .picker-list-rows {
-  min-height: calc(100% - 30px);
+  min-height: calc(100% - 2.25rem);
 }
 .picker-row {
   --icon-size: var(--icon-md);
   display: flex;
   align-items: center;
-  gap: 9px;
+  gap: var(--space-4);
   width: 100%;
-  min-height: 38px;
-  padding: 0 10px 0 11px;
+  min-height: 2.75rem;
+  padding: 0 var(--space-5);
   border: 0;
-  border-bottom: 1px solid var(--color-border-subtle);
   border-radius: 0;
   background: transparent;
   font: inherit;
@@ -904,25 +784,23 @@ button.row-twisty:hover {
 }
 .picker-row:not(:disabled):hover {
   background: var(--color-bg-subtle);
-  color: var(--color-text-primary);
 }
-.picker-row.selected:not(:disabled),
-.picker-row:not(:disabled):focus-visible {
+.picker-row.selected:not(:disabled) {
   background: var(--color-accent-soft);
-  color: var(--color-text-primary);
-  outline: none;
   box-shadow: inset 0 0 0 1px var(--color-accent-border);
+}
+.picker-row:not(:disabled):focus-visible {
+  box-shadow: inset 0 0 0 2px var(--color-focus-ring);
 }
 .picker-row-icon {
   display: grid;
   place-items: center;
   flex: none;
-  width: 20px;
-  color: var(--color-accent-strong);
+  width: var(--picker-folder-icon-width);
+  color: var(--color-text-secondary);
 }
-.picker-row:not(:disabled):hover .picker-row-icon,
-.picker-row:not(:disabled):focus-visible .picker-row-icon {
-  color: var(--color-accent-strong);
+.picker-row.selected:not(:disabled) .picker-row-icon {
+  color: var(--color-accent);
 }
 .picker-row-name {
   flex: 1 1 auto;
@@ -935,7 +813,7 @@ button.row-twisty:hover {
   display: grid;
   place-items: center;
   flex: none;
-  width: 18px;
+  width: 1.5rem;
   color: var(--color-text-muted);
   opacity: 0;
   transform: rotate(-90deg);
@@ -950,34 +828,29 @@ button.row-twisty:hover {
 .picker-create-row {
   --icon-size: var(--icon-md);
   display: grid;
-  grid-template-columns: 28px minmax(0, 1fr) auto auto;
+  grid-template-columns: var(--picker-folder-icon-width) minmax(0, 1fr) auto auto;
   align-items: center;
-  gap: 8px;
-  min-height: 46px;
-  padding: 5px 8px 5px 11px;
-  border-bottom: 1px solid var(--color-accent-border);
-  background: var(--color-accent-soft);
+  gap: var(--space-4);
+  min-height: 3.5rem;
+  padding: var(--space-2) var(--space-4) var(--space-2) var(--space-5);
 }
 .picker-create-icon {
   display: grid;
   place-items: center;
-  width: 28px;
   height: 28px;
-  color: var(--color-accent-strong);
+  color: var(--color-text-secondary);
 }
 .picker-create-row input {
   width: 100%;
-  height: 34px;
-  padding: 0 9px;
-  background: var(--color-bg-surface);
+  height: 2.5rem;
+  padding: 0 var(--space-4);
 }
 .picker-create-cancel,
 .picker-create-submit {
-  min-height: 32px;
-  padding: 0 9px;
+  min-height: 2.5rem;
+  padding: 0 var(--space-4);
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-sm);
-  background: var(--color-bg-surface);
+  border-radius: var(--radius-control);
   color: var(--color-text-secondary);
   font: inherit;
   font-size: var(--font-size-sm);
@@ -992,15 +865,16 @@ button.row-twisty:hover {
   color: var(--color-text-primary);
 }
 .picker-create-submit:not(:disabled):hover {
-  border-color: var(--color-accent-strong);
-  background: var(--color-accent-strong);
+  border-color: var(--color-accent);
+  background: var(--color-accent);
+  color: var(--color-on-accent);
 }
 .picker-empty {
   display: grid;
   place-items: center;
   align-content: center;
   min-height: 100%;
-  padding: 32px;
+  padding: 2.25rem;
   text-align: center;
 }
 .picker-empty-title {
@@ -1010,42 +884,18 @@ button.row-twisty:hover {
 }
 .picker-empty-detail {
   max-width: 320px;
-  margin-top: 4px;
+  margin-top: var(--space-2);
   color: var(--color-text-secondary);
   font-size: var(--font-size-sm);
   line-height: var(--line-height-normal);
 }
 .picker-footer {
-  display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 16px;
-  min-height: 64px;
-  padding: 8px 12px;
-  border-top: 1px solid var(--color-border);
-  background: var(--color-bg-subtle);
 }
 .picker-current-location {
-  --icon-size: var(--icon-md);
-  display: flex;
-  align-items: center;
-  min-width: 0;
-  gap: 9px;
-}
-.picker-current-icon {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 30px;
-  height: 30px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-sm);
-  background: var(--color-bg-surface);
-  color: var(--color-accent-strong);
-}
-.picker-current-copy {
   display: grid;
   min-width: 0;
+  margin-inline-end: auto;
   line-height: 1.25;
 }
 .picker-current-label {
@@ -1061,26 +911,20 @@ button.row-twisty:hover {
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.picker-footer .modal-actions {
+.picker-actions {
+  display: flex;
   flex: none;
-  margin-top: 0;
+  gap: var(--space-4);
 }
-.picker-footer .modal-actions .button:where(.primary) {
-  box-shadow: 0 1px 2px color-mix(in srgb, var(--color-accent) 30%, transparent);
+.picker-actions .button.secondary {
+  --button-background: transparent;
 }
-.picker-modal input:disabled {
+#project-picker-dialog input:disabled {
   cursor: default;
   opacity: 0.5;
 }
 
 @media (max-width: 600px) {
-  .modal.picker-modal {
-    width: calc(100vw - 24px);
-    height: calc(100vh - 24px);
-  }
-  .picker-header {
-    padding: 9px 12px;
-  }
   .picker-location-bar {
     flex-wrap: wrap;
   }
@@ -1094,10 +938,10 @@ button.row-twisty:hover {
     margin-left: auto;
   }
   .picker-list {
-    flex-basis: min(42vh, 320px);
+    flex-basis: min(42vh, 23rem);
   }
   .picker-create-row {
-    grid-template-columns: 28px minmax(0, 1fr) minmax(0, 1fr);
+    grid-template-columns: var(--picker-folder-icon-width) repeat(2, minmax(0, 1fr));
   }
   .picker-create-row input {
     grid-column: 2 / 4;
@@ -1113,8 +957,8 @@ button.row-twisty:hover {
   .picker-create-submit {
     grid-column: 3;
   }
-  .picker-footer .modal-actions,
-  .picker-footer .modal-actions button {
+  .picker-actions,
+  .picker-actions button {
     flex: 1 1 0;
   }
   .picker-current-location {
@@ -1128,7 +972,7 @@ button.row-twisty:hover {
   place-items: center;
   width: 20px;
   color: var(--color-text-muted);
-  font-size: 14px;
+  font-size: var(--icon-md);
   line-height: var(--line-height-tight);
 }
 
@@ -1140,25 +984,89 @@ button.row-twisty:hover {
 }
 
 .sidebar-footer {
-  display: grid;
-  gap: 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--space-4);
   min-width: 0;
-  padding: 0 var(--sidebar-inset);
+  border-top: 1px solid var(--color-border);
+  padding: var(--sidebar-content-inset);
+}
+
+.sidebar-footer :is([data-slot="dropdown-menu-trigger"], .sidebar-settings) {
+  --rui-control-radius: var(--radius-control-lg);
+}
+
+.sidebar-account-control {
+  --icon-size: var(--icon-md);
+  --account-button-inset: var(--space-4);
+  position: relative;
+  min-width: 0;
+}
+
+.sidebar-account-control [data-slot="dropdown-menu-trigger"] {
+  max-width: 100%;
+  --rui-button-padding-inline-start: calc(
+    var(--account-button-inset) + var(--icon-size) + var(--space-3)
+  );
+  --rui-button-padding-inline-end: var(--account-button-inset);
+
+  & > .sidebar-label {
+    flex: 1;
+    text-align: start;
+  }
+
+  & > .icon {
+    --icon-size: var(--icon-sm);
+  }
+}
+
+.sidebar-account-avatar {
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: calc(1px + var(--account-button-inset));
+  display: grid;
+  place-items: center;
+  pointer-events: none;
+  color: var(--color-text-muted);
+}
+
+.sidebar-settings.active {
+  --rui-button-bg: var(--color-bg-subtle);
+  --rui-button-fg: var(--color-text-primary);
+}
+
+.sidebar-account-menu {
+  --rui-menu-min-width: 14rem;
+  border-color: var(--color-border) !important;
+  padding: var(--space-2) !important;
+  box-shadow: var(--shadow-surface) !important;
+}
+
+.sidebar-account-menu [data-slot="dropdown-menu-label"] {
+  color: var(--color-text-muted);
+}
+
+.sidebar-account-menu [role="menuitem"] {
+  --icon-size: var(--icon-md);
+  gap: var(--space-3) !important;
+  padding: var(--space-2) var(--space-3) !important;
+  white-space: normal !important;
 }
 
 .sidebar-button {
   display: grid;
   grid-template-columns: 20px minmax(0, 1fr);
   align-items: center;
-  gap: 8px;
+  gap: var(--space-4);
   width: 100%;
   min-width: 0;
-  min-height: 34px;
+  min-height: 2em;
   border: 0;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-control);
   background: transparent;
   color: var(--color-text-secondary);
-  padding: 0 8px;
+  padding: 0 var(--space-4);
   text-align: left;
   cursor: pointer;
 
@@ -1171,18 +1079,171 @@ button.row-twisty:hover {
     background: var(--color-bg-subtle);
     color: var(--color-text-primary);
   }
+}
 
-  &:where(.primary) {
-    background: var(--color-accent);
-    color: var(--color-on-accent);
+.sidebar-tools {
+  display: flex;
+  flex-direction: column;
+  gap: calc(1em / 14);
+  min-width: 0;
+  padding: var(--space-3) var(--sidebar-content-inset);
+}
 
-    & .sidebar-icon {
-      color: var(--color-on-accent);
-    }
+/* Hidden lists stay mounted without taking space or exposing focus targets. */
+.sidebar-list[hidden],
+.sidebar-list-tools[hidden] {
+  display: none;
+}
 
-    &:not(:disabled):hover {
-      background: var(--color-accent-strong);
-      color: var(--color-on-accent);
-    }
-  }
+.sidebar-list-tools {
+  display: flex;
+  flex-direction: column;
+  gap: calc(1em / 14);
+  min-width: 0;
+}
+
+.sidebar-search {
+  --icon-size: var(--icon-md);
+  display: grid;
+  grid-template-columns: 20px minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--space-4);
+  min-width: 0;
+  min-height: 2em;
+  padding: 0 var(--space-4);
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
+  color: var(--color-text-secondary);
+}
+.sidebar-search > .icon {
+  justify-self: center;
+  color: var(--color-text-muted);
+}
+.sidebar-search:hover {
+  background: var(--color-bg-subtle);
+  color: var(--color-text-primary);
+}
+.sidebar-tool-button:disabled {
+  cursor: default;
+  opacity: 0.5;
+}
+.sidebar-tool-button:focus-visible {
+  outline: 2px solid var(--color-focus-ring);
+  outline-offset: 2px;
+}
+.sidebar-search input {
+  min-width: 0;
+  width: 100%;
+  padding: 0;
+  border: 0;
+  outline: none;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+.sidebar-search-clear { --icon-size: var(--icon-sm); width: 1.5rem; height: 1.5rem; }
+.conversation-row.search-selected {
+  --row-bg: var(--color-bg-subtle);
+  background: var(--row-bg);
+}
+.conversation-open strong { color: var(--color-text-primary); font-weight: 600; }
+.conversation-row.has-search-excerpt {
+  align-items: flex-start;
+  padding-top: var(--space-1);
+  padding-bottom: var(--space-1);
+}
+.conversation-row.has-search-excerpt .conversation-content {
+  align-items: flex-start;
+}
+.conversation-open-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+.conversation-open-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.conversation-search-excerpt {
+  display: -webkit-box;
+  line-clamp: 2;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs, 0.78rem);
+  line-height: 1.35;
+}
+.conversation-search-excerpt strong {
+  color: var(--color-text-primary);
+  font-weight: 600;
+}
+.conversation-search-role {
+  color: var(--color-text-secondary);
+}
+.sidebar-search-status {
+  cursor: default;
+  min-height: 1.75em;
+  padding-top: var(--space-1);
+  padding-bottom: var(--space-1);
+}
+.sidebar-search-status .sidebar-notice {
+  font-size: var(--font-size-xs, 0.78rem);
+  color: var(--color-text-muted);
+}
+.sidebar-search-status.error .sidebar-notice {
+  color: var(--color-danger-text, var(--color-danger, var(--color-text-primary)));
+}
+
+.workspace-trailing {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-items: center;
+  flex: 0 1 auto;
+  min-width: 3.25rem;
+  max-width: 42%;
+}
+.workspace-host,
+.workspace-actions {
+  grid-area: 1 / 1;
+  justify-self: end;
+}
+.workspace-host {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-4);
+  min-width: 0;
+  max-width: 100%;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
+  font-weight: 400;
+  white-space: nowrap;
+}
+.workspace-host-name {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-host-status {
+  width: 6px;
+  height: 6px;
+  flex-shrink: 0;
+  border-radius: 50%;
+}
+.workspace-host-status.online { background: var(--color-success); }
+.workspace-host-status.offline { background: var(--color-text-muted); }
+.workspace-actions {
+  display: flex;
+  gap: var(--space-2);
+}
+.workspace-row:is(:hover, :focus-within, :has(.workspace-menu-button[aria-expanded="true"])) .workspace-host {
+  visibility: hidden;
+}
+.workspace-row:is(:focus-within, :has(.workspace-menu-button[aria-expanded="true"])) .row-archive {
+  visibility: visible;
 }

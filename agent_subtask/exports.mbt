@@ -5,10 +5,10 @@
 // conflict-resolution and continue halves of the slice lifecycle. Their
 // production caller, the `subtask` tool, was removed in #1320; the worker
 // controller that hosted workflows will reach (a self-provisioning
-// `subrun worker` plus an `integrate` child mode) needs exactly these, and
+// `run --kind worker` plus an `integrate` child mode) needs exactly these, and
 // `lifecycle_test.mbt` exercises them end to end.
 //
-// `git_require`: test seam — agent_workflow's worker tests drive real git
+// `git_require`: test seam — this package's lifecycle tests drive real git
 // through it to set up and inspect repositories.
 
 ///|
@@ -35,56 +35,67 @@ async fn integrate_continue_locked(
 ) -> IntegrateOutcome {
   let entry = reload_entry(geometry.common_git_dir, entry)
   guard geometry.is_integration_target_for(entry) else {
-    return {
+    return refused(
       entry,
-      result: "refused",
-      detail: [
-        "subtask \{entry.name} belongs to a different worktree; continue the integration from the worktree that launched it",
-      ],
-    }
+      "subtask \{entry.name} belongs to a different worktree; continue the integration from the worktree that launched it",
+    )
   }
   guard entry.state is Conflicted && entry.commit_oid is Some(commit_oid) else {
-    return {
-      entry,
-      result: "refused",
-      detail: ["subtask \{entry.name} has no conflicted integration"],
-    }
+    return refused(entry, "subtask \{entry.name} has no conflicted integration")
   }
-  let merge_head = git_run(
-    ["rev-parse", "-q", "--verify", "MERGE_HEAD"],
-    cwd=origin,
-  )
-  guard merge_head.exit_code == 0 && merge_head.output.trim() == commit_oid else {
-    return {
+  guard merge_in_progress_of(origin, commit_oid) else {
+    return refused(
       entry,
-      result: "refused",
-      detail: [
-        "no merge of \{commit_oid} is in progress — the conflicted state is stale",
-      ],
-    }
+      "no merge of \{commit_oid} is in progress — the conflicted state is stale",
+    )
   }
   match entry.origin_head_before {
     Some(before) =>
       match git_require(["rev-parse", "HEAD"], cwd=origin) {
         Ok(head) =>
           if head.trim() != before {
-            return {
-              entry,
-              result: "refused",
-              detail: ["origin HEAD moved during the conflicted window"],
-            }
+            return refused(
+              entry, "origin HEAD moved during the conflicted window",
+            )
           }
-        Err(reason) => return { entry, result: "refused", detail: [reason], }
+        Err(reason) => return refused(entry, reason)
       }
     None => ()
   }
+  // The caller resolves the markers with file tools, which do not stage:
+  // the recorded conflict set is staged here, once no markers remain in it.
+  for path in entry.conflict_paths {
+    let text = @fs.read_text("\{origin}/\{path}") catch {
+      // Deleted, or not text: git decides below.
+      _ => continue
+    }
+    if has_conflict_markers(text) {
+      return refused(
+        entry,
+        "conflict markers remain in \{path}; resolve them first",
+      )
+    }
+  }
+  // Only what is still unmerged: a path already resolved and staged (a
+  // deletion by `git rm` among them) is left as it was.
+  let pending = match git_require(["ls-files", "-u", "-z"], cwd=origin) {
+    Ok(output) => {
+      let unmerged = unmerged_paths(output)
+      entry.conflict_paths.filter(path => unmerged.contains(path))
+    }
+    Err(reason) => return refused(entry, reason)
+  }
+  if !pending.is_empty() {
+    match git_require(["add", "-A", "--", ..pending], cwd=origin) {
+      Ok(_) => ()
+      Err(reason) => return refused(entry, reason)
+    }
+  }
   let unmerged = git_run(["ls-files", "-u", "-z"], cwd=origin)
   if unmerged.exit_code == 0 && unmerged.output != "" {
-    return {
-      entry,
-      result: "refused",
-      detail: ["unresolved conflict entries remain; resolve them all first"],
-    }
+    return refused(
+      entry, "unresolved conflict entries remain; resolve them all first",
+    )
   }
   // The staged resolution may only touch the slice's scope plus the
   // recorded conflict set — a stray `git add -A` must not smuggle
@@ -94,11 +105,7 @@ async fn integrate_continue_locked(
     cwd=origin,
   )
   guard staged.exit_code == 0 else {
-    return {
-      entry,
-      result: "refused",
-      detail: ["git diff --cached failed: \{staged.output.trim()}"],
-    }
+    return refused(entry, "git diff --cached failed: \{staged.output.trim()}")
   }
   let permitted = entry.allowed_paths + entry.conflict_paths
   let strays = scope_violations(
@@ -106,13 +113,10 @@ async fn integrate_continue_locked(
     permitted,
   )
   if !strays.is_empty() {
-    return {
+    return refused(
       entry,
-      result: "refused",
-      detail: [
-        "the staged resolution touches paths outside the slice and its conflict set: \{strays.join(", ")}; unstage them first",
-      ],
-    }
+      "the staged resolution touches paths outside the slice and its conflict set: \{strays.join(", ")}; unstage them first",
+    )
   }
   match
     git_require(
@@ -123,7 +127,7 @@ async fn integrate_continue_locked(
       cwd=origin,
     ) {
     Ok(_) => ()
-    Err(reason) => return { entry, result: "refused", detail: [reason], }
+    Err(reason) => return refused(entry, reason)
   }
   let entry = { ..entry, state: Integrated, }
   let _ = save_entry(geometry.common_git_dir, entry)
@@ -145,35 +149,20 @@ pub async fn integrate_abort(
   defer mutex.release()
   let entry = reload_entry(geometry.common_git_dir, entry)
   guard geometry.is_integration_target_for(entry) else {
-    return {
+    return refused(
       entry,
-      result: "refused",
-      detail: [
-        "subtask \{entry.name} belongs to a different worktree; abort the integration from the worktree that launched it",
-      ],
-    }
+      "subtask \{entry.name} belongs to a different worktree; abort the integration from the worktree that launched it",
+    )
   }
   guard entry.state is Conflicted && entry.commit_oid is Some(commit_oid) else {
-    return {
-      entry,
-      result: "refused",
-      detail: ["subtask \{entry.name} has no conflicted integration"],
-    }
+    return refused(entry, "subtask \{entry.name} has no conflicted integration")
   }
-  let merge_head = git_run(
-    ["rev-parse", "-q", "--verify", "MERGE_HEAD"],
-    cwd=origin,
-  )
-  guard merge_head.exit_code == 0 && merge_head.output.trim() == commit_oid else {
-    return {
-      entry,
-      result: "refused",
-      detail: ["no merge of \{commit_oid} is in progress"],
-    }
+  guard merge_in_progress_of(origin, commit_oid) else {
+    return refused(entry, "no merge of \{commit_oid} is in progress")
   }
   match git_require(["merge", "--abort"], cwd=origin) {
     Ok(_) => ()
-    Err(reason) => return { entry, result: "refused", detail: [reason], }
+    Err(reason) => return refused(entry, reason)
   }
   let entry = { ..entry, state: Committed, }
   let _ = save_entry(geometry.common_git_dir, entry)
@@ -204,7 +193,11 @@ pub async fn resume_running(
   mutex.acquire()
   defer mutex.release()
   let (entries, _) = load_entries(geometry.common_git_dir)
-  guard entries.filter(e => e.name == name && !e.state.is_terminal()).last()
+  // Same last-match rule as `filter(..).last()`, but the reverse walk stops at
+  // the first hit instead of filtering the registry into a throwaway array.
+  guard entries
+    .rev_iter()
+    .find_first(e => e.name == name && !e.state.is_terminal())
     is Some(entry) else {
     return Err("no active subtask named \{name}")
   }
@@ -218,19 +211,13 @@ pub async fn resume_running(
       "subtask \{name} is \{Repr(entry.state)} — only a captured or committed slice with a kept worktree can be continued",
     )
   }
-  guard (@fs.exists(entry.worker_root) catch {
-    error if @async.is_being_cancelled() => raise error
-    _ => false
-  }) else {
+  guard (@fs.exists(entry.worker_root) catch { _ => false }) else {
     return Err(
       "subtask \{name}'s worktree is gone (\{entry.worker_root}); discard it and launch a fresh slice",
     )
   }
   let entry = { ..entry, state: Running, }
-  match save_entry(geometry.common_git_dir, entry) {
-    Ok(_) => Ok(entry)
-    Err(reason) => Err(reason)
-  }
+  save_entry(geometry.common_git_dir, entry).map(_ => entry)
 }
 
 ///|
@@ -238,7 +225,7 @@ pub async fn resume_running(
 pub async fn git_require(
   args : Array[String],
   cwd~ : String,
-  timeout_ms? : Int = 30_000,
+  timeout_ms~ : Int32 = 30_000,
 ) -> Result[String, String] {
   let outcome = git_run(args, cwd~, timeout_ms~)
   if outcome.exit_code == 0 {
@@ -248,4 +235,14 @@ pub async fn git_require(
       "git \{args.join(" ")} failed (exit \{outcome.exit_code}): \{outcome.output}",
     )
   }
+}
+
+///|
+/// Whether `text` still holds a line git opens or closes a conflict with.
+/// The `=======` between the sides is not checked on its own: it is also a
+/// Markdown heading underline.
+fn has_conflict_markers(text : String) -> Bool {
+  text
+  .split("\n")
+  .any(line => line.has_prefix("<<<<<<< ") || line.has_prefix(">>>>>>> "))
 }

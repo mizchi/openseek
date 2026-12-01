@@ -3,15 +3,16 @@
 // Host-compatible `file_search_score` policy used by the search cache.
 
 ///|
-const DefaultMaxRows : Int = 200
+const DefaultMaxRows : Int32 = 200
 
 ///|
 /// One display-ready file match. Keeping the basename beside the path avoids
 /// making each consumer reinvent path-label rules.
+#derive(Eq, Debug)
 pub(all) struct Match {
   path : @pathx.Relative
   name : String
-} derive(Eq, Debug)
+}
 
 ///|
 /// A reusable search over one workspace index. The active file leads, then
@@ -27,19 +28,20 @@ pub fn Search::Search(
   active : @pathx.Relative?,
 ) -> Search {
   let candidates : Array[@pathx.Relative] = []
+  // Cloud palettes rebuild this from a complete index on every keystroke, so
+  // deduplication must stay linear in the index size.
+  let seen : Set[@pathx.Relative] = Set([])
+  let add = path => {
+    if !seen.contains(path) {
+      seen.insert(path)
+      candidates.push(path)
+    }
+  }
   if active is Some(path) && open_files.contains(path) {
-    candidates.push(path)
+    add(path)
   }
-  for path in open_files {
-    if !candidates.contains(path) {
-      candidates.push(path)
-    }
-  }
-  for path in indexed_files {
-    if !candidates.contains(path) {
-      candidates.push(path)
-    }
-  }
+  open_files.each(add)
+  indexed_files.each(add)
   { candidates, }
 }
 
@@ -50,7 +52,7 @@ pub fn Search::Search(
 pub fn Search::rank(
   self : Search,
   query : String,
-  limit? : Int = DefaultMaxRows,
+  limit~ : Int32 = DefaultMaxRows,
 ) -> Array[Match] {
   @file_search_score.rank_paths(
     query,

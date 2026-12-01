@@ -2,14 +2,15 @@
 /// Immutable identity for the token under a definition-link gesture. The
 /// browser target is reduced to model coordinates before entering this
 /// DOM-free package. Every field is part of the freshness contract.
+#derive(Eq, Debug)
 struct DefinitionTargetFingerprint {
-  model_identity : Int
-  model_generation : Int
-  model_version_id : Int
+  model_identity : Int32
+  model_generation : Int32
+  model_version_id : Int32
   position : @base_common.Position
   word_range : @base_common.Range
   word : String
-} derive(Eq, Debug)
+}
 
 ///|
 /// The model position captured by this target.
@@ -30,7 +31,7 @@ pub fn DefinitionTargetFingerprint::word_range(
 ///|
 pub fn DefinitionTargetFingerprint::from_model(
   model : @model.TextModel,
-  model_generation : Int,
+  model_generation : Int32,
   position : @base_common.Position,
   word : @model.WordAtPosition,
 ) -> DefinitionTargetFingerprint {
@@ -56,7 +57,7 @@ pub fn DefinitionTargetFingerprint::from_model(
 pub fn DefinitionTargetFingerprint::is_current(
   self : DefinitionTargetFingerprint,
   model : @model.TextModel,
-  model_generation : Int,
+  model_generation : Int32,
 ) -> Bool {
   self.model_identity == model.identity() &&
   self.model_generation == model_generation &&
@@ -81,10 +82,11 @@ pub fn DefinitionTargetFingerprint::same_word(
 
 ///|
 /// A definition request sequence plus its immutable source target.
+#derive(Eq, Debug)
 pub(all) struct DefinitionRequestStamp {
-  sequence : Int
+  sequence : Int32
   target : DefinitionTargetFingerprint
-} derive(Eq, Debug)
+}
 
 ///|
 /// Stable result normalization. Provider and CLI order is preserved; exact

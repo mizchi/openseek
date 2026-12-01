@@ -2,7 +2,7 @@
 /// Scripted stand-in for goal-check tests: responses come from a queue of
 /// SSE payload lines, bodies are recorded, assertions happen after the run.
 async fn goal_check_test_server(
-  group : @async.TaskGroup[Unit],
+  group : @async.TaskGroup,
   bodies : Array[String],
   responses : Array[String],
   on_request? : async () -> Unit,
@@ -19,8 +19,8 @@ async fn goal_check_test_server(
       conn.send_response(200, "OK", extra_headers={
         "Content-Type": "text/event-stream",
       })
-      conn.write("data: \{responses[bodies.length() - 1]}\n\n")
-      conn.write("data: [DONE]\n\n")
+      conn.text.write("data: \{responses[bodies.length() - 1]}\n\n")
+      conn.text.write("data: [DONE]\n\n")
     },
   )
 }
@@ -30,7 +30,7 @@ async fn goal_check_test_server(
 /// from the queue; the checkpoint summary call — the only non-streaming
 /// request, recognizable by its prompt — gets a plain JSON body.
 async fn goal_ceiling_test_server(
-  group : @async.TaskGroup[Unit],
+  group : @async.TaskGroup,
   bodies : Array[String],
   checkpoint_bodies : Array[String],
   responses : Array[String],
@@ -45,7 +45,7 @@ async fn goal_ceiling_test_server(
         conn.send_response(200, "OK", extra_headers={
           "Content-Type": "application/json",
         })
-        conn.write(
+        conn.text.write(
           "{\"choices\":[{\"message\":{\"role\":\"assistant\",\"content\":\"GOAL-CEILING-SUMMARY\"}}]}",
         )
       } else {
@@ -53,15 +53,15 @@ async fn goal_ceiling_test_server(
         conn.send_response(200, "OK", extra_headers={
           "Content-Type": "text/event-stream",
         })
-        conn.write("data: \{responses[bodies.length() - 1]}\n\n")
-        conn.write("data: [DONE]\n\n")
+        conn.text.write("data: \{responses[bodies.length() - 1]}\n\n")
+        conn.text.write("data: [DONE]\n\n")
       }
     },
   )
 }
 
 ///|
-fn pressured_final_payload(content : String, total_tokens : Int) -> String {
+fn pressured_final_payload(content : String, total_tokens : Int32) -> String {
   "{\"choices\":[{\"delta\":{\"content\":\"\{content}\"}}],\"usage\":{\"prompt_tokens\":\{total_tokens - 1000},\"completion_tokens\":1000,\"total_tokens\":\{total_tokens}}}"
 }
 
@@ -102,7 +102,7 @@ async test "a finish attempt with a standing goal gets one goal check" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session=answered_goal_session("goal-check-final"),
-      task="do the next chunk",
+      content=Content([Text("do the next chunk")]),
       append_item=(session, item) => session.append(item),
       max_steps=3,
       api_url=url,
@@ -120,9 +120,10 @@ async test "a finish attempt with a standing goal gets one goal check" {
       fail("expected finished terminal")
     }
     assert_eq(answer, "premature answer")
+    let prefix = @agent_session.GoalCheckPrefix
     let checks = [
       for event in events if event.item() is Runtime(notice) &&
-      notice.content().has_prefix(@agent_session.GoalCheckPrefix) => notice
+      notice.content().has_prefix(prefix) => notice
     ]
     assert_eq(checks.length(), 1)
     // Both provider responses are preserved as ordinary assistant messages.
@@ -174,7 +175,7 @@ async test "a finish tool call mid-batch closes the batch before the check" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session=answered_goal_session("goal-check-batch"),
-      task="do the next chunk",
+      content=Content([Text("do the next chunk")]),
       append_item=(session, item) => session.append(item),
       max_steps=3,
       api_url=url,
@@ -244,7 +245,7 @@ async test "checkpoint replay provenance distinguishes a same-text follow-up" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session=answered_goal_session("goal-check-replay-provenance"),
-      task="finish carefully",
+      content=Content([Text("finish carefully")]),
       append_item=(session, item) => session.append(item),
       max_steps=3,
       api_url=url,
@@ -295,7 +296,7 @@ async test "a check on the reminder boundary is not buried by a reminder" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session=answered_goal_session("goal-check-boundary"),
-      task="grind through it",
+      content=Content([Text("grind through it")]),
       append_item=(session, item) => session.append(item),
       max_steps=40,
       api_url=url,
@@ -335,7 +336,7 @@ async test "no goal or a cleared goal never triggers the check" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session=cleared,
-      task="just answer",
+      content=Content([Text("just answer")]),
       append_item=(session, item) => session.append(item),
       max_steps=2,
       api_url=url,
@@ -370,7 +371,7 @@ async test "a goal check at the ceiling checkpoints first" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="do the big task",
+      content=Content([Text("do the big task")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
     )
@@ -436,7 +437,7 @@ async test "a pressured goal-met-then-finish batch salvages both" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="wrap it all up",
+      content=Content([Text("wrap it all up")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
       tools~,

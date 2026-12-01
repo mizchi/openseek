@@ -3,6 +3,7 @@
 /// not a terminal: it re-raises out of `run_subrun` (tearing the child down
 /// on the way) so structured concurrency sees it, per the engine-wide rule
 /// that cancellation is never folded into an ordinary failure.
+#derive(Debug, Eq)
 pub enum SubrunTerminal {
   /// The child submitted a valid report before exiting.
   Captured
@@ -19,22 +20,22 @@ pub enum SubrunTerminal {
   /// The child failed: spawn failure, a turn/setup failure it reported, a
   /// garbled report, or an exit with none of the above observed.
   Failed(String)
-} derive(Debug, Eq)
+}
 
 ///|
-/// The outcome of one sub-run: the parsed report when there is one, plus the
-/// cost the child actually spent — observed from the child's own event
-/// stream (`usage` summed, `agent_step` maxed), so it is exact for the
-/// requests the child made.
+/// The outcome of one sub-run: the parsed report when there is one, plus what
+/// the child actually spent — read from the child's own result file
+/// (`usage`, `steps`), so it is exact for the requests the child made.
+#derive(Debug)
 struct SubrunResult[T] {
   value : T?
   terminal : SubrunTerminal
-  steps_used : Int
-  prompt_tokens : Int
-  completion_tokens : Int
-  cost_usd : Double?
-  subrun_id : String
-} derive(Debug)
+  steps_used : Int32
+  prompt_tokens : Int32
+  completion_tokens : Int32
+  unaccounted : String?
+  subrun_id : String?
+}
 
 ///|
 /// The parsed report, when the child submitted one.
@@ -49,40 +50,21 @@ pub fn[T] SubrunResult::terminal(self : SubrunResult[T]) -> SubrunTerminal {
 }
 
 ///|
-/// Model requests the child actually made.
-pub fn[T] SubrunResult::steps_used(self : SubrunResult[T]) -> Int {
-  self.steps_used
-}
-
-///|
-/// The child's own money figure for the run, summed from the `usage.cost_usd`
-/// its event stream reported. `None` means unknown, never free: an engine
-/// that prices nothing leaves it absent.
-pub fn[T] SubrunResult::cost_usd(self : SubrunResult[T]) -> Double? {
-  self.cost_usd
-}
-
-///|
-/// The runner-assigned sub-run id ("sr-N"): the same id the
-/// SubrunStarted/SubrunFinished brackets carried, and — when the child was
-/// launched with a `ChildSession` — the suffix of the child's durable
-/// session id.
-pub fn[T] SubrunResult::subrun_id(self : SubrunResult[T]) -> String {
-  self.subrun_id
-}
-
-///|
 /// Run one sub-run in a DEDICATED CHILD PROCESS and report what happened and
 /// what it cost.
 ///
 /// `command`/`args` name the child — in production the parent's own
-/// executable with `["subrun", <kind>, ...]` (same binary, so the report's
-/// derived JSON codecs cannot drift), in tests any script that speaks the
-/// contract. The runner writes `input` as one JSON line on the child's
-/// stdin and HOLDS THE PIPE OPEN: closing it is the graceful-cancel signal.
-/// It drains the child's stdout, summing `usage` and `agent_step` events
-/// for cost and capturing the final `{"subrun_report": ...}` line, which
-/// `parse_report` turns into the typed value (rejects become `Failed`).
+/// executable running a preset in managed mode, `["run", "--input-format",
+/// "json", "--cancel-on-stdin-eof", "--kind", <kind>, "--result-file",
+/// "{result_file}", ...]` (same binary, so the report's derived JSON codecs
+/// cannot drift), in tests any script that speaks transport 2 of the
+/// workflow child contract. The runner writes the request as one JSON line on
+/// the child's stdin and HOLDS THE PIPE OPEN: closing it is the
+/// graceful-cancel signal. The child's result file decides the outcome and
+/// its cost; its stdout is for humans and is not read. `parse_report` turns
+/// the result's output into the typed value (rejects become `Failed`). A
+/// child with no `ChildSession` is launched with `--no-session`, so it keeps
+/// its transcript in memory rather than starting a session of its own.
 ///
 /// Deadline: after `wall_deadline_ms` the runner closes stdin and gives the
 /// child `cancel_grace_ms` to flush and exit — a report that lands during
@@ -92,7 +74,9 @@ pub fn[T] SubrunResult::subrun_id(self : SubrunResult[T]) -> String {
 /// Lifecycle brackets: the runner emits `SubrunStarted{id, kind, label}`
 /// before anything else and a PAIRED `SubrunFinished{id, status, costs}` on
 /// every exit — success, failure, and cancellation (emitted before the
-/// re-raise) — so a reader never shows a sub-run as running forever. Both
+/// re-raise) — so a reader never shows a sub-run as running forever. (A
+/// durable child whose session cannot be claimed is never launched and gets
+/// no brackets: it is a `Failed` result with no id.) Both
 /// land during the parent's tool call, well before the parent turn's own
 /// terminal event, which the TUI's stale-run guard requires. `label` is
 /// display-bounded here defensively; `emit_event` is a test seam that
@@ -102,50 +86,86 @@ pub async fn[T] run_subrun(
   args~ : Array[String],
   input~ : Json,
   parse_report~ : (Json) -> Result[T, String],
-  wall_deadline_ms~ : Int,
+  wall_deadline_ms~ : Int32,
   kind~ : String,
   label~ : String,
   cwd? : String,
   child_session? : ChildSession,
   extra_env? : Map[String, String],
-  emit_event? : (@protocol.Event) -> Unit = event => @emit.emit(event),
+  emit_event~ : (@protocol.Event) -> Unit = event => @emit.emit(event),
 ) -> SubrunResult[T] {
-  // Bump the process counter past any child ordinal an earlier engine
-  // process already persisted for this parent — monotonic, so it can only
-  // skip ids, never reuse one.
-  if child_session is Some(spec) && subrun_ids.val < spec.first_free - 1 {
-    subrun_ids.val = spec.first_free - 1
-  }
-  let id = next_subrun_id()
-  // The child persists its own transcript under `<parent>-<id>` when the
-  // parent is durable: the id exists only after allocation, so the session
-  // argv is the runner's to append, not the caller's.
-  let args = match child_session {
+  // A durable child gets a session claimed for it (`ChildSession::claim`):
+  // the id exists only after the claim, so the session argv is the runner's
+  // to append, not the caller's. A claim that fails launches nothing, so
+  // there is no child to bracket or to name.
+  let (id, args) = match child_session {
     Some(spec) =>
-      [..args, "--session", "\{spec.parent}-\{id}", "--session-root", spec.root]
-    None => args
+      try spec.claim() catch {
+        error =>
+          return {
+            value: None,
+            terminal: Failed("could not claim a child session: \{error}"),
+            steps_used: 0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            unaccounted: None,
+            subrun_id: None,
+          }
+      } noraise {
+        claimed =>
+          (
+            claimed.subrun_id,
+            [
+              ..args,
+              "--session",
+              claimed.session,
+              "--session-root",
+              spec.root,
+              "--claim",
+              claimed.token,
+            ],
+          )
+      }
+    None =>
+      (
+        "sr-\{reserve_subrun_ordinals(1, first_free=1)}",
+        [..args, "--no-session"],
+      )
   }
   emit_event(
     SubrunStarted(id~, kind~, label=@agent_tool.brief_line(label, limit=72)),
   )
-  let progress = @spawn.ContractProgress()
-  fn finished(status : String) -> Unit {
+  fn finished(
+    status : String,
+    steps : Int32,
+    prompt_tokens : Int32,
+    completion_tokens : Int32,
+    unaccounted : String?,
+  ) -> Unit {
     emit_event(
       SubrunFinished(
         id~,
         status~,
-        steps=progress.steps,
-        prompt_tokens=progress.prompt_tokens,
-        completion_tokens=progress.completion_tokens,
+        steps~,
+        prompt_tokens~,
+        completion_tokens~,
+        unaccounted~,
       ),
     )
   }
   // The spawn/drain/deadline machinery is the SHARED contract
   // implementation in `moonbitlang/workflow/spawn` — one definition for the
   // engine and for every foreign adapter. Cancellation re-raises out of
-  // it after teardown; the errdefer closes the finish bracket first,
-  // with whatever costs the live `progress` observed.
-  errdefer finished("cancelled")
+  // it after teardown; the errdefer closes the finish bracket first. A
+  // result-file child reports its costs only in its result, so a cancelled
+  // one's are unknown.
+  errdefer finished(
+    "cancelled",
+    0,
+    0,
+    0,
+    Some("the sub-run was cancelled before its result was read"),
+  )
   let contract = @spawn.contract_run(
     command~,
     args~,
@@ -155,37 +175,52 @@ pub async fn[T] run_subrun(
     wall_deadline_ms~,
     cwd?,
     extra_env?,
-    progress~,
   )
   // Re-typing the raw report happens HERE, at the layer that knows the
-  // schema: a Captured contract terminal whose report the caller rejects
-  // is a Failed sub-run, never rendered.
-  let (value, terminal) = match contract.terminal {
-    Captured =>
-      match contract.report {
-        Some(report) =>
-          match parse_report(report) {
-            Ok(value) => (Some(value), Captured)
-            Err(problem) =>
-              ((None : T?), Failed("subrun report rejected: \{problem}"))
-          }
-        None => (None, Failed("captured terminal without a report"))
+  // schema: a finished run whose report the caller rejects is a Failed
+  // sub-run, never rendered.
+  let (value, terminal) = match contract.outcome {
+    Finished(value~, ..) =>
+      match parse_report(value) {
+        Ok(value) => (Some(value), Captured)
+        Err(problem) =>
+          ((None : T?), Failed("subrun report rejected: \{problem}"))
       }
-    NoReport => (None, NoReport)
-    MaxSteps => (None, MaxSteps)
-    ContextYield => (None, ContextYield)
-    TimedOut => (None, TimedOut)
-    Failed(reason) => (None, Failed(reason))
+    DidNotFinish(failure~, ..) =>
+      (
+        None,
+        match failure {
+          NoReport => NoReport
+          MaxSteps => MaxSteps
+          ContextYield => ContextYield
+          TimedOut => TimedOut
+          // A contract run never skips: skipping is a replay decision.
+          Skipped => Failed("skipped")
+          Failed(reason) => Failed(reason)
+        },
+      )
   }
-  finished(status_of(terminal))
+  // Every contract run accounts for its attempt, launched or not.
+  let attempt = contract.outcome.attempt()
+  let steps_used = attempt.map(a => a.steps_used).unwrap_or(0)
+  let prompt_tokens = attempt.map(a => a.prompt_tokens).unwrap_or(0)
+  let completion_tokens = attempt.map(a => a.completion_tokens).unwrap_or(0)
+  let unaccounted = attempt.bind(a => a.unaccounted)
+  finished(
+    status_of(terminal),
+    steps_used,
+    prompt_tokens,
+    completion_tokens,
+    unaccounted,
+  )
   {
     value,
     terminal,
-    steps_used: contract.steps_used,
-    prompt_tokens: contract.prompt_tokens,
-    completion_tokens: contract.completion_tokens,
-    cost_usd: contract.cost_usd,
-    subrun_id: id,
+    steps_used,
+    prompt_tokens,
+    completion_tokens,
+    unaccounted,
+    subrun_id: Some(id),
   }
 }
 
@@ -204,7 +239,19 @@ pub async fn[T] run_subrun(
 struct ChildSession {
   root : String
   parent : String
-  first_free : Int
+  first_free : Int32
+}
+
+///|
+/// The session store root the children's sessions live in.
+pub fn ChildSession::root(self : ChildSession) -> String {
+  self.root
+}
+
+///|
+/// The parent session the children belong to.
+pub fn ChildSession::parent(self : ChildSession) -> String {
+  self.parent
 }
 
 ///|
@@ -212,21 +259,67 @@ struct ChildSession {
 pub fn ChildSession::ChildSession(
   root~ : String,
   parent~ : String,
-  first_free? : Int = 1,
+  first_free~ : Int32 = 1,
 ) -> ChildSession {
   { root, parent, first_free, }
 }
 
 ///|
-/// Per-process monotonic sub-run ids: unique within one engine's stream,
-/// which is all the pairing contract needs.
-let subrun_ids : Ref[Int] = { val: 0, }
+/// A child session claimed for one launch.
+pub struct ClaimedChild {
+  /// The sub-run id, `sr-N`.
+  subrun_id : String
+  /// The child's session id, `<parent>-sr-N`.
+  session : String
+  /// What the child presents with `--claim` to accept the session.
+  token : String
+}
 
 ///|
-fn next_subrun_id() -> String {
-  subrun_ids.val += 1
-  "sr-\{subrun_ids.val}"
+/// Claim the next child session of this parent for one launch.
+///
+/// The ordinal comes from the process's ONE counter, the same one a hosted
+/// workflow's block is reserved from, so claims and blocks never overlap in
+/// this process whichever comes first. The claim itself creates the
+/// session's directory exclusively (`SessionStore::claim`), so a sibling
+/// process allocating for the same parent cannot take the same child. On a
+/// taken ordinal the floor is refreshed from the store's listing, past every
+/// child session that exists now, and the claim tries again; the floor
+/// captured when this session started can be far behind a sibling that has
+/// been launching since. Every other failure raises, and the ordinal it
+/// reached stays consumed.
+pub async fn ChildSession::claim(self : ChildSession) -> ClaimedChild {
+  let store = @store.SessionStore(self.root)
+  let mut floor = self.first_free
+  for ;; {
+    let ordinal = reserve_subrun_ordinals(1, first_free=floor)
+    let session = "\{self.parent}-sr-\{ordinal}"
+    match store.claim(SessionId(session)) {
+      Claimed(token~) => return { subrun_id: "sr-\{ordinal}", session, token, }
+      Taken => {
+        let highest = store
+          .list()
+          .iter()
+          .filter_map(id => {
+            match @protocol.split_child_session_id(id.value()) {
+              Some((parent, child)) if parent == self.parent => Some(child)
+              _ => None
+            }
+          })
+          .maximum()
+          .unwrap_or(ordinal)
+        // Past every existing child, and past this ordinal even if the
+        // listing raced its creation.
+        floor = (if highest > ordinal { highest } else { ordinal }) + 1
+      }
+    }
+  }
 }
+
+///|
+/// Per-process monotonic sub-run ids: unique within one engine's stream,
+/// which is all the pairing contract needs.
+let subrun_ids : Ref[Int32] = { val: 0, }
 
 ///|
 /// Reserve `count` consecutive child ordinals from THIS process's counter and
@@ -242,7 +335,7 @@ fn next_subrun_id() -> String {
 /// no earlier engine process persisted for this parent — applied here so a
 /// block reserved right after a resume cannot reuse a persisted id either.
 /// Monotonic: this can skip ordinals, never reuse one.
-fn reserve_subrun_ordinals(count : Int, first_free~ : Int) -> Int {
+fn reserve_subrun_ordinals(count : Int32, first_free~ : Int32) -> Int32 {
   if subrun_ids.val < first_free - 1 {
     subrun_ids.val = first_free - 1
   }
@@ -253,7 +346,7 @@ fn reserve_subrun_ordinals(count : Int, first_free~ : Int) -> Int {
 
 ///|
 /// The wire status vocabulary for a terminal (the "cancelled" status has no
-/// terminal — cancellation re-raises — and is emitted at its catch site).
+/// terminal — cancellation re-raises — and is emitted by its errdefer).
 fn status_of(terminal : SubrunTerminal) -> String {
   match terminal {
     Captured => "captured"
@@ -264,12 +357,3 @@ fn status_of(terminal : SubrunTerminal) -> String {
     Failed(_) => "failed"
   }
 }
-
-///|
-pub extend SubrunResult with Debug::{to_repr}
-
-///|
-pub extend SubrunTerminal with Debug::{to_repr}
-
-///|
-pub extend SubrunTerminal with Eq::{equal, not_equal}

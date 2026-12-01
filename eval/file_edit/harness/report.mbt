@@ -9,36 +9,7 @@ fn EvalReport::to_json(self : EvalReport) -> Json {
     "successes": self.successes,
     "passed": self.passed(),
     "out_dir": self.out_dir,
-    "results": ([ for result in self.results => result.to_json() ] : Json),
-  }
-}
-
-///|
-fn TrialResult::to_json(self : TrialResult) -> Json {
-  {
-    "index": self.index,
-    "case_id": self.case_id,
-    "prompt_label": self.prompt_label,
-    "success": self.success,
-    "reason": self.reason,
-    "workspace": self.workspace,
-    "log_path": self.log_path,
-    "exit_code": self.exit_code,
-    "steps": self.steps,
-    "tool_errors": self.tool_errors,
-    "shell_uses": self.shell_uses,
-    "moon_cmd_uses": self.moon_cmd_uses,
-    "moon_run_e_mentions": self.moon_run_e_mentions,
-    "moon_run_c_mentions": self.moon_run_c_mentions,
-    "moon_check_uses": self.moon_check_uses,
-    "moon_test_uses": self.moon_test_uses,
-    "moon_info_uses": self.moon_info_uses,
-    "moon_fmt_uses": self.moon_fmt_uses,
-    "edit_successes": self.edit_successes,
-    "write_successes": self.write_successes,
-    "validation_passed": self.validation_passed,
-    "marker_present": self.marker_present,
-    "warnings": self.warnings,
+    "results": self.results,
   }
 }
 
@@ -77,9 +48,8 @@ fn EvalReport::as_report(self : EvalReport) -> @report.Report {
       Metric(name="output", value=self.out_dir),
     ],
     metric_columns=[
-      "Steps", "Tool Errors", "Shell Uses", "Moon Cmd", "Run -e", "Run -c", "Check",
-      "Test", "Info", "Fmt", "Edit Successes", "Write Successes", "Exit Code", "Validation",
-      "Marker",
+      "Steps", "Tool Errors", "Run -e", "Run -c", "Check", "Test", "Info", "Fmt",
+      "Edit Successes", "Write Successes", "Exit Code", "Validation", "Marker",
     ],
     rows=[
       for result in self.results => {
@@ -92,8 +62,6 @@ fn EvalReport::as_report(self : EvalReport) -> @report.Report {
           metrics=[
             Metric(name="Steps", value=result.steps.to_string()),
             Metric(name="Tool Errors", value=result.tool_errors.to_string()),
-            Metric(name="Shell Uses", value=result.shell_uses.to_string()),
-            Metric(name="Moon Cmd", value=result.moon_cmd_uses.to_string()),
             Metric(name="Run -e", value=result.moon_run_e_mentions.to_string()),
             Metric(name="Run -c", value=result.moon_run_c_mentions.to_string()),
             Metric(name="Check", value=result.moon_check_uses.to_string()),

@@ -52,18 +52,15 @@ fn markdown_folding_facts_json(
   let current = source()
   let offset_of = needle => {
     match current.find(needle) {
-      Some(offset) => offset.to_json()
-      None => Json::null()
+      Some(offset) => Json(offset)
+      None => null
     }
   }
   Json({
     "alpha": offset_of("## Alpha"),
     "beta": offset_of("## Beta"),
     "deep": offset_of("### Deep"),
-    "collapsed": viewer
-    .collapsed_sections()
-    .map(offset => offset.to_json())
-    .to_json(),
+    "collapsed": Json(viewer.collapsed_sections().map(offset => Json(offset))),
   }).stringify()
 }
 
@@ -138,7 +135,7 @@ pub fn run_markdown_folding_test() -> Unit {
 extern "js" fn install_markdown_folding_controls(
   get_fold_facts : () -> String,
   get_hover_calls : () -> String,
-  release_hover : (Int, String) -> Bool,
+  release_hover : (Int32, String) -> Bool,
 ) -> Unit =
   #| (getFoldFacts, getHoverCalls, releaseHover) => {
   #|   globalThis.__markdownFoldingControls = {

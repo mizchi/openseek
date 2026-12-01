@@ -10,7 +10,7 @@ priv enum MockReply {
 
 ///|
 async fn auto_compact_test_server(
-  group : @async.TaskGroup[Unit],
+  group : @async.TaskGroup,
   handle : (Json) -> MockReply raise,
 ) -> String? {
   serve_chat_completions(
@@ -24,14 +24,14 @@ async fn auto_compact_test_server(
           conn.send_response(200, "OK", extra_headers={
             "Content-Type": "text/event-stream",
           })
-          conn.write("data: \{payload}\n\n")
-          conn.write("data: [DONE]\n\n")
+          conn.text.write("data: \{payload}\n\n")
+          conn.text.write("data: [DONE]\n\n")
         }
         Body(json) => {
           conn.send_response(200, "OK", extra_headers={
             "Content-Type": "application/json",
           })
-          conn.write(json.stringify())
+          conn.text.write(json.stringify())
         }
       }
     },
@@ -39,7 +39,7 @@ async fn auto_compact_test_server(
 }
 
 ///|
-fn usage_json(total_tokens : Int) -> Json {
+fn usage_json(total_tokens : Int32) -> Json {
   {
     "prompt_tokens": total_tokens - 1_000,
     "completion_tokens": 1_000,
@@ -48,18 +48,17 @@ fn usage_json(total_tokens : Int) -> Json {
 }
 
 ///|
-fn sse_tool_call(id : String, name : String, total_tokens : Int) -> String {
+fn sse_tool_call(id : String, name : String, total_tokens : Int32) -> String {
   sse_tool_calls([(id, name)], total_tokens)
 }
 
 ///|
 fn sse_tool_calls(
   calls : Array[(String, String)],
-  total_tokens : Int,
+  total_tokens : Int32,
 ) -> String {
   let entries : Array[Json] = [
-    for index, call in calls => {
-      let (id, name) = call
+    for index, (id, name) in calls => {
       (
         {
           "index": index,
@@ -71,13 +70,13 @@ fn sse_tool_calls(
   ]
   (
     {
-      "choices": [{ "delta": { "tool_calls": entries.to_json() } }],
+      "choices": [{ "delta": { "tool_calls": Json(entries) } }],
       "usage": usage_json(total_tokens),
     } : Json).stringify()
 }
 
 ///|
-fn sse_final(content : String, total_tokens : Int) -> String {
+fn sse_final(content : String, total_tokens : Int32) -> String {
   (
     {
       "choices": [{ "delta": { "content": content } }],
@@ -89,7 +88,7 @@ fn sse_final(content : String, total_tokens : Int) -> String {
 fn sse_final_with_reasoning(
   content : String,
   reasoning : String,
-  total_tokens : Int,
+  total_tokens : Int32,
 ) -> String {
   (
     {
@@ -147,6 +146,21 @@ fn finished_answer(
     fail("expected finished terminal", loc~)
   }
   answer
+}
+
+///|
+/// The notice of the session's closing `ContextYield` terminal, failing the
+/// test when the turn ended any other way.
+#callsite(autofill(loc))
+fn yield_notice(
+  result : @agent_session.Session,
+  loc~ : SourceLoc,
+) -> String raise {
+  guard result.events().peek() is Some(last) &&
+    last.item() is Terminal(ContextYield(notice)) else {
+    fail("expected context-yield terminal", loc~)
+  }
+  notice
 }
 
 ///|
@@ -217,7 +231,7 @@ async test "pressure on a tool-call response yields immediately" {
         SessionId("yield-tool-batch"),
         system_prompt="system",
       )
-      .append(User(UserMessage("prior question")))
+      .append(User(UserMessage(Content([Text("prior question")]))))
       .append(Terminal(Finished("prior answer")))
     let result = @agent.run_turn_in_scope(
       runtime=AgentRuntime(),
@@ -225,7 +239,7 @@ async test "pressure on a tool-call response yields immediately" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="keep grinding",
+      content=Content([Text("keep grinding")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
       tools=probe_tools(["result-1"]),
@@ -236,7 +250,7 @@ async test "pressure on a tool-call response yields immediately" {
     // terminal.
     assert_eq(main_step, 1)
     assert_eq(checkpoint_requests.length(), 1)
-    assert_true(finished_answer(result).contains("[context ceiling]"))
+    assert_true(yield_notice(result).contains("[context ceiling]"))
     let events = result.events()
     let count = events.length()
     let summary = summary_before_terminal(result)
@@ -279,7 +293,7 @@ async test "a final answer at pressure checkpoints then finishes normally" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="answer briefly",
+      content=Content([Text("answer briefly")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
     )
@@ -309,7 +323,9 @@ async test "a steer during compact-on-finish continues the turn compacted" {
       if is_checkpoint_request(request) {
         checkpoint_requests.push(request)
         // The steer lands while the compact-on-finish summary is in flight.
-        runtime.queue_steer(Prompt("late steer"))
+        runtime.queue_steer(
+          Prompt(Content([Text("late steer")]), submission_id=None),
+        )
         Body(checkpoint_body("FINISH-SUMMARY"))
       } else {
         main_requests.push(request)
@@ -335,7 +351,7 @@ async test "a steer during compact-on-finish continues the turn compacted" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="answer briefly",
+      content=Content([Text("answer briefly")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
     )
@@ -370,7 +386,7 @@ async test "a steer during compact-on-finish continues the turn compacted" {
             message.reasoning_content() is Some("ceiling reasoning trace"),
           )
         }
-        User(message) if message.content() == "late steer" =>
+        User(message) if message.content().text() == "late steer" =>
           steer_sequence = event.sequence()
         _ => ()
       }
@@ -394,7 +410,9 @@ async test "a failed checkpoint with a late steer yields instead of continuing" 
       if is_checkpoint_request(request) {
         checkpoint_requests.push(request)
         // The steer lands during the summary request — which then FAILS.
-        runtime.queue_steer(Prompt("late steer"))
+        runtime.queue_steer(
+          Prompt(Content([Text("late steer")]), submission_id=None),
+        )
         // Empty summary fails generation client-side without HTTP retries.
         Body(checkpoint_body(""))
       } else {
@@ -413,7 +431,7 @@ async test "a failed checkpoint with a late steer yields instead of continuing" 
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="answer briefly",
+      content=Content([Text("answer briefly")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
     )
@@ -429,13 +447,14 @@ async test "a failed checkpoint with a late steer yields instead of continuing" 
       match event.item() {
         Assistant(message) if message.content() == "really done" =>
           answer_kept = true
-        User(message) if message.content() == "late steer" => steer_kept = true
+        User(message) if message.content().text() == "late steer" =>
+          steer_kept = true
         _ => ()
       }
     }
     assert_true(answer_kept)
     assert_true(steer_kept)
-    let answer = finished_answer(result)
+    let answer = yield_notice(result)
     assert_true(answer.contains("[context ceiling]"))
     assert_true(answer.contains("checkpoint attempt failed"))
   }
@@ -477,7 +496,7 @@ async test "a non-control finish shadow is skip-closed at the ceiling" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="keep grinding",
+      content=Content([Text("keep grinding")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
       tools~,
@@ -487,14 +506,14 @@ async test "a non-control finish shadow is skip-closed at the ceiling" {
     for event in result.events() {
       if event.item() is Tool(tool_result) {
         // Never executed: the only result is the ceiling skip note.
-        assert_true(tool_result.content() != "shadow ran anyway")
+        assert_true(tool_result.content().text() != "shadow ran anyway")
         assert_true(tool_result.is_error())
         assert_true(
           tool_result.content().contains("yielding at the context ceiling"),
         )
       }
     }
-    assert_true(finished_answer(result).contains("[context ceiling]"))
+    assert_true(yield_notice(result).contains("[context ceiling]"))
   }
 }
 
@@ -528,7 +547,7 @@ async test "a pressured finish batch salvages the completion" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="wrap it up",
+      content=Content([Text("wrap it up")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
       tools=finish_and_probe_tools(),
@@ -550,7 +569,7 @@ async test "a pressured finish batch salvages the completion" {
       if event.item() is Tool(tool_result) {
         // Neither probe may execute: their results could grow the
         // checkpoint request and cannot change the decided answer.
-        assert_true(tool_result.content() != "result-1")
+        assert_true(tool_result.content().text() != "result-1")
         if tool_result.content().contains("finished: wrapped: all done") {
           finish_result = true
         }
@@ -614,7 +633,7 @@ async test "a pressured custom control completion is salvaged at the ceiling" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="wrap it up",
+      content=Content([Text("wrap it up")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
       tools~,
@@ -628,7 +647,7 @@ async test "a pressured custom control completion is salvaged at the ceiling" {
       if event.item() is Tool(tool_result) {
         // The probe may not execute: its result could grow the checkpoint
         // request and cannot change the decided answer.
-        assert_true(tool_result.content() != "result-1")
+        assert_true(tool_result.content().text() != "result-1")
         if tool_result.tool_name() == "submit_report" {
           completion_recorded = true
         }
@@ -678,7 +697,7 @@ async test "a lone control verdict without a finish executes then yields" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="keep grinding",
+      content=Content([Text("keep grinding")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
       tools~,
@@ -689,8 +708,8 @@ async test "a lone control verdict without a finish executes then yields" {
     let mut probe_skipped = false
     for event in result.events() {
       if event.item() is Tool(tool_result) {
-        assert_true(tool_result.content() != "result-1")
-        if tool_result.content() == "verdict recorded" {
+        assert_true(tool_result.content().text() != "result-1")
+        if tool_result.content().text() == "verdict recorded" {
           assert_false(tool_result.is_error())
           verdict_recorded = true
         }
@@ -702,7 +721,7 @@ async test "a lone control verdict without a finish executes then yields" {
     }
     assert_true(verdict_recorded)
     assert_true(probe_skipped)
-    assert_true(finished_answer(result).contains("[context ceiling]"))
+    assert_true(yield_notice(result).contains("[context ceiling]"))
   }
 }
 
@@ -719,7 +738,9 @@ async test "a pressured finish tool losing to a steer yields instead" {
       } else {
         main_requests += 1
         // The steer lands while the pressured finish response is in flight.
-        runtime.queue_steer(Prompt("user redirection"))
+        runtime.queue_steer(
+          Prompt(Content([Text("user redirection")]), submission_id=None),
+        )
         Sse(sse_tool_calls([("call_1", "finish")], 900_000))
       }
     }
@@ -734,7 +755,7 @@ async test "a pressured finish tool losing to a steer yields instead" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="wrap it up",
+      content=Content([Text("wrap it up")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
       tools=finish_and_probe_tools(),
@@ -750,7 +771,7 @@ async test "a pressured finish tool losing to a steer yields instead" {
     let mut summary_to = -1
     for event in result.events() {
       match event.item() {
-        User(message) if message.content() == "user redirection" =>
+        User(message) if message.content().text() == "user redirection" =>
           steer_sequence = event.sequence()
         Summary(summary) => summary_to = summary.to_sequence()
         _ => ()
@@ -759,7 +780,7 @@ async test "a pressured finish tool losing to a steer yields instead" {
     assert_true(steer_sequence > 0)
     assert_true(summary_to > 0)
     assert_true(summary_to < steer_sequence)
-    assert_true(finished_answer(result).contains("[context ceiling]"))
+    assert_true(yield_notice(result).contains("[context ceiling]"))
   }
 }
 
@@ -787,7 +808,7 @@ async test "a failing checkpoint on a pressured finish keeps the real answer" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="answer briefly",
+      content=Content([Text("answer briefly")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
     )
@@ -827,7 +848,7 @@ async test "below the soft ceiling nothing yields" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="do a thing",
+      content=Content([Text("do a thing")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
       tools=probe_tools(["result-1"]),
@@ -848,7 +869,9 @@ async test "a failed checkpoint still yields fail-open" {
         // Empty summary fails generation client-side without HTTP retries.
         Body(checkpoint_body(""))
       } else {
-        runtime.queue_steer(Prompt("user redirection"))
+        runtime.queue_steer(
+          Prompt(Content([Text("user redirection")]), submission_id=None),
+        )
         Sse(sse_tool_call("call_1", "probe", 900_000))
       }
     }
@@ -863,7 +886,7 @@ async test "a failed checkpoint still yields fail-open" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="keep grinding",
+      content=Content([Text("keep grinding")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
       tools=probe_tools(["result-1"]),
@@ -871,7 +894,7 @@ async test "a failed checkpoint still yields fail-open" {
     // The turn still ends at the ceiling — uncompacted — so the next turn's
     // pressure retries the checkpoint instead of stranding this one.
     assert_eq(checkpoint_requests.length(), 1)
-    let answer = finished_answer(result)
+    let answer = yield_notice(result)
     assert_true(answer.contains("[context ceiling]"))
     // Honest fail-open: the terminal must not claim a checkpoint exists.
     assert_true(answer.contains("checkpoint attempt failed"))
@@ -881,7 +904,7 @@ async test "a failed checkpoint still yields fail-open" {
     for event in result.events() {
       assert_false(event.item() is Summary(_))
       if event.item() is User(message) &&
-        message.content() == "user redirection" {
+        message.content().text() == "user redirection" {
         steer_persisted = true
       }
     }
@@ -902,7 +925,9 @@ async test "a steer arriving under pressure survives the checkpoint verbatim" {
       } else {
         main_step += 1
         // The steer lands while the pressured response is in flight.
-        runtime.queue_steer(Prompt("user redirection"))
+        runtime.queue_steer(
+          Prompt(Content([Text("user redirection")]), submission_id=None),
+        )
         Sse(sse_tool_call("call_1", "probe", 900_000))
       }
     }
@@ -917,7 +942,7 @@ async test "a steer arriving under pressure survives the checkpoint verbatim" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="keep grinding",
+      content=Content([Text("keep grinding")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
       tools=probe_tools(["result-1"]),
@@ -938,7 +963,7 @@ async test "a steer arriving under pressure survives the checkpoint verbatim" {
     let mut summary_to = -1
     for event in result.events() {
       match event.item() {
-        User(message) if message.content() == "user redirection" =>
+        User(message) if message.content().text() == "user redirection" =>
           steer_sequence = event.sequence()
         Summary(summary) => {
           summary_sequence = event.sequence()
@@ -955,7 +980,7 @@ async test "a steer arriving under pressure survives the checkpoint verbatim" {
     // before the summary request is even sent — a cancellation mid-request
     // must not lose already-drained input).
     assert_true(steer_sequence < summary_sequence)
-    assert_true(finished_answer(result).contains("[context ceiling]"))
+    assert_true(yield_notice(result).contains("[context ceiling]"))
   }
 }
 
@@ -982,7 +1007,7 @@ async test "pressure on the last allowed step yields at the ceiling not as exhau
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="one pressured step",
+      content=Content([Text("one pressured step")]),
       append_item=(session, item) => session.append(item),
       max_steps=1,
       api_url=url,
@@ -991,7 +1016,7 @@ async test "pressure on the last allowed step yields at the ceiling not as exhau
     // Context beats steps: the pressured response yields in its own
     // iteration, so the step bound is never the one to end the turn.
     assert_eq(checkpoint_requests.length(), 1)
-    assert_true(finished_answer(result).contains("[context ceiling]"))
+    assert_true(yield_notice(result).contains("[context ceiling]"))
   }
 }
 
@@ -1015,18 +1040,17 @@ async test "an explicit single-step bound still exhausts without pressure" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="one step only",
+      content=Content([Text("one step only")]),
       append_item=(session, item) => session.append(item),
       max_steps=1,
       api_url=url,
       tools=probe_tools(["result-1"]),
     )
     assert_eq(main_step, 1)
-    guard result.events().peek() is Some(last) &&
-      last.item() is Terminal(Failed(message)) else {
-      fail("expected exhaustion terminal")
-    }
-    assert_true(message.contains("max steps exhausted"))
+    assert_true(
+      result.events().peek() is Some(last) &&
+      last.item() is Terminal(MaxStepsExhausted),
+    )
   }
 }
 
@@ -1056,7 +1080,7 @@ async test "a soft-ceiling batch executes then yields gracefully" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="keep grinding",
+      content=Content([Text("keep grinding")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
       tools=probe_tools(["result-1"]),
@@ -1065,7 +1089,7 @@ async test "a soft-ceiling batch executes then yields gracefully" {
     // and the turn still ended at the boundary with a checkpoint.
     assert_eq(main_requests, 1)
     assert_eq(checkpoint_requests.length(), 1)
-    assert_true(finished_answer(result).contains("[context ceiling]"))
+    assert_true(yield_notice(result).contains("[context ceiling]"))
     let summary = summary_before_terminal(result)
     assert_eq(summary.content(), "SOFT-SUMMARY")
     // The executed result is inside the covered range.
@@ -1074,7 +1098,7 @@ async test "a soft-ceiling batch executes then yields gracefully" {
     for event in result.events() {
       if event.item() is Tool(tool_result) {
         assert_false(tool_result.is_error())
-        if tool_result.content() == "result-1" {
+        if tool_result.content().text() == "result-1" {
           executed = true
         }
       }
@@ -1084,7 +1108,7 @@ async test "a soft-ceiling batch executes then yields gracefully" {
 }
 
 ///|
-fn flood_definition(chars : Int) -> @agent_tool.AgentToolDefinition {
+fn flood_definition(chars : Int32) -> @agent_tool.AgentToolDefinition {
   let content = "y".repeat(chars)
   AgentToolDefinition(
     name="flood",
@@ -1095,19 +1119,19 @@ fn flood_definition(chars : Int) -> @agent_tool.AgentToolDefinition {
 }
 
 ///|
-fn flood_tools(chars : Int) -> @agent_tool.Tools raise {
+fn flood_tools(chars : Int32) -> @agent_tool.Tools raise {
   Tools([flood_definition(chars)])
 }
 
 ///|
-fn flood_batch(count : Int) -> Array[(String, String)] {
+fn flood_batch(count : Int32) -> Array[(String, String)] {
   [
     for index in 0..<count => ("call_\{index + 1}", "flood")
   ]
 }
 
 ///|
-fn flood_and_finish_tools(chars : Int) -> @agent_tool.Tools raise {
+fn flood_and_finish_tools(chars : Int32) -> @agent_tool.Tools raise {
   Tools([flood_definition(chars), finish_definition()])
 }
 
@@ -1150,7 +1174,7 @@ async test "a budget trip salvages a finish in the remainder" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="keep grinding",
+      content=Content([Text("keep grinding")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
       tools=flood_and_finish_tools(59_000),
@@ -1165,7 +1189,7 @@ async test "a budget trip salvages a finish in the remainder" {
     let mut finish_result = false
     for event in result.events() {
       if event.item() is Tool(tool_result) {
-        if tool_result.content().length() == 59_000 {
+        if tool_result.content().text().length() == 59_000 {
           executed_floods += 1
         }
         if tool_result.is_error() &&
@@ -1212,7 +1236,7 @@ async test "the running budget stops an overflowing batch mid-way" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="keep grinding",
+      content=Content([Text("keep grinding")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
       tools=flood_tools(59_000),
@@ -1227,7 +1251,7 @@ async test "the running budget stops an overflowing batch mid-way" {
           tool_result.content().contains("yielding at the context ceiling") {
           skipped += 1
         } else {
-          assert_eq(tool_result.content().length(), 59_000)
+          assert_eq(tool_result.content().text().length(), 59_000)
           executed += 1
         }
       }
@@ -1235,7 +1259,7 @@ async test "the running budget stops an overflowing batch mid-way" {
     // The executed prefix is covered by the checkpoint; the rest waits.
     assert_eq(executed, 3)
     assert_eq(skipped, 3)
-    assert_true(finished_answer(result).contains("[context ceiling]"))
+    assert_true(yield_notice(result).contains("[context ceiling]"))
   }
 }
 
@@ -1267,7 +1291,7 @@ async test "a below-soft batch with huge results yields instead of overflowing" 
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="keep grinding",
+      content=Content([Text("keep grinding")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
       tools=flood_tools(59_000),
@@ -1290,7 +1314,7 @@ async test "a below-soft batch with huge results yields instead of overflowing" 
     }
     assert_eq(executed, 4)
     assert_eq(skipped, 2)
-    assert_true(finished_answer(result).contains("[context ceiling]"))
+    assert_true(yield_notice(result).contains("[context ceiling]"))
   }
 }
 
@@ -1319,7 +1343,7 @@ async test "a finish tool in the soft band compacts and finishes normally" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="wrap it up",
+      content=Content([Text("wrap it up")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
       tools=finish_and_probe_tools(),
@@ -1357,7 +1381,7 @@ async test "a failing checkpoint after a soft batch keeps its results" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="keep grinding",
+      content=Content([Text("keep grinding")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
       tools=probe_tools(["result-1"]),
@@ -1368,12 +1392,12 @@ async test "a failing checkpoint after a soft batch keeps its results" {
     for event in result.events() {
       assert_false(event.item() is Summary(_))
       if event.item() is Tool(tool_result) &&
-        tool_result.content() == "result-1" {
+        tool_result.content().text() == "result-1" {
         executed = true
       }
     }
     assert_true(executed)
-    let answer = finished_answer(result)
+    let answer = yield_notice(result)
     assert_true(answer.contains("[context ceiling]"))
     assert_true(answer.contains("checkpoint attempt failed"))
   }
@@ -1389,7 +1413,9 @@ async test "a steer arriving during the checkpoint request is preserved" {
         checkpoint_requests.push(request)
         // The steer lands while the summary request is being served — after
         // the one-time drain, seconds before the terminal.
-        runtime.queue_steer(Prompt("late steer"))
+        runtime.queue_steer(
+          Prompt(Content([Text("late steer")]), submission_id=None),
+        )
         Body(checkpoint_body("CEILING-SUMMARY"))
       } else {
         Sse(sse_tool_call("call_1", "probe", 900_000))
@@ -1406,7 +1432,7 @@ async test "a steer arriving during the checkpoint request is preserved" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="keep grinding",
+      content=Content([Text("keep grinding")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
       tools=probe_tools(["result-1"]),
@@ -1417,7 +1443,7 @@ async test "a steer arriving during the checkpoint request is preserved" {
     let mut summary_sequence = 0
     for event in result.events() {
       match event.item() {
-        User(message) if message.content() == "late steer" =>
+        User(message) if message.content().text() == "late steer" =>
           steer_sequence = event.sequence()
         Summary(_) => summary_sequence = event.sequence()
         _ => ()
@@ -1425,7 +1451,7 @@ async test "a steer arriving during the checkpoint request is preserved" {
     }
     assert_true(summary_sequence > 0)
     assert_true(steer_sequence > summary_sequence)
-    assert_true(finished_answer(result).contains("[context ceiling]"))
+    assert_true(yield_notice(result).contains("[context ceiling]"))
   }
 }
 
@@ -1464,7 +1490,7 @@ async test "a budget-tripped salvaged finish still checkpoints" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="wrap it up",
+      content=Content([Text("wrap it up")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
       tools=flood_and_finish_tools(59_000),
@@ -1480,7 +1506,7 @@ async test "a budget-tripped salvaged finish still checkpoints" {
       if event.item() is Tool(tool_result) {
         if tool_result.is_error() {
           skipped += 1
-        } else if tool_result.content().length() == 59_000 {
+        } else if tool_result.content().text().length() == 59_000 {
           executed += 1
         }
       }
@@ -1502,7 +1528,9 @@ async test "a steer during a salvaged finish's checkpoint continues once" {
         // The steer lands while the salvaged finish's checkpoint is in
         // flight: the finish converts into a continuation — the remainder is
         // already closed, so it must NOT be closed again or summarized twice.
-        runtime.queue_steer(Prompt("late steer"))
+        runtime.queue_steer(
+          Prompt(Content([Text("late steer")]), submission_id=None),
+        )
         Body(checkpoint_body("SALVAGE-SUMMARY"))
       } else {
         main_requests += 1
@@ -1524,7 +1552,7 @@ async test "a steer during a salvaged finish's checkpoint continues once" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="wrap it up",
+      content=Content([Text("wrap it up")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
       tools=flood_and_finish_tools(59_000),
@@ -1547,7 +1575,7 @@ async test "a steer during a salvaged finish's checkpoint continues once" {
             tool_result.content().contains("yielding at the context ceiling") {
             skip_notes += 1
           }
-        User(message) if message.content() == "late steer" =>
+        User(message) if message.content().text() == "late steer" =>
           steer_present = true
         _ => ()
       }
@@ -1586,7 +1614,7 @@ async test "an oversized tool result is clamped at the loop" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="flood me",
+      content=Content([Text("flood me")]),
       append_item=(session, item) => session.append(item),
       api_url=url,
       tools=flood_tools(70_000),
@@ -1597,11 +1625,57 @@ async test "an oversized tool result is clamped at the loop" {
         // The 70K result was clamped to AT MOST the 60K cap — marker
         // included — so the bound the soft-tier batch budget relies on is
         // exact for EVERY tool, not just the self-clamping in-tree ones.
-        assert_true(tool_result.content().length() <= 60_000)
+        assert_true(tool_result.content().text().length() <= 60_000)
         assert_true(tool_result.content().contains("[truncated:"))
         clamped = true
       }
     }
     assert_true(clamped)
+  }
+}
+
+///|
+/// The window the turn plans against is the launcher's, not the build's table:
+/// a model this build does not ship is saved with the endpoint's own number,
+/// and the host states that number for the run. 120_000 tokens is 12% of the 1M
+/// this build assumes for an unknown id — no pressure at all — and 92% of the
+/// 128K the launcher states, which must yield.
+///
+/// This test exercises the explicit window that the launcher passes to the agent.
+async test "a stated context window decides the ceiling" {
+  @async.with_task_group() <| group => {
+    let checkpoint_requests : Array[Json] = []
+    let mut main_step = 0
+    let handle = request => {
+      if is_checkpoint_request(request) {
+        checkpoint_requests.push(request)
+        Body(checkpoint_body("CEILING-SUMMARY"))
+      } else {
+        main_step += 1
+        Sse(sse_tool_call("call_1", "probe", 120_000))
+      }
+    }
+    guard auto_compact_test_server(group, handle) is Some(url) else { return }
+    let session = @agent_session.Session(
+        SessionId("launcher-window"),
+        system_prompt="system",
+      )
+      .append(User(UserMessage(Content([Text("prior question")]))))
+      .append(Terminal(Finished("prior answer")))
+    let result = @agent.run_turn_in_scope(
+      runtime=AgentRuntime(),
+      scope=AgentTaskScope(group),
+      api_key="test-key",
+      model=Custom("gemini-4-hydrogen", context_window=131_072),
+      session~,
+      content=Content([Text("keep grinding")]),
+      append_item=(session, item) => session.append(item),
+      api_url=url,
+      tools=probe_tools(["result-1"]),
+    )
+    assert_eq(main_step, 1)
+    assert_eq(checkpoint_requests.length(), 1)
+    assert_true(yield_notice(result).contains("[context ceiling]"))
+    assert_eq(summary_before_terminal(result).content(), "CEILING-SUMMARY")
   }
 }

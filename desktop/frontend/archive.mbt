@@ -6,38 +6,200 @@
 // the same shape as `list_sessions`; archive can instead return a structured
 // dirty-checkout confirmation state. Since the actions move records between
 // the stores the sidebar lists, both commands refresh the live list too.
+// `delete_session` permanently removes a live record without the stop in the
+// archive; `check_delete_session` asks first what goes with it.
 
 ///|
-/// The exact archived row awaiting permanent-deletion confirmation. The
-/// visible title is captured with the identity so another render cannot make
-/// the dialog appear to authorize a different conversation.
-priv struct ArchivedDeleteConfirm {
+/// The exact live or archived row awaiting permanent-deletion confirmation.
+/// The visible title is captured with the identity so another render cannot
+/// make the dialog appear to authorize a different conversation.
+#derive(Eq)
+priv struct DeleteConfirm {
   channel : @interop.ChannelId
   key : ArchiveRecordKey
+  title : String
+  target : DeleteTarget
+}
+
+///|
+#derive(Eq)
+priv enum DeletePrompt {
+  HostDelete(DeleteConfirm)
+  CloudDelete(account~ : String, session~ : String, title~ : String)
+}
+
+///|
+#derive(Eq)
+priv enum DeleteDialogState {
+  Empty
+  Open(DeletePrompt)
+  Closed(DeletePrompt)
+}
+
+///|
+fn DeleteDialogState::close(self : DeleteDialogState) -> DeleteDialogState {
+  match self {
+    Open(prompt) => Closed(prompt)
+    Empty | Closed(_) => self
+  }
+}
+
+///|
+/// Which record a confirmation is about, with what only that kind carries.
+#derive(Eq)
+priv enum DeleteTarget {
   // The parent plus every descendant visible in the same archived snapshot.
   // Host notifications still cover a child created after that snapshot.
-  sessions : Array[String]
-  title : String
-} derive(Eq)
+  ArchivedChat(sessions~ : Array[String])
+  // The worktree checkout the host reported goes with the chat, if any. An
+  // archived chat has none: its checkout went when it was archived.
+  LiveChat(checkout~ : @protocol.CheckoutRemoval?)
+}
+
+///|
+/// One confirmed delete still out with the host: the conversation the user
+/// chose and the family it removes, captured when the user confirmed.
+#derive(Eq)
+priv struct ConfirmedDelete {
+  channel : @interop.ChannelId
+  key : ArchiveRecordKey
+  // The chosen session and every sub-run descendant this page listed beside
+  // it in the same store. The host deletes those together and announces them
+  // one by one; a catalog refresh between the removal and its announcement
+  // must not make a member look foreign.
+  family : Array[String]
+}
+
+///|
+/// The conversation a sub-run or side chat was made from.
+fn family_parent(session : String) -> String? {
+  match @transcript.subrun_parent(session) {
+    Some(parent) => Some(parent)
+    None => @protocol.split_side_chat_id(session)
+  }
+}
+
+///|
+/// Whether `candidate` is in `ancestor`'s family: a sub-run or side chat
+/// descended from it. Walk the structural `-sr-N` and `-sc-<token>` suffixes
+/// as the host does, so an unrelated id that merely shares a prefix is not
+/// taken for a descendant.
+fn is_family_descendant(candidate : String, ancestor : String) -> Bool {
+  let mut current = candidate
+  while family_parent(current) is Some(parent) {
+    if parent == ancestor {
+      return true
+    }
+    current = parent
+  }
+  false
+}
+
+///|
+/// Whether this page confirmed a delete that removes `key`.
+fn Model::owns_deletion(
+  self : Model,
+  channel : @interop.ChannelId,
+  key : ArchiveRecordKey,
+) -> Bool {
+  self.deletes_in_flight.any(entry => {
+    entry.channel == channel &&
+    entry.key.workspace == key.workspace &&
+    entry.family.contains(key.session)
+  })
+}
+
+///|
+/// Record a confirmed delete of `key` from `record`'s store, whose rows
+/// `listed` holds. The host removes sub-run and side-chat descendants from that
+/// store only, so a child archived apart from a live parent is not part of the
+/// parent's delete. A descendant opened from a transcript link can be on screen before
+/// the catalog lists it, so opened conversations count as well.
+fn Model::confirm_delete(
+  self : Model,
+  channel : @interop.ChannelId,
+  key : ArchiveRecordKey,
+  record : ConversationRecord,
+  listed : Array[@transcript.SessionListItem],
+) -> Array[ConfirmedDelete] {
+  let family = [key.session]
+  for item in listed {
+    if item.workspace == key.workspace &&
+      is_family_descendant(item.id, key.session) {
+      family.push(item.id)
+    }
+  }
+  for conv in self.conversations {
+    if conv.device == channel &&
+      conv.project() == key.workspace &&
+      conv.record == record &&
+      is_family_descendant(conv.session_id, key.session) &&
+      !family.contains(conv.session_id) {
+      family.push(conv.session_id)
+    }
+  }
+  self.deletes_in_flight.copy()..push({ channel, key, family, })
+}
+
+///|
+/// End one confirmed delete of `key`. Deleting the same chat again while an
+/// earlier delete is out adds a separate entry, so each settles only itself.
+fn Model::settle_delete(
+  self : Model,
+  channel : @interop.ChannelId,
+  key : ArchiveRecordKey,
+) -> Model {
+  let deletes = self.deletes_in_flight.copy()
+  if deletes.search_by(entry => entry.channel == channel && entry.key == key)
+    is Some(index) {
+    deletes.remove(index) |> ignore
+  }
+  { ..self, deletes_in_flight: deletes, }
+}
 
 ///|
 fn fetch_archived(
   dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
-  connection_generation : Int,
-  request_generation : Int,
+  connection_generation : Int32,
+  request_generation : Int32,
 ) -> @cmd.Cmd {
   let dispatch = dispatch.map((msg : DeviceMsg) => FromDevice(channel, msg))
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
-      // A host without the op (or without a session store) just reads as an
-      // empty Archived group.
+    @js.Promise::from_async(() => {
       let reply = @interop.bridge_request(
         channel,
         @commands.session_list_archived,
         @protocol.EmptyPayload::NoPayload,
       ) catch {
-        _ => return
+        error => {
+          scheduler.add(
+            dispatch(
+              ArchivedFailed(
+                message=@interop.bridge_error_text(error),
+                connection_generation~,
+                request_generation~,
+              ),
+            ),
+          )
+          return
+        }
+      }
+      // Navigation can establish absence only from a complete inventory.
+      // Keep store failures distinct from an empty archived list.
+      for group in reply.groups {
+        if !group.error.is_empty() {
+          scheduler.add(
+            dispatch(
+              ArchivedFailed(
+                message="\{group.workspace}: \{group.error}",
+                connection_generation~,
+                request_generation~,
+              ),
+            ),
+          )
+          return
+        }
       }
       scheduler.add(
         dispatch(
@@ -50,6 +212,7 @@ fn fetch_archived(
         ),
       )
     })
+    |> ignore
   })
 }
 
@@ -58,18 +221,19 @@ fn archive_session(
   dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
   session : String,
-  connection_generation : Int,
-  sessions_request_generation : Int,
-  archived_request_generation : Int,
-  force? : Bool = false,
+  connection_generation : Int32,
+  sessions_request_generation : Int32,
+  archived_request_generation : Int32,
+  force~ : Bool = false,
 ) -> @cmd.Cmd {
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       archive_session_into(
         scheduler, dispatch, channel, session, connection_generation, sessions_request_generation,
         archived_request_generation, force,
       )
     })
+    |> ignore
   })
 }
 
@@ -79,9 +243,9 @@ async fn archive_session_into(
   dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
   session : String,
-  connection_generation : Int,
-  sessions_request_generation : Int,
-  archived_request_generation : Int,
+  connection_generation : Int32,
+  sessions_request_generation : Int32,
+  archived_request_generation : Int32,
   force : Bool,
 ) -> Unit noraise {
   let reply = @interop.bridge_request(
@@ -121,9 +285,9 @@ fn unarchive_session(
   dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
   session : String,
-  connection_generation : Int,
-  sessions_request_generation : Int,
-  archived_request_generation : Int,
+  connection_generation : Int32,
+  sessions_request_generation : Int32,
+  archived_request_generation : Int32,
 ) -> @cmd.Cmd {
   archive_action(
     dispatch,
@@ -145,8 +309,8 @@ fn delete_archived_session(
   channel : @interop.ChannelId,
   key : ArchiveRecordKey,
   sessions : Array[String],
-  connection_generation : Int,
-  archived_request_generation : Int,
+  connection_generation : Int32,
+  archived_request_generation : Int32,
 ) -> @cmd.Cmd {
   guard key.workspace_payload(channel) is Some(workspace) else {
     return @cmd.none
@@ -155,7 +319,7 @@ fn delete_archived_session(
     FromDevice(channel, msg)
   })
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let reply = @interop.bridge_request(
         channel,
         @commands.session_delete_archived,
@@ -164,7 +328,10 @@ fn delete_archived_session(
         error => {
           scheduler.add(
             device_dispatch(
-              DeleteArchivedFailed(@interop.bridge_error_text(error)),
+              DeleteFailed(
+                @interop.bridge_error_text(error),
+                deleting=Some(key),
+              ),
             ),
           )
           return
@@ -183,39 +350,183 @@ fn delete_archived_session(
         ),
       )
     })
+    |> ignore
   })
 }
 
 ///|
-/// Permanent archived-chat deletion requires a second, explicit click. The
-/// copy names what disappears and what survives so the user does not have to
-/// infer filesystem or Git consequences from the word "delete".
-fn archived_delete_modal(
+/// Ask the host what deleting one live conversation would remove besides its
+/// record. The confirmation is staged from the answer, so it states what the
+/// host will do instead of what this page's lists suggest.
+fn check_delete_session(
   dispatch : @cmd.Emit[Msg],
-  confirm : ArchivedDeleteConfirm,
+  channel : @interop.ChannelId,
+  key : ArchiveRecordKey,
+) -> @cmd.Cmd {
+  guard key.workspace_payload(channel) is Some(workspace) else {
+    return @cmd.none
+  }
+  let device_dispatch = dispatch.map((msg : DeviceMsg) => {
+    FromDevice(channel, msg)
+  })
+  @cmd.custom_cmd(scheduler => {
+    @js.Promise::from_async(() => {
+      let reply = @interop.bridge_request(
+        channel,
+        @commands.session_delete_check,
+        { session: key.session, workspace, },
+      ) catch {
+        error => {
+          scheduler.add(
+            device_dispatch(
+              DeleteFailed(@interop.bridge_error_text(error), deleting=None),
+            ),
+          )
+          return
+        }
+      }
+      scheduler.add(
+        device_dispatch(DeleteChecked(key~, checkout=reply.checkout)),
+      )
+    })
+    |> ignore
+  })
+}
+
+///|
+/// Permanently delete one live conversation, agreeing to exactly what the
+/// confirmation showed: `checkout` is the host's account the dialog was
+/// built from. A committed delete folds nothing from its reply: the host
+/// announces every removed identity through `session.changed`, to this
+/// client like any other. If more would go than the dialog said — a checkout
+/// that appeared or turned dirty since — the host reports it instead, and
+/// the same dialog asks again.
+fn delete_session(
+  dispatch : @cmd.Emit[Msg],
+  channel : @interop.ChannelId,
+  key : ArchiveRecordKey,
+  checkout : @protocol.CheckoutRemoval?,
+) -> @cmd.Cmd {
+  guard key.workspace_payload(channel) is Some(workspace) else {
+    return @cmd.none
+  }
+  let payload : @protocol.SessionDeletePayload = match checkout {
+    Some({ worktree, dirty_path_count, .. }) =>
+      {
+        session: key.session,
+        workspace,
+        worktree: Some(worktree),
+        force: if dirty_path_count > 0 {
+          Some(true)
+        } else {
+          None
+        },
+      }
+    None => { session: key.session, workspace, worktree: None, force: None, }
+  }
+  let device_dispatch = dispatch.map((msg : DeviceMsg) => {
+    FromDevice(channel, msg)
+  })
+  @cmd.custom_cmd(scheduler => {
+    @js.Promise::from_async(() => {
+      let reply = @interop.bridge_request(
+        channel, @commands.session_delete, payload,
+      ) catch {
+        error => {
+          scheduler.add(
+            device_dispatch(
+              DeleteFailed(
+                @interop.bridge_error_text(error),
+                deleting=Some(key),
+              ),
+            ),
+          )
+          return
+        }
+      }
+      if reply is Unconfirmed(checkout) {
+        scheduler.add(device_dispatch(DeleteStopped(key~, checkout~)))
+      }
+    })
+    |> ignore
+  })
+}
+
+///|
+/// The confirmation's body. It names what disappears and what survives so
+/// the user does not have to infer filesystem or Git consequences from the
+/// word "delete": for a live chat that is the host's own account of its
+/// worktree checkout.
+fn DeleteConfirm::message(
+  locale~ : @i18n.Locale = English,
+  self : DeleteConfirm,
+) -> String {
+  let title = self.title
+  dynamic_text(
+    locale,
+    match self.target {
+      LiveChat(checkout=Some({ worktree, dirty_paths, dirty_path_count, })) if dirty_path_count >
+        0 =>
+        DDeleteDirtyWorktreeConversation(
+          title,
+          worktree,
+          @composer.dirty_paths_preview(dirty_paths, dirty_path_count),
+        )
+      LiveChat(checkout=Some({ worktree, .. })) =>
+        DDeleteWorktreeConversation(title, worktree)
+      LiveChat(checkout=None) | ArchivedChat(..) => DDeleteConversation(title)
+    },
+  )
+}
+
+///|
+/// Permanent chat deletion requires a second, explicit click.
+fn delete_modal(
+  locale~ : @i18n.Locale = English,
+  dispatch : @cmd.Emit[Msg],
+  confirm : DeleteDialogState,
+  cloud : @cloud.State,
 ) -> @html.Html {
-  @html.div(
-    class="modal-backdrop",
-    on_click=dispatch(CancelDeleteArchivedSession),
+  let message = match confirm {
+    Open(HostDelete(confirm)) | Closed(HostDelete(confirm)) =>
+      confirm.message(locale~)
+    Open(CloudDelete(title~, ..)) | Closed(CloudDelete(title~, ..)) =>
+      dynamic_text(locale, DDeleteCloudConversation(title))
+    Empty => ""
+  }
+  let enabled = match confirm {
+    Open(HostDelete(_)) | Closed(HostDelete(_)) => true
+    Open(CloudDelete(account~, session~, ..))
+    | Closed(CloudDelete(account~, session~, ..)) =>
+      cloud.user_id == Some(account) && cloud.can_delete(session)
+    Empty => false
+  }
+  @rui.dialog(
+    id="delete-chat-dialog",
+    class="dialog-size-small",
+    show_close=false,
+    on_cancel=dispatch(CancelDeleteSession),
+    attrs=@html.Attrs::build().aria_labelledby("delete-chat-title"),
     [
-      @html.div(class="modal", [
-        @html.div(class="modal-title", "Permanently delete this chat?"),
-        @html.div(
-          class="modal-body",
-          "“\{confirm.title}” and all of its archived subagent history will be permanently deleted. This cannot be undone. Project files and Git branches will remain.",
+      @rui.dialog_header(
+        @rui.dialog_title(
+          id="delete-chat-title",
+          shell_text(locale, DeleteChatQuestion),
         ),
-        @html.div(class="modal-actions", [
-          @html.button(
-            class="button secondary",
-            on_click=dispatch(CancelDeleteArchivedSession),
-            "Cancel",
-          ),
-          @html.button(
-            class="button danger",
-            on_click=dispatch(ConfirmDeleteArchivedSession),
-            "Delete permanently",
-          ),
-        ]),
+      ),
+      @html.div(message),
+      @rui.dialog_footer([
+        @html.button(
+          class="button secondary",
+          on_click=dispatch(CancelDeleteSession),
+          shell_text(locale, CancelLabel),
+        ),
+        @html.button(
+          class="button danger",
+          disabled=!enabled,
+          on_click=dispatch(ConfirmDeleteSession),
+          shell_text(locale, DeletePermanently),
+        ),
       ]),
     ],
   )
@@ -227,15 +538,15 @@ fn archive_action(
   channel : @interop.ChannelId,
   command : @commands.Command[@protocol.SessionPayload, @protocol.SessionsReply],
   payload : @protocol.SessionPayload,
-  connection_generation : Int,
-  sessions_request_generation : Int,
-  archived_request_generation : Int,
+  connection_generation : Int32,
+  sessions_request_generation : Int32,
+  archived_request_generation : Int32,
 ) -> @cmd.Cmd {
   let device_dispatch = dispatch.map((msg : DeviceMsg) => {
     FromDevice(channel, msg)
   })
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let reply = @interop.bridge_request(channel, command, payload) catch {
         error => {
           scheduler.add(
@@ -249,6 +560,7 @@ fn archive_action(
         archived_request_generation,
       )
     })
+    |> ignore
   })
 }
 
@@ -260,9 +572,9 @@ async fn apply_archive_list_reply(
   dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
   reply : @protocol.SessionsReply,
-  connection_generation : Int,
-  sessions_request_generation : Int,
-  archived_request_generation : Int,
+  connection_generation : Int32,
+  sessions_request_generation : Int32,
+  archived_request_generation : Int32,
 ) -> Unit noraise {
   scheduler.add(
     dispatch.map((msg : DeviceMsg) => FromDevice(channel, msg))(

@@ -1,26 +1,31 @@
-// The application-shell context menu. Stable domain rows keep using
-// `context_attrs`; this adjacent adapter owns ephemeral DOM context such as a
-// text selection or a rendered link. Both paths share the same menu surface,
-// focus behavior, positioning, and theme.
+// Content regions resolve their own right-click targets. The shared menu is a
+// sibling overlay, never an ancestor of application content or editable controls.
 
 ///|
+#derive(Eq)
 pub(all) enum ClientPlatform {
   Web
   MacOS
   Windows
   Linux
-} derive(Eq)
+}
 
 ///|
+#derive(Eq)
 pub(all) struct ContextInput {
   platform : ClientPlatform
+  scope : String
   // Whether ordinary web links have a visible in-app Browser destination on
   // the current screen. This is a screen capability, not a platform fact.
   open_web_links_in_app : Bool
   // Reveal is intentionally local-window-only. A browser or a Desktop viewing
   // a remote host must not unexpectedly open a file manager on another device.
   reveal_files : Bool
-} derive(Eq)
+  preview_files : Bool
+  share_files : Bool
+  download_files : Bool
+  downloading : Bool
+}
 
 ///|
 pub(all) struct ContextActions {
@@ -28,43 +33,45 @@ pub(all) struct ContextActions {
   open_external_link : (String) -> @cmd.Cmd
   open_file : (String) -> @cmd.Cmd
   reveal_file : (String) -> @cmd.Cmd
+  share_file : (String) -> @cmd.Cmd
+  preview_file : (String) -> @cmd.Cmd
+  download_file : (String) -> @cmd.Cmd
 }
 
 ///|
+#derive(Eq, Debug)
 priv enum ContextTarget {
   NoTarget
   WebLink(String)
   EmailLink(url~ : String, address~ : String)
-  FileLink(String)
-} derive(Eq)
-
-///|
-priv struct ContextRequest {
-  target : ContextTarget
-  selected_text : String?
-} derive(Eq)
-
-///|
-priv struct ContextOpen {
-  request : ContextRequest
-  x : Int
-  y : Int
-  restore_focus_id : String?
-} derive(Eq)
-
-///|
-priv struct ContextState {
-  open_context : ContextOpen?
-} derive(Eq)
-
-///|
-priv enum ContextMsg {
-  Requested(ContextRequest, Int, Int, String?)
-  CloseContext
+  FileLink(String, workspace_file~ : String?)
 }
 
 ///|
-const GlobalContextTarget : String = "app-context-menu"
+#derive(Eq)
+priv struct ContextOpen {
+  request : ContextTarget
+  open : Open
+}
+
+///|
+#derive(Eq)
+priv enum ContextState {
+  NoContextMenu
+  WaitingForRelease(String, ContextOpen)
+  Visible(String, ContextOpen)
+}
+
+///|
+priv enum ContextMsg {
+  Requested(ContextOpen, wait_for_release~ : Bool)
+  Released(String?)
+  Cancelled
+  Closed(ContextOpen)
+}
+
+///|
+const ContentContextEvent : String = "openseek-content-context-open"
 
 ///|
 fn event_element(event : @dom.Event) -> @dom.Element? {
@@ -75,45 +82,39 @@ fn event_element(event : @dom.Event) -> @dom.Element? {
 }
 
 ///|
-fn selected_at(
+fn element_context(
   element : @dom.Element,
-  x : Int,
-  y : Int,
-  keyboard : Bool,
-) -> String? {
-  guard browser_selection().to_option() is Some(selection) &&
-    !selection.collapsed() &&
-    selection.count() > 0 else {
-    return None
+  region : @dom.Element,
+) -> ContextTarget {
+  if element.closest("[data-context-file]") is Some(file) &&
+    region.contains(file.as_node()) &&
+    file.get_attribute("data-context-file") is Some(path) {
+    return FileLink(
+      path,
+      workspace_file=file
+        .get_attribute("data-context-workspace-file")
+        .filter(path => !path.is_empty()),
+    )
   }
-  let text = selection.text()
-  guard !text.is_empty() else { return None }
-  for index in 0..<selection.count() {
-    let range = selection.range(index)
-    if keyboard {
-      let intersects : Bool = @js.Error_::wrap(() => {
-        @js.Value::cast_from(range.intersects(element))
-      }) catch {
-        _ => false
-      }
-      if intersects {
-        return Some(text)
-      }
-    }
-    for rect in range.rects() {
-      if x.to_double() >= rect.get_left() &&
-        x.to_double() <= rect.get_right() &&
-        y.to_double() >= rect.get_top() &&
-        y.to_double() <= rect.get_bottom() {
-        return Some(text)
-      }
-    }
+  guard element.closest("a[href]") is Some(anchor) &&
+    region.contains(anchor.as_node()) &&
+    !anchor.has_attribute("download") else {
+    return NoTarget
   }
-  None
+  match anchor_protocol(anchor).to_lower() {
+    "http:" | "https:" => WebLink(anchor_href(anchor))
+    "mailto:" => {
+      let href = anchor.get_attribute("href").unwrap_or(anchor_href(anchor))
+      let raw = href[7:].split("?").next().unwrap_or(href[7:])
+      let address = @uri.decode_component(raw)
+      EmailLink(url=anchor_href(anchor), address~)
+    }
+    _ => NoTarget
+  }
 }
 
 ///|
-fn keyboard_anchor(element : @dom.Element) -> (Int, Int) {
+fn context_keyboard_anchor(element : @dom.Element) -> (Int32, Int32) {
   let rect = if browser_selection().to_option() is Some(selection) &&
     selection.count() > 0 {
     let rect = selection.range(0).bounds()
@@ -125,181 +126,36 @@ fn keyboard_anchor(element : @dom.Element) -> (Int, Int) {
   } else {
     element.get_bounding_client_rect()
   }
-  (
-    @math.round(rect.get_left()).to_int(),
-    @math.round(rect.get_bottom()).to_int(),
-  )
+  (rect.get_left().round().to_int(), rect.get_bottom().round().to_int())
 }
 
 ///|
-fn element_context(element : @dom.Element) -> ContextTarget {
-  if element.closest("[data-context-file]") is Some(file) &&
-    file.get_attribute("data-context-file") is Some(path) {
-    return FileLink(path)
-  }
-  guard element.closest("a[href]") is Some(anchor) &&
-    !anchor.has_attribute("download") else {
-    return NoTarget
-  }
-  match anchor_protocol(anchor).to_lower() {
-    "http:" | "https:" => WebLink(anchor_href(anchor))
-    "mailto:" => {
-      let href = anchor.get_attribute("href").unwrap_or(anchor_href(anchor))
-      let raw = href[7:].split("?").next().unwrap_or(href[7:]).to_owned()
-      let address = @js.Error_::wrap(() => {
-        @js.Value::cast_from(decode_uri_component(raw))
-      }) catch {
-        _ => raw
-      }
-      EmailLink(url=anchor_href(anchor), address~)
-    }
-    _ => NoTarget
-  }
+fn context_editable(element : @dom.Element) -> Bool {
+  element.closest("input, textarea, select, [contenteditable]") is Some(control) &&
+  control.get_attribute("contenteditable") != Some("false")
 }
 
 ///|
-fn discard_temporary_focus(element : @dom.Element?) -> Unit {
-  if element is Some(element) &&
-    element.get_attribute("id") is Some(id) &&
-    element.get_attribute(TemporaryFocusAttribute) == Some(id) {
-    element.remove_attribute(TemporaryFocusAttribute)
-    element.remove_attribute("id")
+fn context_focus_id(region : String) -> String? {
+  guard @dom.document().get_active_element() is Some(active) &&
+    active.to_html_element() is Some(_) &&
+    !active.matches("body") else {
+    return None
   }
-}
-
-///|
-fn install_context_menu_listener(
-  close : () -> Unit,
-  open : (ContextRequest, String?, Int, Int) -> Unit,
-) -> () -> Unit {
-  let document = @dom.document()
-  let mut remembered_selection : (Int, Int, String?)? = None
-  let mut temporary_focus : @dom.Element? = None
-  let mut next_focus_id = 0
-  let remember_focus = () => {
-    discard_temporary_focus(temporary_focus)
-    temporary_focus = None
-    guard document.get_active_element() is Some(active) &&
-      active.to_html_element() is Some(_) &&
-      !active.matches("body") else {
-      return None
-    }
-    if active.get_attribute("id") is Some(id) && !id.is_empty() {
-      return Some(id)
-    }
-    next_focus_id += 1
-    let id = "app-context-focus:\{next_focus_id}"
-    active.set_attribute("id", id)
-    active.set_attribute(TemporaryFocusAttribute, id)
-    temporary_focus = Some(active)
-    Some(id)
+  if active.get_attribute("id") is Some(id) && !id.is_empty() {
+    return Some(id)
   }
-  let on_mouse_down : @dom.Listener = event => {
-    guard event.to_mouse_event() is Some(mouse) &&
-      mouse.get_button() == 2 &&
-      event_element(event) is Some(element) else {
-      return
-    }
-    let x = mouse.get_client_x()
-    let y = mouse.get_client_y()
-    remembered_selection = Some((x, y, selected_at(element, x, y, false)))
+  let id = "content-context-focus:\{region}"
+  // A previous invocation may have focused a different unnamed element.
+  // Keep this region's temporary restore target unique across invocations.
+  if @dom.document().get_element_by_id(id).to_option() is Some(previous) &&
+    previous.get_attribute(TemporaryFocusAttribute) == Some(id) {
+    previous.remove_attribute("id")
+    previous.remove_attribute(TemporaryFocusAttribute)
   }
-  // Capture closes the previous menu even when another owner stops bubbling.
-  let on_context_capture : @dom.Listener = _ => {
-    discard_temporary_focus(temporary_focus)
-    temporary_focus = None
-    close()
-  }
-  // Other owners get first refusal through ordinary DOM bubbling.
-  let on_context_menu : @dom.Listener = event => {
-    guard !event.get_default_prevented() &&
-      event_element(event) is Some(element) &&
-      event.to_mouse_event() is Some(mouse) else {
-      return
-    }
-    if element.closest("input, textarea, select, [contenteditable]")
-      is Some(control) &&
-      control.get_attribute("contenteditable") != Some("false") {
-      return
-    }
-    event.prevent_default()
-    let x = mouse.get_client_x()
-    let y = mouse.get_client_y()
-    let keyboard = x == 0 && y == 0
-    let mut selected_text = selected_at(element, x, y, keyboard)
-    if selected_text is None &&
-      remembered_selection is Some((old_x, old_y, text)) &&
-      (old_x.to_double() - x.to_double()).abs() <= 2 &&
-      (old_y.to_double() - y.to_double()).abs() <= 2 {
-      selected_text = text
-    }
-    remembered_selection = None
-    let (x, y) = if keyboard {
-      keyboard_anchor(element)
-    } else {
-      (@math.round(x.to_double()).to_int(), @math.round(y.to_double()).to_int())
-    }
-    open(
-      { target: element_context(element), selected_text, },
-      remember_focus(),
-      x,
-      y,
-    )
-  }
-  document.add_event_listener_with_options(
-    "mousedown",
-    on_mouse_down,
-    capture=true,
-  )
-  document.add_event_listener_with_options(
-    "contextmenu",
-    on_context_capture,
-    capture=true,
-  )
-  document.add_event_listener("contextmenu", on_context_menu)
-  () => {
-    document.remove_event_listener_with_options(
-      "mousedown",
-      on_mouse_down,
-      capture=true,
-    )
-    document.remove_event_listener_with_options(
-      "contextmenu",
-      on_context_capture,
-      capture=true,
-    )
-    document.remove_event_listener("contextmenu", on_context_menu)
-    discard_temporary_focus(temporary_focus)
-  }
-}
-
-///|
-priv suberror ContextMenuSubscription {
-  ContextMenuSubscription(@cmd.Emit[ContextMsg])
-}
-
-///|
-fn context_menu_subscription(emit : @cmd.Emit[ContextMsg]) -> @sub.Sub {
-  @sub.custom_sub("app-context-menu", Global, ContextMenuSubscription(emit), (
-    payload,
-    scheduler,
-  ) => {
-    guard payload is ContextMenuSubscription(emit) else { return None }
-    let mut emit = emit
-    let unload = install_context_menu_listener(
-      () => scheduler.add(emit(CloseContext)),
-      (request, restore, x, y) => {
-        scheduler.add(emit(Requested(request, x, y, restore)))
-      },
-    )
-    Some({
-      unload: _ => unload(),
-      update_tagger: payload => {
-        guard payload is ContextMenuSubscription(next) else { return }
-        emit = next
-      },
-    })
-  })
+  active.set_attribute("id", id)
+  active.set_attribute(TemporaryFocusAttribute, id)
+  Some(id)
 }
 
 ///|
@@ -308,12 +164,13 @@ fn context_item(
   title : String,
   icon : @html.Html,
   command : @cmd.Cmd,
+  enabled~ : Bool = true,
 ) -> Entry {
   Action({
     label,
     title,
     icon: Some(icon),
-    enabled: true,
+    enabled,
     destructive: false,
     command,
   })
@@ -325,31 +182,35 @@ fn copy_item(label : String, title : String, text : String) -> Entry {
 }
 
 ///|
-fn reveal_label(platform : ClientPlatform) -> String? {
+fn reveal_label(
+  locale~ : @i18n.Locale = English,
+  platform : ClientPlatform,
+) -> String? {
   match platform {
-    MacOS => Some("Show in Finder")
-    Windows => Some("Show in File Explorer")
-    Linux => Some("Show in Folder")
+    MacOS => Some(ui(locale, ShowFinder))
+    Windows => Some(ui(locale, ShowExplorer))
+    Linux => Some(ui(locale, ShowFolder))
     Web => None
   }
 }
 
 ///|
 fn context_definition(
+  locale~ : @i18n.Locale = English,
   input : ContextInput,
-  request : ContextRequest,
+  request : ContextTarget,
   actions : ContextActions,
 ) -> Definition? {
   let navigation : Array[Entry] = []
   let clipboard : Array[Entry] = []
-  match request.target {
+  match request {
     NoTarget => ()
     WebLink(url) => {
       if input.platform is Web {
         navigation.push(
           context_item(
-            "Open in New Tab",
-            "Open in New Tab",
+            ui(locale, OpenNewTab),
+            ui(locale, OpenNewTab),
             @icons.icon_link_external(),
             (actions.open_link)(url),
           ),
@@ -358,8 +219,8 @@ fn context_definition(
         if input.open_web_links_in_app {
           navigation.push(
             context_item(
-              "Open",
-              "Open",
+              ui(locale, OpenLabel),
+              ui(locale, OpenLabel),
               @icons.icon_link_external(),
               (actions.open_link)(url),
             ),
@@ -367,38 +228,54 @@ fn context_definition(
         }
         navigation.push(
           context_item(
-            "Open in Default Browser",
-            "Open in the system default browser",
+            ui(locale, OpenDefaultBrowser),
+            ui(locale, OpenSystemBrowser),
             @icons.icon_link_external(),
             (actions.open_external_link)(url),
           ),
         )
       }
-      clipboard.push(copy_item("Copy Link", "Copy link address", url))
+      clipboard.push(
+        copy_item(ui(locale, CopyLink), ui(locale, CopyLinkAddress), url),
+      )
     }
     EmailLink(url~, address~) => {
       navigation.push(
         context_item(
-          "Open",
-          "Open email link",
+          ui(locale, OpenLabel),
+          ui(locale, OpenEmail),
           @icons.icon_link_external(),
           (actions.open_link)(url),
         ),
       )
       clipboard.push(
-        copy_item("Copy Email Address", "Copy email address", address),
+        copy_item(ui(locale, CopyEmail), ui(locale, CopyEmailHint), address),
       )
     }
-    FileLink(path) => {
+    FileLink(path, workspace_file~) => {
       navigation.push(
         context_item(
-          "Open",
-          "Open file",
+          ui(locale, OpenLabel),
+          ui(locale, OpenFile),
           @icons.icon_link_external(),
           (actions.open_file)(path),
         ),
       )
-      if input.reveal_files && reveal_label(input.platform) is Some(label) {
+      let lower = path.to_lower()
+      if input.preview_files &&
+        workspace_file is Some(file) &&
+        (lower.has_suffix(".html") || lower.has_suffix(".htm")) {
+        navigation.push(
+          context_item(
+            ui(locale, PreviewFile),
+            ui(locale, PreviewFile),
+            @icons.icon_eye(),
+            (actions.preview_file)(file),
+          ),
+        )
+      }
+      if input.reveal_files &&
+        reveal_label(locale~, input.platform) is Some(label) {
         navigation.push(
           context_item(
             label,
@@ -408,92 +285,266 @@ fn context_definition(
           ),
         )
       }
-      clipboard.push(copy_item("Copy Path", "Copy file path", path))
+      if input.share_files && workspace_file is Some(path) {
+        navigation.push(
+          context_item(
+            ui(locale, ShareFile),
+            ui(locale, ShareFile),
+            @icons.icon_link_external(),
+            (actions.share_file)(path),
+          ),
+        )
+      }
+      if input.download_files && workspace_file is Some(path) {
+        navigation.push(
+          context_item(
+            ui(locale, DownloadToLocal),
+            ui(locale, DownloadToLocal),
+            @icons.icon_arrow_down(),
+            (actions.download_file)(path),
+            enabled=!input.downloading,
+          ),
+        )
+      }
+      clipboard.push(
+        copy_item(ui(locale, CopyPath), ui(locale, CopyFilePath), path),
+      )
     }
   }
-  if request.selected_text is Some(text) {
-    clipboard.insert(0, copy_item("Copy", "Copy selected text", text))
-  }
   guard !navigation.is_empty() || !clipboard.is_empty() else { return None }
-  let entries = navigation
   if !navigation.is_empty() && !clipboard.is_empty() {
-    entries.push(Separator)
+    navigation.push(Separator)
   }
-  for entry in clipboard {
-    entries.push(entry)
-  }
-  Some({ label: "Context menu", entries, })
+  navigation.append(clipboard)
+  Some({ label: ui(locale, ContextMenu), entries: navigation, })
 }
 
 ///|
-fn ContextOpen::as_menu_open(self : ContextOpen) -> Open {
-  {
-    target: GlobalContextTarget,
-    anchor: Pointer(self.x, self.y),
-    restore_focus_id: self.restore_focus_id,
+/// Register a content region, without installing RUI's menu keyboard handler
+/// on its descendants. Nested controls and editable elements retain first refusal.
+pub fn content_attrs(region : String) -> @html.Attrs {
+  let request = (event : @dom.Event, x, y, keyboard, wait_for_release) => {
+    guard !event.get_default_prevented() &&
+      event_element(event) is Some(element) &&
+      !context_editable(element) &&
+      event.current_target().to_option().bind(target => target.to_element())
+      is Some(container) &&
+      element.closest("[data-content-context]") is Some(owner) &&
+      owner.is_same_node(container.as_node()) else {
+      return @cmd.none
+    }
+    let target = element_context(element, container)
+    guard target != NoTarget else { return @cmd.none }
+    event.prevent_default()
+    event.stop_propagation()
+    let (x, y) = if keyboard {
+      context_keyboard_anchor(element)
+    } else {
+      (x, y)
+    }
+    let context : ContextOpen = {
+      request: target,
+      open: {
+        target: "content-context:" + region,
+        anchor: Pointer(x, y),
+        restore_focus_id: context_focus_id(region),
+      },
+    }
+    @cmd.custom_cmd(_ => {
+      // An internal, typed in-memory event, not a JSON wire message.
+      let event = @dom.CustomEvent::new(
+        ContentContextEvent,
+        detail=@js.Optional::from_option(
+          Some(@js.Value::cast_from(Requested(context, wait_for_release~))),
+        ),
+      )
+      @dom.document().as_event_target().dispatch_event(event.as_event())
+    })
   }
+  @html.Attrs::build()
+  .data_set("content-context", region)
+  .on_contextmenu(event => {
+    let x = event.get_client_x().to_int()
+    let y = event.get_client_y().to_int()
+    // An auto popover opened during the press can be dismissed by the
+    // browser on release of the same right click.
+    request(
+      event.as_event(),
+      x,
+      y,
+      x == 0 && y == 0,
+      (event.get_buttons() & 2) != 0,
+    )
+  })
+  .on_keydown(event => {
+    guard !event.is_composing() &&
+      !event.repeat() &&
+      (
+        event.key() == "ContextMenu" ||
+        (event.key() == "F10" && event.shift_key())
+      ) else {
+      return @cmd.none
+    }
+    request(event.as_event(), 0, 0, true, false)
+  })
 }
 
 ///|
-/// Own the application shell's fallback context menu. More-specific controls
-/// run first through ordinary DOM bubbling; unclaimed events are either
-/// converted into this themed menu or suppressed when they have no action.
+/// Add a trigger to content with no suitable owning element of its own.
+pub fn content_region(region : String, content : @html.Html) -> @html.Html {
+  @html.div(style=["display:contents"], attrs=content_attrs(region), content)
+}
+
+///|
+priv suberror ContextSubscription {
+  ContextSubscription(@cmd.Emit[ContextMsg])
+}
+
+///|
+fn context_subscription(emit : @cmd.Emit[ContextMsg]) -> @sub.Sub {
+  @sub.custom_sub("content-context-open", Local, ContextSubscription(emit), (
+    payload,
+    scheduler,
+  ) => {
+    guard payload is ContextSubscription(emit) else { return None }
+    let mut emit = emit
+    let target = @dom.document().as_event_target()
+    let window = @dom.window().as_event_target()
+    let listener : @dom.Listener = event => {
+      if event.to_custom_event() is Some(event) {
+        scheduler.add(emit(event.get_detail().cast()))
+      }
+    }
+    let release : @dom.Listener = event => {
+      if event.to_mouse_event() is Some(mouse) && mouse.get_button() == 2 {
+        let region = event_element(event)
+          .bind(element => element.closest("[data-content-context]"))
+          .bind(element => element.get_attribute("data-content-context"))
+        scheduler.add(
+          emit(Released(region.map(region => "content-context:" + region))),
+        )
+      }
+    }
+    let cancel : @dom.Listener = _ => scheduler.add(emit(Cancelled))
+    target.add_event_listener(ContentContextEvent, listener)
+    target.add_event_listener_with_options("mouseup", release, capture=true)
+    window.add_event_listener("blur", cancel)
+    Some({
+      unload: _ => {
+        target.remove_event_listener(ContentContextEvent, listener)
+        target.remove_event_listener_with_options(
+          "mouseup",
+          release,
+          capture=true,
+        )
+        window.remove_event_listener("blur", cancel)
+      },
+      update_tagger: payload => {
+        if payload is ContextSubscription(next) {
+          emit = next
+        }
+      },
+    })
+  })
+}
+
+///|
+/// Only the open menu is a RUI surface. Changing conversation/workspace drops
+/// its request so file actions cannot be applied to a different owner.
 pub fn context_component(
+  locale : @rabbita.Val[@i18n.Locale],
   input : @rabbita.Val[ContextInput],
   actions : ContextActions,
 ) -> @rabbita.Val[@html.Html] {
   let (state, emit) = @rabbita.create_state_with_input(
     input~,
-    init=(_, _) => ({ open_context: None, }, @cmd.none),
-    update=(_state, input, msg, _) => {
+    init=(_, _) => (NoContextMenu, @cmd.none),
+    update=(state, input, msg, _) => {
       match msg {
-        Requested(request, x, y, restore_focus_id) => {
-          guard context_definition(input, request, actions) is Some(definition) &&
-            definition.enabled_indices() is [_, ..] else {
-            return ({ open_context: None, }, @cmd.none)
-          }
-          let open : ContextOpen = { request, x, y, restore_focus_id, }
+        Requested(open, wait_for_release~) =>
           (
-            { open_context: Some(open), },
-            @cmd.batch([
-              position(GlobalContextTarget, Pointer(x, y)),
-              focus_element(menu_id(GlobalContextTarget), true),
-            ]),
+            if wait_for_release {
+              WaitingForRelease(input.scope, open)
+            } else {
+              Visible(input.scope, open)
+            },
+            @cmd.none,
           )
-        }
-        CloseContext => ({ open_context: None, }, @cmd.none)
+        Released(region) =>
+          if state is WaitingForRelease(scope, open) {
+            (
+              if scope == input.scope && region == Some(open.open.target) {
+                Visible(scope, open)
+              } else {
+                NoContextMenu
+              },
+              @cmd.none,
+            )
+          } else {
+            (state, @cmd.none)
+          }
+        Cancelled =>
+          (
+            if state is WaitingForRelease(_, _) {
+              NoContextMenu
+            } else {
+              state
+            },
+            @cmd.none,
+          )
+        Closed(open) =>
+          (
+            if state is Visible(_, current) && current == open {
+              NoContextMenu
+            } else {
+              state
+            },
+            @cmd.none,
+          )
       }
     },
-    subscriptions=(state, input, emit) => {
-      let requests = context_menu_subscription(emit)
-      guard state.open_context is Some(open) else { return requests }
-      let enabled = context_definition(input, open.request, actions).map(definition => {
-        definition.enabled_indices()
-      })
-      let focus = focus_subscription(
-        GlobalContextTarget,
-        enabled,
-        emit.map((_ : Unit) => CloseContext),
-      )
-      @sub.batch([
-        requests,
-        dismiss_subscription(
-          GlobalContextTarget,
-          emit.map((_ : Unit) => CloseContext),
-          dismiss_on_context=false,
-        ),
-        focus,
-      ])
+    subscriptions=(state, _, emit) => {
+      let requests = context_subscription(emit)
+      if state is Visible(_, open) {
+        @sub.batch([
+          requests,
+          @dismiss.on_back("content-context-back", level=TopLayer, _ => {
+            emit(Closed(open))
+          }),
+          @sub.on_resize(_ => emit(Closed(open))),
+        ])
+      } else {
+        requests
+      }
     },
   )
-  state.map2(input, (state, input) => {
-    guard state.open_context is Some(open) &&
-      context_definition(input, open.request, actions) is Some(definition) &&
-      !definition.enabled_indices().is_empty() else {
-      return @html.nothing
-    }
-    render_menu(open.as_menu_open(), definition, emit(CloseContext))
-  })
+  state.switch_by(
+    current => {
+      guard current is Visible(scope, context) else {
+        return @rabbita.Val::constant(@html.nothing)
+      }
+      menu_component(
+        input.map2(locale, (input, locale) => (input, locale)),
+        context.open,
+        pair => {
+          let (input, locale) = pair
+          if input.scope == scope {
+            context_definition(locale~, input, context.request, actions)
+          } else {
+            None
+          }
+        },
+        emit(Closed(context)),
+      )
+    },
+    by=current => {
+      if current is Visible(scope, context) {
+        scope + context.open.key() + Repr::Repr(context.request).to_string()
+      } else {
+        "closed"
+      }
+    },
+  )
 }
 
 ///|

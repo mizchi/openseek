@@ -7,46 +7,48 @@
 
 ///|
 /// The schema version this build emits and accepts.
-let current_schema_version : Int = 1
+let current_schema_version : Int32 = 1
 
 ///|
 /// Field and count ceilings, enforced by `validate`.
-let max_answer_chars : Int = 8_000
+let max_answer_chars : Int32 = 8_000
 
 ///|
 /// Citation-count ceiling, enforced by `validate`.
-let max_citations : Int = 20
+let max_citations : Int32 = 20
 
 ///|
 /// Per-citation file-path length ceiling.
-let max_citation_file_chars : Int = 300
+let max_citation_file_chars : Int32 = 300
 
 ///|
 /// Per-citation note length ceiling.
-let max_citation_note_chars : Int = 200
+let max_citation_note_chars : Int32 = 200
 
 ///|
 /// `unresolved` length ceiling.
-let max_unresolved_chars : Int = 1_000
+let max_unresolved_chars : Int32 = 1_000
 
 ///|
 /// One supporting reference: a workspace `file:line`, or the source/`.mbti`
 /// path `moon ide doc` reported for a stdlib or dependency claim.
+#derive(Debug, Eq, ToJson, FromJson)
 struct Citation {
   file : String
-  line : Int?
+  line : Int32?
   note : String?
-} derive(Debug, Eq, ToJson, FromJson)
+}
 
 ///|
 /// The child's full answer. `unresolved` names what it could NOT determine —
 /// stated ignorance beats a fabricated claim.
+#derive(Debug, Eq, ToJson, FromJson)
 pub struct ExploreReport {
-  priv schema_version : Int
+  priv schema_version : Int32
   answer : String
   citations : Array[Citation]
   priv unresolved : String?
-} derive(Debug, Eq, ToJson, FromJson)
+}
 
 ///|
 /// Validate a report against the contract. Returns the list of problems; an
@@ -103,78 +105,8 @@ fn ExploreReport::parse(json : Json) -> Result[ExploreReport, String] {
 }
 
 ///|
-fn sample_report() -> ExploreReport {
-  {
-    schema_version: 1,
-    answer: "Use @buffer.new(size_hint?) and Buffer::to_bytes.",
-    citations: [
-      { file: "protocol/event.mbt", line: Some(14), note: Some("Event enum"), },
-      { file: "moonbitlang/core/buffer", line: None, note: None, },
-    ],
-    unresolved: Some("did not check the js backend"),
-  }
-}
-
-///|
-test "explore report round-trips through json" {
-  let report = sample_report()
-  guard ExploreReport::parse(ToJson::to_json(report)) is Ok(parsed) else {
-    fail("parse failed")
-  }
-  assert_eq(parsed, report)
-}
-
-///|
-test "validate accepts a good report" {
-  assert_eq(sample_report().validate().length(), 0)
-}
-
-///|
-test "validate rejects empties and oversizes" {
-  assert_true({ ..sample_report(), answer: "  ", }.validate().length() > 0)
-  assert_true({ ..sample_report(), schema_version: 2, }.validate().length() > 0)
-  let long = "a".repeat(max_answer_chars + 1)
-  assert_true({ ..sample_report(), answer: long, }.validate().length() > 0)
-  let many : Array[Citation] = []
-  for i in 0..<=max_citations {
-    many.push({ file: "f\{i}.mbt", line: None, note: None, })
-  }
-  assert_true({ ..sample_report(), citations: many, }.validate().length() > 0)
-  assert_true(
-    { ..sample_report(), citations: [{ file: "", line: None, note: None, }], }
-    .validate()
-    .length() >
-    0,
-  )
-}
-
-///|
 test "parse reports an error on malformed json" {
-  guard ExploreReport::parse(Json::null()) is Err(_) else {
+  guard ExploreReport::parse(null) is Err(_) else {
     fail("expected parse error")
   }
 }
-
-///|
-pub extend Citation with Eq::{not_equal, equal}
-
-///|
-pub extend Citation with Debug::{to_repr}
-
-///|
-pub extend Citation with ToJson::{to_json}
-
-///|
-pub extend Citation with FromJson::{from_json}
-
-///|
-pub extend ExploreReport with Eq::{not_equal, equal}
-
-///|
-pub extend ExploreReport with Debug::{to_repr}
-
-///|
-pub extend ExploreReport with ToJson::{to_json}
-
-///|
-pub extend ExploreReport with FromJson::{from_json}

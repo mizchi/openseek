@@ -20,7 +20,7 @@ struct ScrollableElementDom {
   mut horizontal_fade : Bool
   mut mouse_is_over : Bool
   mut is_dragging : Bool
-  mut hide_generation : Int
+  mut hide_generation : Int32
   mut hide_timeout : @base_common.Disposable?
   mut disposed : Bool
 }
@@ -67,8 +67,8 @@ let scrollbar_hide_timeout_ms = 500
 ///|
 pub fn ScrollableElementDom::ScrollableElementDom(
   content_class : String,
-  vertical_size? : Double = default_scrollbar_size,
-  horizontal_size? : Double = default_scrollbar_size,
+  vertical_size~ : Double = default_scrollbar_size,
+  horizontal_size~ : Double = default_scrollbar_size,
   content? : @rdom.Element,
 ) -> ScrollableElementDom {
   let document = @rdom.document()
@@ -465,9 +465,9 @@ pub fn ScrollableElementDom::desired_position_from_track(
 ) -> Double {
   let rect = self.track(vertical).get_bounding_client_rect()
   let offset = if vertical {
-    mouse.get_client_y().to_double() - rect.get_top()
+    mouse.get_client_y() - rect.get_top()
   } else {
-    mouse.get_client_x().to_double() - rect.get_left()
+    mouse.get_client_x() - rect.get_left()
   }
   self.state(vertical).desired_position_from_offset(offset)
 }
@@ -504,8 +504,8 @@ pub fn ScrollableElementDom::native_scroll_to(
 ///|
 pub fn ScrollableElementDom::native_scroll_by(
   self : ScrollableElementDom,
-  delta_left? : Double = 0.0,
-  delta_top? : Double = 0.0,
+  delta_left~ : Double = 0.0,
+  delta_top~ : Double = 0.0,
 ) -> Unit {
   self.content.set_scroll_top(self.content.get_scroll_top() + delta_top)
   self.content.set_scroll_left(self.content.get_scroll_left() + delta_left)
@@ -538,11 +538,11 @@ let scroll_wheel_sensitivity : Double = 50.0
 /// classified physical-wheel smooth path and the trackpad immediate path.
 pub fn mouse_wheel_scroll_deltas(
   event : StandardWheelEvent,
-  alt_key? : Bool = false,
-  shift_key? : Bool = false,
-  mouse_wheel_scroll_sensitivity? : Double = 1.0,
-  fast_scroll_sensitivity? : Double = 5.0,
-  scroll_predominant_axis? : Bool = true,
+  alt_key~ : Bool = false,
+  shift_key~ : Bool = false,
+  mouse_wheel_scroll_sensitivity~ : Double = 1.0,
+  fast_scroll_sensitivity~ : Double = 5.0,
+  scroll_predominant_axis~ : Bool = true,
 ) -> (Double, Double) {
   let mut delta_y = event.delta_y * mouse_wheel_scroll_sensitivity
   let mut delta_x = event.delta_x * mouse_wheel_scroll_sensitivity
@@ -586,8 +586,8 @@ fn away_from_zero(value : Double) -> Double {
 ///|
 pub fn drag_coord(mouse : @rdom.MouseEvent, vertical : Bool) -> Double {
   if vertical {
-    mouse.get_client_y().to_double()
+    mouse.get_client_y()
   } else {
-    mouse.get_client_x().to_double()
+    mouse.get_client_x()
   }
 }

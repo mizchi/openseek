@@ -1,12 +1,4 @@
 ///|
-priv struct CodexRequestQuestion {
-  id : String
-  header : String
-  question : String
-  options : Array[(String, String)]
-}
-
-///|
 /// The string members of a JSON array; every other value is ignored.
 fn json_string_parts(values : Array[Json]) -> Array[String] {
   [
@@ -19,6 +11,7 @@ fn json_string_parts(values : Array[Json]) -> Array[String] {
 /// remains available below for diagnostics and fields this client does not yet
 /// understand.
 fn CodexRequestInput::approval_details(
+  locale~ : @i18n.Locale = English,
   self : CodexRequestInput,
 ) -> Array[@html.Html] {
   guard self.params is Object(fields) else { return [] }
@@ -48,7 +41,10 @@ fn CodexRequestInput::approval_details(
     }
     details.push(
       @html.div(class="codex-request-detail", [
-        @html.div(class="codex-request-detail-label", "Network destination"),
+        @html.div(
+          class="codex-request-detail-label",
+          ui(locale, NetworkDestination),
+        ),
         @html.code(class="codex-request-value", destination),
       ]),
     )
@@ -68,7 +64,10 @@ fn CodexRequestInput::approval_details(
     if !commands.is_empty() {
       details.push(
         @html.div(class="codex-request-detail", [
-          @html.div(class="codex-request-detail-label", "Command"),
+          @html.div(
+            class="codex-request-detail-label",
+            ui(locale, CommandLabel),
+          ),
           @html.pre(class="codex-request-command", commands.join("\n")),
         ]),
       )
@@ -77,7 +76,10 @@ fn CodexRequestInput::approval_details(
   if @jsonx.json_text(fields, "cwd") is Some(cwd) && !cwd.is_empty() {
     details.push(
       @html.div(class="codex-request-detail", [
-        @html.div(class="codex-request-detail-label", "Working directory"),
+        @html.div(
+          class="codex-request-detail-label",
+          ui(locale, WorkingDirectory),
+        ),
         @html.code(class="codex-request-value", cwd),
       ]),
     )
@@ -87,7 +89,10 @@ fn CodexRequestInput::approval_details(
     if !parts.is_empty() {
       details.push(
         @html.div(class="codex-request-detail", [
-          @html.div(class="codex-request-detail-label", "Requested rule"),
+          @html.div(
+            class="codex-request-detail-label",
+            ui(locale, RequestedRule),
+          ),
           @html.code(class="codex-request-value", parts.join(" ")),
         ]),
       )
@@ -97,7 +102,7 @@ fn CodexRequestInput::approval_details(
     !grant_root.is_empty() {
     details.push(
       @html.div(class="codex-request-detail", [
-        @html.div(class="codex-request-detail-label", "Allowed path"),
+        @html.div(class="codex-request-detail-label", ui(locale, AllowedPath)),
         @html.code(class="codex-request-value", grant_root),
       ]),
     )
@@ -106,7 +111,10 @@ fn CodexRequestInput::approval_details(
     !(additional_permissions is Null) {
     details.push(
       @html.div(class="codex-request-detail", [
-        @html.div(class="codex-request-detail-label", "Additional permissions"),
+        @html.div(
+          class="codex-request-detail-label",
+          ui(locale, AdditionalPermissions),
+        ),
         @html.pre(
           class="codex-request-command",
           additional_permissions.stringify(indent=2),
@@ -140,6 +148,7 @@ fn CodexRequestInput::approval_decisions(
 /// decision object is authoritative; the top-level proposal is a fallback for
 /// older request payloads.
 fn CodexRequestInput::execpolicy_label(
+  locale~ : @i18n.Locale = English,
   self : CodexRequestInput,
   decision : Json,
 ) -> String {
@@ -156,18 +165,20 @@ fn CodexRequestInput::execpolicy_label(
     parts = json_string_parts(values)
   }
   if parts.is_empty() {
-    "Allow by rule"
+    ui(locale, AllowByRule)
   } else {
-    "Allow by rule: \{parts.join(" ")}"
+    dynamic_text(locale, DRule(parts.join(" ").to_string()))
   }
 }
 
 ///|
 fn CodexRequestInput::approval_actions(
+  locale~ : @i18n.Locale = English,
   self : CodexRequestInput,
   identity : Identity,
   action_emit : @cmd.Emit[Action],
 ) -> @html.Html {
+  ignore(locale)
   let controls : Array[@html.Html] = []
   for decision in self.approval_decisions() {
     match decision {
@@ -182,7 +193,7 @@ fn CodexRequestInput::approval_actions(
                 decision~,
               ),
             ),
-            "Approve once",
+            ui(locale, ApproveOnce),
           ),
         )
       String("acceptForSession") =>
@@ -196,7 +207,7 @@ fn CodexRequestInput::approval_actions(
                 decision~,
               ),
             ),
-            "Approve for session",
+            ui(locale, ApproveSession),
           ),
         )
       String("decline") =>
@@ -210,7 +221,7 @@ fn CodexRequestInput::approval_actions(
                 decision~,
               ),
             ),
-            "Decline",
+            ui(locale, DeclineLabel),
           ),
         )
       String("cancel") =>
@@ -224,7 +235,7 @@ fn CodexRequestInput::approval_actions(
                 decision~,
               ),
             ),
-            "Cancel",
+            ui(locale, CancelLabel),
           ),
         )
       Object(fields) if fields.get("acceptWithExecpolicyAmendment") is Some(_) =>
@@ -238,7 +249,7 @@ fn CodexRequestInput::approval_actions(
                 decision~,
               ),
             ),
-            self.execpolicy_label(decision),
+            self.execpolicy_label(locale~, decision),
           ),
         )
       _ => ()
@@ -248,7 +259,7 @@ fn CodexRequestInput::approval_actions(
     controls.push(
       @html.span(
         class="codex-request-unsupported",
-        "This app version cannot answer the advertised approval choices.",
+        ui(locale, UnsupportedChoices),
       ),
     )
   }
@@ -256,76 +267,55 @@ fn CodexRequestInput::approval_actions(
 }
 
 ///|
-fn CodexRequestInput::questions(
-  self : CodexRequestInput,
-) -> Array[CodexRequestQuestion] {
-  guard self.params is Object(fields) &&
-    fields.get("questions") is Some(Array(values)) else {
-    return []
-  }
-  let questions : Array[CodexRequestQuestion] = []
-  for value in values {
-    guard value is Object(question) &&
-      @jsonx.json_text(question, "id") is Some(id) else {
-      continue
-    }
-    let options : Array[(String, String)] = []
-    if question.get("options") is Some(Array(values)) {
-      for value in values {
-        if value is Object(option) &&
-          @jsonx.json_text(option, "label") is Some(label) {
-          options.push(
-            (label, @jsonx.json_text(option, "description").unwrap_or("")),
-          )
-        }
-      }
-    }
-    questions.push({
-      id,
-      header: @jsonx.json_text(question, "header").unwrap_or("Question"),
-      question: @jsonx.json_text(question, "question").unwrap_or(""),
-      options,
-    })
-  }
-  questions
-}
-
-///|
 fn CodexRequestInput::raw_details(
+  locale~ : @i18n.Locale = English,
   self : CodexRequestInput,
   open~ : Bool,
 ) -> @html.Html {
+  ignore(locale)
   @html.details(class="codex-request-raw", open~, [
-    @html.summary(class="codex-request-raw-summary", "Show details"),
+    @html.summary(class="codex-request-raw-summary", ui(locale, ShowDetails)),
     @html.pre(class="codex-raw", self.params.stringify(indent=2)),
   ])
 }
 
 ///|
 fn CodexRequestInput::render(
+  locale~ : @i18n.Locale = English,
   self : CodexRequestInput,
   identity : Identity,
   action_emit : @cmd.Emit[Action],
 ) -> @html.Html {
-  let body : Array[@html.Html] = [
-    @html.div(
-      class="codex-request-title",
-      match self.method_ {
-        "item/commandExecution/requestApproval" =>
-          if self.params is Object(fields) &&
-            fields.get("networkApprovalContext") is Some(Object(_)) {
-            "Network access approval"
-          } else {
-            "Command approval"
-          }
-        "item/fileChange/requestApproval" => "File change approval"
-        "item/permissions/requestApproval" => "Permission request"
-        "item/tool/requestUserInput" => "Codex needs your input"
-        "mcpServer/elicitation/request" => "Tool request"
-        other => other
-      },
-    ),
-  ]
+  if self.method_ == "item/tool/requestUserInput" {
+    return self.question_draft.view(
+      self.questions,
+      self.request_key,
+      locale,
+      disabled=!self.connected,
+      action_emit.map(action => {
+        CodexQuestionChanged(identity~, request_key=self.request_key, action~)
+      }),
+    )
+  }
+  ignore(locale)
+  let heading = @html.span(
+    class="codex-request-title",
+    match self.method_ {
+      "item/commandExecution/requestApproval" =>
+        if self.params is Object(fields) &&
+          fields.get("networkApprovalContext") is Some(Object(_)) {
+          ui(locale, NetworkApproval)
+        } else {
+          ui(locale, CommandApproval)
+        }
+      "item/fileChange/requestApproval" => ui(locale, FileApproval)
+      "item/permissions/requestApproval" => ui(locale, PermissionRequest)
+      "item/tool/requestUserInput" => ui(locale, CodexNeedsInput)
+      "mcpServer/elicitation/request" => ui(locale, ToolRequest)
+      other => other
+    },
+  )
+  let body : Array[@html.Html] = []
   if self.params is Object(fields) &&
     @jsonx.json_text(fields, "reason") is Some(reason) &&
     !reason.is_empty() {
@@ -334,12 +324,12 @@ fn CodexRequestInput::render(
   match self.method_ {
     "item/commandExecution/requestApproval"
     | "item/fileChange/requestApproval" => {
-      let details = self.approval_details()
+      let details = self.approval_details(locale~)
       if !details.is_empty() {
         body.push(@html.div(class="codex-request-details", details))
       }
-      body.push(self.raw_details(open=details.is_empty()))
-      body.push(self.approval_actions(identity, action_emit))
+      body.push(self.raw_details(locale~, open=details.is_empty()))
+      body.push(self.approval_actions(locale~, identity, action_emit))
     }
     "item/permissions/requestApproval" => {
       body.push(@html.pre(class="codex-raw", self.params.stringify(indent=2)))
@@ -354,7 +344,7 @@ fn CodexRequestInput::render(
                 decision=Json("accept"),
               ),
             ),
-            "Grant for turn",
+            ui(locale, GrantTurn),
           ),
           @html.button(
             class="codex-request-action",
@@ -365,7 +355,7 @@ fn CodexRequestInput::render(
                 decision=Json("acceptForSession"),
               ),
             ),
-            "Grant for session",
+            ui(locale, GrantSession),
           ),
           @html.button(
             class="codex-request-action codex-request-action-danger",
@@ -376,74 +366,7 @@ fn CodexRequestInput::render(
                 decision=Json("decline"),
               ),
             ),
-            "Deny",
-          ),
-        ]),
-      )
-    }
-    "item/tool/requestUserInput" => {
-      for question in self.questions() {
-        let answer = self.answers.get(question.id).unwrap_or("")
-        let controls : Array[@html.Html] = [
-          @html.div(class="codex-question-header", question.header),
-          @html.div(class="codex-question-text", question.question),
-        ]
-        if !question.options.is_empty() {
-          let options : Array[@html.Html] = []
-          for option in question.options {
-            options.push(
-              @html.button(
-                class=if answer == option.0 {
-                  "codex-option selected"
-                } else {
-                  "codex-option"
-                },
-                on_click=action_emit(
-                  CodexRequestAnswerChanged(
-                    identity~,
-                    request_key=self.request_key,
-                    question_id=question.id,
-                    answer=option.0,
-                  ),
-                ),
-                [
-                  @html.span(class="codex-option-label", option.0),
-                  @html.span(class="codex-option-desc", option.1),
-                ],
-              ),
-            )
-          }
-          controls.push(@html.div(class="codex-options", options))
-        }
-        controls.push(
-          @html.input(
-            value=answer,
-            placeholder="Type an answer",
-            on_input=action_emit.map(value => {
-              CodexRequestAnswerChanged(
-                identity~,
-                request_key=self.request_key,
-                question_id=question.id,
-                answer=value,
-              )
-            }),
-            attrs=@html.Attrs::build().data_set("focus-owner", ""),
-          ),
-        )
-        body.push(@html.div(class="codex-question", controls))
-      }
-      body.push(
-        @html.div(class="codex-request-actions", [
-          @html.button(
-            class="codex-request-action codex-request-action-primary",
-            on_click=action_emit(
-              CodexRequestResponded(
-                identity~,
-                request_key=self.request_key,
-                decision=Json("accept"),
-              ),
-            ),
-            "Submit answers",
+            ui(locale, DenyLabel),
           ),
         ]),
       )
@@ -452,8 +375,15 @@ fn CodexRequestInput::render(
       body.push(@html.pre(class="codex-raw", self.params.stringify(indent=2)))
       body.push(
         @html.textarea(
+          class="field-surface",
           value=self.answers.get("__content").unwrap_or("{}"),
-          placeholder="JSON content required by the tool",
+          placeholder=match locale {
+            SimplifiedChinese => "工具要求的 JSON 内容"
+            TraditionalChinese => "工具要求的 JSON 內容"
+            Japanese => "ツールが要求する JSON の内容"
+            English => "JSON content required by the tool"
+            Spanish => "Contenido JSON requerido por la herramienta"
+          },
           on_input=action_emit.map(value => {
             CodexRequestAnswerChanged(
               identity~,
@@ -477,7 +407,7 @@ fn CodexRequestInput::render(
                 decision=Json("accept"),
               ),
             ),
-            "Submit JSON",
+            ui(locale, SubmitJson),
           ),
           @html.button(
             class="codex-request-action codex-request-action-danger",
@@ -488,7 +418,7 @@ fn CodexRequestInput::render(
                 decision=Json("decline"),
               ),
             ),
-            "Decline",
+            ui(locale, DeclineLabel),
           ),
         ]),
       )
@@ -497,9 +427,44 @@ fn CodexRequestInput::render(
       body.push(
         @html.pre(
           class="codex-raw danger",
-          "Unsupported app-server request:\n" + self.params.stringify(indent=2),
+          ui(locale, UnsupportedRequest) + self.params.stringify(indent=2),
         ),
       )
   }
-  @html.section(class="codex-request", body)
+  let supported = self.method_
+    is ("item/commandExecution/requestApproval"
+    | "item/fileChange/requestApproval"
+    | "item/permissions/requestApproval"
+    | "item/tool/requestUserInput"
+    | "mcpServer/elicitation/request")
+  @html.details(
+    open=self.expanded,
+    class=if supported {
+      "composer-context-row codex-request composer-context-disclosure"
+    } else {
+      "composer-context-row codex-request composer-context-disclosure error"
+    },
+    [
+      @html.summary(
+        attrs=@html.Attrs::build()
+          .class("composer-context-summary")
+          .on_click(event => {
+            // Keep the DOM's open state controlled by this request's identity.
+            // Native summary keyboard activation also dispatches a click.
+            event.prevent_default()
+            action_emit(
+              CodexRequestToggled(identity~, request_key=self.request_key),
+            )
+          }),
+        [
+          @html.span(
+            class="composer-notice-icon",
+            @icons.icon(@icons.icon_question),
+          ),
+          heading,
+        ],
+      ),
+      @html.div(class="composer-context-detail", body),
+    ],
+  )
 }

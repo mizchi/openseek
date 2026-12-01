@@ -37,7 +37,7 @@ async test "suite config parses relative task paths and flattens jobs" {
   @vfs.with_tmpdir(prefix="openseek-prompt-suite-config", root => {
     @fs.mkdir(root + "/suite", recursive=true)
     let suite_file = root + "/suite/suite.json"
-    @fs.write_file(
+    @fs.write_text(
       suite_file,
       suite_config_json().stringify(),
       create_mode=CreateOrTruncate,
@@ -58,7 +58,7 @@ async test "suite config parses relative task paths and flattens jobs" {
     assert_eq(config.problems[1].prompt_label, "Beta Problem")
     let jobs = suite_jobs(config)
     assert_eq(jobs.length(), 12)
-    assert_eq(jobs[0].model.to_string(), "deepseek-v4-flash")
+    assert_eq(jobs[0].model.to_string(), "deepseek-flash")
     assert_eq(jobs[0].problem.id, "alpha")
     assert_eq(jobs[0].repeat_index, 0)
     assert_eq(jobs[3].problem.id, "beta")
@@ -161,7 +161,7 @@ fn validation_for_suite_test(passed : Bool) -> ValidationResult {
 }
 
 ///|
-fn eval_result_for_suite_test(index : Int, success : Bool) -> EvalResult {
+fn eval_result_for_suite_test(index : Int32, success : Bool) -> EvalResult {
   {
     index,
     prompt_label: "alpha:deepseek-v4-flash",
@@ -185,12 +185,6 @@ fn eval_result_for_suite_test(index : Int, success : Bool) -> EvalResult {
     steps: index * 2,
     tool_results: index,
     tool_errors: if success {
-      0
-    } else {
-      1
-    },
-    shell_uses: index,
-    shell_failures: if success {
       0
     } else {
       1
@@ -259,8 +253,29 @@ test "suite report renders markdown and html from shared report frontend" {
   let markdown = suite.markdown()
   assert_true(markdown.contains("Prompt Task Suite Eval"))
   assert_true(markdown.contains("alpha"))
-  assert_true(markdown.contains("Avg Steps"))
+  assert_true(
+    markdown.contains(
+      "| # | Case | Result | Model | Problem | Successes | Avg Steps | Avg Tool Errors | Finished | Validation | Reason | Warnings |",
+    ),
+  )
   let html = suite.html()
   assert_true(html.contains("<html"))
   assert_true(html.contains("trial-card"))
+}
+
+///|
+test "suite models reject two names for the same model" {
+  // `deepseek-flash` is the canonical flash tier and `deepseek-v4-flash` its
+  // retired alias: both parse to one model, whose combos share an output
+  // directory, so a suite must not list both.
+  let fields : Map[String, Json] = {
+    "models": ["deepseek-flash", "deepseek-v4-flash"],
+  }
+  let _ = parse_models(fields) catch {
+    error => {
+      assert_true("\{error}".contains("deepseek-flash twice"))
+      return
+    }
+  }
+  fail("a suite naming one model twice was accepted")
 }

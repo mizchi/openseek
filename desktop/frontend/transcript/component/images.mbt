@@ -3,58 +3,56 @@
 // display data for the conversation currently mounted in the page.
 
 ///|
-#external
-priv type TranscriptImageObserver
-
-///|
-/// Observe only transcript-local image placeholders. Once a placeholder enters
-/// the viewport it is unobserved before its path is sent back to MoonBit, so a
-/// slow host read cannot produce repeated requests.
-extern "js" fn TranscriptImageObserver::install(
+fn transcript_image_observer(
   on_image : (String) -> Unit,
-) -> Self =
-  #| (onImage) => new IntersectionObserver((entries, observer) => {
-  #|   for (const entry of entries) {
-  #|     if (!entry.isIntersecting) continue;
-  #|     observer.unobserve(entry.target);
-  #|     const path = entry.target.dataset.transcriptImage;
-  #|     if (path) onImage(path);
-  #|   }
-  #| })
+) -> @dom.IntersectionObserver {
+  @dom.IntersectionObserver::new((entries, observer) => {
+    for entry in entries {
+      if !image_entry_intersects(entry) {
+        continue
+      }
+      let target = image_entry_target(entry)
+      observer.unobserve(target)
+      if target.get_attribute("data-transcript-image") is Some(path) &&
+        path != "" {
+        on_image(path)
+      }
+    }
+  })
+}
 
 ///|
-extern "js" fn TranscriptImageObserver::scan(
-  self : Self,
+/// Observe every image placeholder currently rendered under `transcript`.
+fn observe_transcript_images(
+  observer : @dom.IntersectionObserver,
   transcript : @dom.Element,
-) -> Unit =
-  #| (self, transcript) => {
-  #|   for (const image of transcript.querySelectorAll("img[data-transcript-image]")) {
-  #|     self.observe(image);
-  #|   }
-  #| }
+) -> Unit {
+  for image in transcript.query_selector_all("img[data-transcript-image]") {
+    observer.observe(image)
+  }
+}
 
 ///|
-extern "js" fn TranscriptImageObserver::disconnect(self : Self) -> Unit =
-  #| (self) => self.disconnect()
-
-///|
+#derive(Eq)
 priv enum LocalImageState {
   ImageLoading
   ImageReady(String)
   ImageUnavailable
-} derive(Eq)
+}
 
 ///|
+#derive(Eq)
 priv struct ImageOwner {
-  channel : @interop.ChannelId
+  channel : @interop.ChannelId?
   // Session remains frontend identity only: it fences late replies after a
   // conversation switch and is never sent to the filesystem operation.
   session : String
   root : @common.Uri?
-} derive(Eq)
+}
 
 ///|
-priv struct ImageCache(Map[String, LocalImageState]) derive(Eq)
+#derive(Eq)
+priv struct ImageCache(Map[String, LocalImageState])
 
 ///|
 priv enum ImageReadResult {
@@ -103,8 +101,8 @@ fn ImageCache::apply_after_render(self : ImageCache) -> @cmd.Cmd {
     _ => {
       for path, state in self.0 {
         match state {
-          ImageReady(source) => settle_transcript_image(path, source)
-          ImageUnavailable => settle_transcript_image(path, "")
+          ImageReady(source) => settle_transcript_image(path, Some(source))
+          ImageUnavailable => settle_transcript_image(path, None)
           ImageLoading => ()
         }
       }
@@ -114,24 +112,26 @@ fn ImageCache::apply_after_render(self : ImageCache) -> @cmd.Cmd {
 }
 
 ///|
-/// Settle every rendered occurrence of one path. An empty source means the
-/// bounded host read failed or the bytes were not a supported raster image;
-/// removing the marker prevents the viewport observer from retrying forever.
-extern "js" fn settle_transcript_image(path : String, source : String) -> Unit =
-  #| (path, source) => {
-  #|   for (const image of document.querySelectorAll("img[data-transcript-image]")) {
-  #|     if (image.dataset.transcriptImage !== path) continue;
-  #|     image.removeAttribute("data-transcript-image");
-  #|     image.classList.remove("pending");
-  #|     if (source) image.src = source;
-  #|     else image.classList.add("unavailable");
-  #|   }
-  #| }
+/// Remove the pending marker after either a successful read or a failure so
+/// the viewport observer does not keep retrying an unavailable image.
+fn settle_transcript_image(path : String, source : String?) -> Unit {
+  for image in @dom.document().query_selector_all("img[data-transcript-image]") {
+    if image.get_attribute("data-transcript-image") != Some(path) {
+      continue
+    }
+    image.remove_attribute("data-transcript-image")
+    image_class_toggle(image, "pending", false)
+    match source {
+      Some(source) => image.set_attribute("src", source)
+      None => image_class_toggle(image, "unavailable", true)
+    }
+  }
+}
 
 ///|
 test "image cache starts one read and settles only the pending entry" {
   let owner : ImageOwner = {
-    channel: @interop.Local,
+    channel: Some(@interop.Local),
     session: "chat",
     root: @resource.of_path(@interop.Local, "/work"),
   }
@@ -163,17 +163,17 @@ test "image read targets preserve absolute or rooted-relative paths" {
     fail("expected an absolute resource root")
   }
   let owner : ImageOwner = {
-    channel: @interop.Local,
+    channel: Some(@interop.Local),
     session: "chat",
     root: Some(root),
   }
   assert_eq(
     owner.read_target("../image.png"),
-    Some({ path: "../image.png", root: Some("/work/project"), }),
+    Some({ max_bytes: None, path: "../image.png", root: Some("/work/project"), }),
   )
   assert_eq(
     owner.read_target("/Users/me/image.png"),
-    Some({ path: "/Users/me/image.png", root: None, }),
+    Some({ max_bytes: None, path: "/Users/me/image.png", root: None, }),
   )
   let unresolved : ImageOwner = { ..owner, root: None, }
   assert_eq(unresolved.read_target("../image.png"), None)
@@ -202,14 +202,15 @@ fn ImageOwner::read_target(
   self : ImageOwner,
   path : String,
 ) -> @protocol.ReadFilePayload? {
-  if @resource.of_path(self.channel, path) is Some(target) {
-    return Some({ path: target.path, root: None, })
+  guard self.channel is Some(channel) else { return None }
+  if @resource.of_path(channel, path) is Some(target) {
+    return Some({ max_bytes: None, path: target.path, root: None, })
   }
   guard self.root is Some(root) &&
-    @resource.path_for(root, self.channel) is Some(root_path) else {
+    @resource.path_for(root, channel) is Some(root_path) else {
     return None
   }
-  Some({ path, root: Some(root_path), })
+  Some({ max_bytes: None, path, root: Some(root_path), })
 }
 
 ///|
@@ -222,12 +223,11 @@ fn ImageOwner::read_image(
   path : String,
   emit : @cmd.Emit[Msg],
 ) -> @cmd.Cmd {
+  guard self.channel is Some(channel) else { return @cmd.none }
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let reply = @interop.bridge_request(
-        self.channel,
-        @commands.fs_read_file,
-        target,
+        channel, @commands.fs_read_file, target,
       ) catch {
         _ => {
           scheduler.add(emit(ImageResolved(self, path, ImageReadUnavailable)))
@@ -235,12 +235,13 @@ fn ImageOwner::read_image(
         }
       }
       let result = match reply {
-        @protocol.BinaryContent(data_base64~, media_type~) =>
+        @protocol.BinaryContent(data_base64~, media_type~, ..) =>
           ImageReadReady("data:\{media_type};base64,\{data_base64}")
         @protocol.Binary | @protocol.Oversized | @protocol.Content(..) =>
           ImageReadUnavailable
       }
       scheduler.add(emit(ImageResolved(self, path, result)))
     })
+    |> ignore
   })
 }

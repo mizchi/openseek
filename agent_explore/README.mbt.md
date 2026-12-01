@@ -2,16 +2,16 @@
 
 The `explore` sub-run kind: a read-only scout that answers one self-contained
 question about the workspace or the MoonBit APIs it can use, and submits a
-bounded, cited answer. The scout runs as an `openseek subrun explore` child
-process; this package is the child half (`run_child` decodes the input line
-and runs the kind in-process on `@agent_kind.execute_kind`). Who launches it:
+bounded, cited answer. The scout runs as an `openseek run --kind explore`
+child process; this package is the child half (`run_child` decodes the
+request's input and runs the kind in-process on `@agent_kind.execute_kind`).
+Who launches it:
 
-- a parent agent's `mbtx` snippet running a `moonbitlang/workflow` workflow
-  with `subrun: true` — `wf.agent(prompt=..., kind="explore")` is one scout,
-  and the library sends the child `{"query": prompt, "hints"?: ...}` (the
-  `agent_workflow` adapter spawns and reaps it);
-- a standalone workflow script, or anything else that speaks the subrun
-  child contract with the same input line.
+- the engine's subagent launcher (`agent_subagent`), for the model's
+  `subagent` tool or a script's `@tools.call("subagent", ...)`: input
+  `{"query": ..., "hints"?: "..."}`;
+- anything else that launches `openseek run --kind explore` with the same
+  input.
 
 Why it exists: long autonomous runs burn their context on fan-out reading,
 and MoonBit is young enough that model priors about its APIs are unreliable.
@@ -22,7 +22,7 @@ spot-check — conclusions enter the parent's context, never file dumps.
 
 Contract highlights:
 
-- Child toolset: `read` + `mbtx` + `submit_answer` — no edit tools, no
+- Child toolset: `mbtx` + `submit_answer` — no edit tools, no
   nested subagent tools. Commands run from a `mbtx` snippet through the
   shell-free `moonbitlang/async/shell` API, and the source-write sandbox denies
   writes to the workspace's own sources. A per-child scratch lab (temp dir) is
@@ -45,9 +45,9 @@ case at least ten times because delegation is nondeterministic.
 Use a balanced case set:
 
 - **Parallel-positive:** one read-only architecture question with two or three
-  independent tracks, such as tracing subrun budgeting, workflow child launch,
-  and desktop result presentation. The desired first action is one `mbtx` call
-  with `subrun: true` whose workflow runs two or three non-overlapping scouts.
+  independent tracks, such as tracing subagent admission, child launch, and
+  desktop result presentation. The desired first action is two or three
+  non-overlapping `subagent` scouts, started together.
 - **Single-positive:** one broad cross-package flow question. The desired
   behavior is one early scout followed by targeted spot-checks.
 - **Negative control:** an exact symbol or known-file question answerable with

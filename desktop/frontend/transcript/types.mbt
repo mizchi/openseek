@@ -11,8 +11,10 @@
 /// rows. Each kind carries only the text it can have, so a part that may be
 /// absent (a response's prose, a notice's body) is an option, never an empty
 /// string.
+#derive(Eq)
 pub(all) enum ItemKind {
-  User(String)
+  // Preserve the ordered text and image parts through to rendering.
+  User(content~ : @deepseek.Content)
   // One provider response. `reasoning` is the thinking that preceded the
   // prose, `prose` what the model said (absent for a tool-only response), and
   // `calls` the tool calls that followed it, in the model's own order.
@@ -25,17 +27,26 @@ pub(all) enum ItemKind {
     prose~ : String?,
     calls~ : Array[ToolCall],
     replay~ : Bool,
-    finished~ : Bool
+    finished~ : Bool,
+    // The confirming Terminal event; the Assistant keeps its own identity.
+    // Codex and legacy rows have no OpenSeek terminal sequence.
+    end_sequence~ : Int32?,
   )
   // A turn's final answer carried by a Finished terminal whose text is not
   // the preceding response's prose: a completion-tool answer, or the
   // context-ceiling guidance.
   Answer(String)
+  // A successful terminal with no final text still closes a turn. Keep this
+  // boundary so a later answer cannot fold an earlier unfinished-looking run.
+  TurnEnd
   // A turn that ended without an answer — an abort/cancel/failure terminal —
   // or a notice the frontend raised itself. It wears the assistant's bubble
   // but renders as plain red text, never markdown: an error's own `*` and
   // `#` are not formatting.
   Failure(String)
+  // A user-interrupted turn. Detailed mode retains the failure-row appearance;
+  // minimal mode presents the stop without implying a task error.
+  Stopped(String)
   // A durable runtime notice with a display presence: a goal marker, or an
   // engine notice injected between turns. `label` names the family (`goal`,
   // `runtime notice`), `brief` is the one-line caption a notice folds to,
@@ -46,30 +57,38 @@ pub(all) enum ItemKind {
   // text and dropped from the context. Its own kind so the view renders it
   // as a standalone card between turns.
   Summary(String)
-} derive(Eq)
+}
 
 ///|
 /// One tool call of a provider response, in its original order. `call_id`
 /// pairs the later durable result into this same call; `arguments` is what
 /// the model sent (a Codex file change can carry none).
+#derive(Eq)
 pub(all) struct ToolCall {
   call_id : String
   name : String
   arguments : String?
   outcome : ToolOutcome
-} derive(Eq)
+  /// Programmatic calls recorded beneath this model-issued call.
+  children : Array[ToolCall]
+}
 
 ///|
 /// Where a tool call stands. A call is `Pending` until its durable result
-/// lands; a Codex command can stream `output` while still pending. `Done`
-/// carries the result — its content may legitimately be empty — with the
-/// error flag and the display brief the result came with.
+/// lands or its turn terminates abnormally; a Codex command can stream `output`
+/// while still pending. `Done` carries the recorded result (possibly empty),
+/// or the terminal failure when no result arrived, with an error flag and
+/// optional display brief.
+#derive(Eq)
 pub(all) enum ToolOutcome {
+  // Historical observation of a background call, with no terminal outcome yet.
+  Snapshot(content~ : String)
   Pending(output~ : String?)
-  Done(content~ : String, is_error~ : Bool, brief~ : String?)
-} derive(Eq)
+  Done(content~ : @deepseek.Content, is_error~ : Bool, brief~ : String?)
+}
 
 ///|
+#derive(Eq)
 pub(all) struct TranscriptItem {
   kind : ItemKind
   // When the durable event that produced this item was committed (unix
@@ -80,8 +99,8 @@ pub(all) struct TranscriptItem {
   // The durable event sequence this item came from, `None` for a client-local
   // item. One event projects to at most one item, so the sequence is the
   // item's stable identity.
-  sequence : Int?
-} derive(Eq)
+  sequence : Int32?
+}
 
 ///|
 /// The item's own text, when it has one: a user prompt, a response's prose,
@@ -89,9 +108,11 @@ pub(all) struct TranscriptItem {
 /// thought or only called tools has none.
 pub fn TranscriptItem::text(self : TranscriptItem) -> String? {
   match self.kind {
-    User(text) | Answer(text) | Failure(text) | Summary(text) => Some(text)
+    User(content~) => Some(content.text())
+    Answer(text) | Failure(text) | Stopped(text) | Summary(text) => Some(text)
     Assistant(prose~, ..) => prose
     Notice(body~, ..) => body
+    TurnEnd => None
   }
 }
 
@@ -103,6 +124,7 @@ pub fn TranscriptItem::text(self : TranscriptItem) -> String? {
 /// its display label, both from the host's grouping. Every durable record
 /// lives in a workspace store, so the resource is not optional; its
 /// authority retains the device that owns the path.
+#derive(Eq)
 pub(all) struct SessionListItem {
   id : String
   title : String?
@@ -112,7 +134,12 @@ pub(all) struct SessionListItem {
   // for a damaged directory the engine could not stat; such rows keep their
   // listing but sort after stamped ones, same as the engine's own ordering.
   updated_at_ms : Double?
-} derive(Eq)
+  // The model the session last ran on (its `model.json`); `None` when it has
+  // not recorded one.
+  model_settings : @desktop_protocol.SessionModelSettings?
+  // Attached pull request URLs from `artifacts.json`, in insertion order.
+  pull_requests : Array[String]
+}
 
 ///|
 pub extend ItemKind with Eq::{equal, not_equal}
@@ -128,3 +155,13 @@ pub extend SessionListItem with Eq::{equal, not_equal}
 
 ///|
 pub extend TranscriptItem with Eq::{equal, not_equal}
+
+///|
+/// Only durable successful turn boundaries can back a Fork action.
+pub fn TranscriptItem::fork_through(self : TranscriptItem) -> Int32? {
+  match self.kind {
+    Assistant(finished=true, end_sequence~, ..) => end_sequence
+    Answer(_) => self.sequence
+    _ => None
+  }
+}

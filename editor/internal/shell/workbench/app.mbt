@@ -3,22 +3,25 @@
 /// protocol client, composes the viewer library with the explorer widget,
 /// and renders the chrome around them (topbar, sidebar, diagnostics
 /// panel, status messages, theme).
+#derive(Eq)
 priv struct WorkbenchDocumentView {
   uri : String
   display_name : String
   language_id : String
   revision : String
-} derive(Eq)
+}
 
 ///|
+#derive(Eq)
 priv struct WorkbenchModel {
+  ui_language : @localization.Language
   status : String
   status_message : String
   theme : String
   /// Whether the shell allocates a grid column to the workspace explorer.
   explorer_visible : Bool
   document : WorkbenchDocumentView?
-  line_count : Int
+  line_count : Int32
   diagnostics : Array[@language.Diagnostic]
   /// Mirrors whether the viewer holds a rendered frame; while it does not,
   /// the shell renders its own status placeholder instead of the viewer.
@@ -29,7 +32,7 @@ priv struct WorkbenchModel {
   /// the first connection announce. A differing announce (reconnect across a
   /// switch, another session switching) triggers the full switch cleanup.
   workspace_root : String
-} derive(Eq)
+}
 
 ///|
 /// The shell's scroll policy for an incoming document read: a reload of the
@@ -55,6 +58,7 @@ priv enum WorkbenchMsg {
   ViewerEvent(WorkbenchViewerEvent)
   ToggleExplorer
   ToggleTheme
+  ToggleUiLanguage
   WindowResized
   OpenRepoPicker
   CloseRepoPicker
@@ -62,11 +66,11 @@ priv enum WorkbenchMsg {
   /// Carries the picker request generation that produced the listing so
   /// superseded responses are dropped instead of applied.
   RepoDirectoryListed(
-    Int,
-    Result[@remote_protocol.HostDirectoryListing, String]
+    Int32,
+    Result[@remote_protocol.HostDirectoryListing, String],
   )
   ConfirmRepoPicker
-  RepoSwitchFailed(Int, String)
+  RepoSwitchFailed(Int32, String)
   WorkspaceRootSwitched(String)
 }
 
@@ -142,7 +146,7 @@ priv struct WorkbenchServices {
 let viewer_services_cell : Ref[WorkbenchServices?] = Ref(None)
 
 ///|
-let workbench_model_version : Ref[Int] = Ref(0)
+let workbench_model_version : Ref[Int32] = Ref(0)
 
 ///|
 fn workbench_services() -> WorkbenchServices {
@@ -160,11 +164,13 @@ fn workbench_services() -> WorkbenchServices {
       let location_opener = workbench_location_opener()
       let text_model_resolver = workbench_text_model_resolver()
       let viewer = @viewer.ViewerServices(
+        localization=workbench_localization,
         languages=languages.language_handle(log_service.log_handle()),
         markers=MarkerStore(markers.marker_service_handle()),
         agent_feedback=agent_feedback_handle,
         location_opener~,
         text_model_resolver~,
+        resource_path_label=workbench_resource_path_label,
         log_service=log_service.log_handle(),
       )
       let services : WorkbenchServices = {
@@ -262,19 +268,32 @@ fn clear_workbench_model() -> Unit {
 }
 
 ///|
-extern "js" fn show_workbench_presentation(kind : String) -> Unit =
-  #| (kind) => {
-  #|   const host = globalThis.document?.querySelector?.('.viewer-host');
-  #|   if (!host) return;
-  #|   for (const node of host.children) {
-  #|     const code = node.classList?.contains('monaco-editor') ?? false;
-  #|     const markdown =
-  #|       node.classList?.contains('moonbit-viewer-markdown-document') ||
-  #|       node.classList?.contains('moonbit-viewer-markdown-empty');
-  #|     if (code) node.hidden = kind !== 'code';
-  #|     if (markdown) node.hidden = kind !== 'markdown';
-  #|   }
-  #| }
+fn show_workbench_presentation(kind : String) -> Unit {
+  let document : @js.Nullable[@rdom.Document] = @js.globalThis.get_with_string(
+    "document",
+  )
+  guard document.to_option() is Some(document) else { return }
+  guard document.query_selector(".viewer-host").to_option() is Some(host) else {
+    return
+  }
+  let children : @js.Value = @js.Value::cast_from(host).get_with_string(
+    "children",
+  )
+  let array : @js.Value = @js.globalThis.get_with_string("Array")
+  let children : FixedArray[@rdom.Element] = array.apply_with_string("from", [
+    children,
+  ])
+  for node in children {
+    if node.matches(".monaco-editor") {
+      @js.Value::cast_from(node).set_with_string("hidden", kind != "code")
+    }
+    if node.matches(
+        ".moonbit-viewer-markdown-document, .moonbit-viewer-markdown-empty",
+      ) {
+      @js.Value::cast_from(node).set_with_string("hidden", kind != "markdown")
+    }
+  }
+}
 
 ///|
 fn install_viewer_event_subscriptions(viewer : @viewer.Viewer) -> Unit {
@@ -421,102 +440,6 @@ fn install_workbench_resize_hooks() -> Unit {
 }
 
 ///|
-/// Installs the pointer and keyboard branches of the accessible Explorer
-/// splitter. Width is stored on the grid rather than the sidebar element, so
-/// the mobile grid can override it without fighting a native inline width.
-extern "js" fn install_explorer_resize_handle() -> () -> Unit =
-  #| () => {
-  #|   const main = globalThis.document?.querySelector?.('.editor-main');
-  #|   const sidebar = globalThis.document?.querySelector?.('#workspace-explorer');
-  #|   const handle = globalThis.document?.querySelector?.('[data-action="resize-explorer"]');
-  #|   if (!main || !sidebar || !handle) return () => {};
-  #|   const ownerWindow = handle.ownerDocument?.defaultView ?? globalThis;
-  #|   const minWidth = 200;
-  #|   const maximumWidth = () => Math.max(
-  #|     minWidth,
-  #|     Math.min(420, Math.floor((ownerWindow.innerWidth || 840) * 0.5)),
-  #|   );
-  #|   const isMobile = () => ownerWindow.matchMedia?.('(max-width: 680px)').matches ?? false;
-  #|   let width = Math.round(Number.parseFloat(
-  #|     ownerWindow.getComputedStyle?.(main).getPropertyValue('--explorer-width'),
-  #|   )) || 280;
-  #|   let activePointerId = null;
-  #|   let startX = 0;
-  #|   let startWidth = width;
-  #|   let savedCursor = '';
-  #|   let savedUserSelect = '';
-  #|   const applyWidth = (next) => {
-  #|     width = Math.max(minWidth, Math.min(maximumWidth(), Math.round(next)));
-  #|     main.style.setProperty('--explorer-width', `${width}px`);
-  #|     handle.setAttribute('aria-valuenow', String(width));
-  #|     handle.setAttribute('aria-valuemax', String(maximumWidth()));
-  #|   };
-  #|   const finishDrag = (event) => {
-  #|     if (activePointerId === null) return;
-  #|     if (event?.pointerId !== undefined && event.pointerId !== activePointerId) return;
-  #|     try { handle.releasePointerCapture?.(activePointerId); } catch (_error) {}
-  #|     activePointerId = null;
-  #|     ownerWindow.removeEventListener('pointermove', moveDrag);
-  #|     ownerWindow.removeEventListener('pointerup', finishDrag);
-  #|     ownerWindow.removeEventListener('pointercancel', finishDrag);
-  #|     handle.ownerDocument.body.style.cursor = savedCursor;
-  #|     handle.ownerDocument.body.style.userSelect = savedUserSelect;
-  #|   };
-  #|   const moveDrag = (event) => {
-  #|     if (event.pointerId !== activePointerId) return;
-  #|     applyWidth(startWidth + event.clientX - startX);
-  #|   };
-  #|   const startDrag = (event) => {
-  #|     if (event.button !== 0 || isMobile()) return;
-  #|     event.preventDefault();
-  #|     activePointerId = event.pointerId;
-  #|     startX = event.clientX;
-  #|     startWidth = width;
-  #|     savedCursor = handle.ownerDocument.body.style.cursor;
-  #|     savedUserSelect = handle.ownerDocument.body.style.userSelect;
-  #|     handle.ownerDocument.body.style.cursor = 'ew-resize';
-  #|     handle.ownerDocument.body.style.userSelect = 'none';
-  #|     try { handle.setPointerCapture?.(event.pointerId); } catch (_error) {}
-  #|     ownerWindow.addEventListener('pointermove', moveDrag);
-  #|     ownerWindow.addEventListener('pointerup', finishDrag);
-  #|     ownerWindow.addEventListener('pointercancel', finishDrag);
-  #|   };
-  #|   const onKeyDown = (event) => {
-  #|     let next = width;
-  #|     if (event.key === 'ArrowLeft') next -= 10;
-  #|     else if (event.key === 'ArrowRight') next += 10;
-  #|     else if (event.key === 'Home') next = minWidth;
-  #|     else if (event.key === 'End') next = maximumWidth();
-  #|     else return;
-  #|     event.preventDefault();
-  #|     applyWidth(next);
-  #|   };
-  #|   const onWindowResize = () => {
-  #|     if (isMobile()) {
-  #|       handle.setAttribute('aria-valuemax', String(Math.max(width, maximumWidth())));
-  #|     } else {
-  #|       applyWidth(width);
-  #|     }
-  #|   };
-  #|   if (isMobile()) {
-  #|     main.style.setProperty('--explorer-width', `${width}px`);
-  #|     handle.setAttribute('aria-valuenow', String(width));
-  #|     handle.setAttribute('aria-valuemax', String(Math.max(width, maximumWidth())));
-  #|   } else {
-  #|     applyWidth(width);
-  #|   }
-  #|   handle.addEventListener('pointerdown', startDrag);
-  #|   handle.addEventListener('keydown', onKeyDown);
-  #|   ownerWindow.addEventListener('resize', onWindowResize);
-  #|   return () => {
-  #|     finishDrag();
-  #|     handle.removeEventListener('pointerdown', startDrag);
-  #|     handle.removeEventListener('keydown', onKeyDown);
-  #|     ownerWindow.removeEventListener('resize', onWindowResize);
-  #|   };
-  #| }
-
-///|
 /// Lifts a plain viewer call into the shell's command system.
 fn viewer_cmd(action : () -> Unit) -> @rabbita.Cmd {
   @cmd.custom_cmd(_ => action())
@@ -527,6 +450,7 @@ fn initial_workbench_model() -> WorkbenchModel {
   {
     status: "loading",
     status_message: "",
+    ui_language: English,
     theme: stored_theme(),
     explorer_visible: true,
     document: None,
@@ -615,6 +539,19 @@ fn workbench_update(
         ),
         { ..model, explorer_visible: !model.explorer_visible, },
       )
+    ToggleUiLanguage => {
+      let ui_language : @localization.Language = match model.ui_language {
+        English => SimplifiedChinese
+        SimplifiedChinese => TraditionalChinese
+        TraditionalChinese => Japanese
+        Japanese => Spanish
+        Spanish => English
+      }
+      (
+        @cmd.custom_cmd(_ => workbench_localization.set_language(ui_language)),
+        { ..model, ui_language, },
+      )
+    }
     ToggleTheme => {
       let theme = if model.theme == "light" { "dark" } else { "light" }
       (
@@ -1247,6 +1184,20 @@ fn view_sidebar(
           @html.button(
             type_="button",
             class="sidebar-action",
+            title="Editor UI language / 编辑器语言",
+            on_click=emit(ToggleUiLanguage),
+            attrs=@html.Attrs::build().data_set("action", "toggle-ui-language"),
+            match model.ui_language {
+              English => "中"
+              SimplifiedChinese => "繁"
+              TraditionalChinese => "日"
+              Japanese => "ES"
+              Spanish => "EN"
+            },
+          ),
+          @html.button(
+            type_="button",
+            class="sidebar-action",
             title="Open Repository...",
             on_click=emit(OpenRepoPicker),
             attrs=@html.Attrs::build()
@@ -1391,8 +1342,8 @@ fn source_message(model : WorkbenchModel) -> String {
 
 ///|
 fn display_name_from_uri(uri : String) -> String {
-  let path = match uri.find("://") {
-    Some(index) => uri[index + 3:].to_owned()
+  let path = match uri.split_once("://") {
+    Some((_, rest)) => rest
     None => uri
   }
   let segments = path.split("/")
@@ -1409,13 +1360,15 @@ let theme_storage_key = "readonly-editor:theme"
 
 ///|
 fn stored_theme() -> String {
-  match storage_get_item(theme_storage_key) {
-    "light" => "light"
+  match @base_browser.local_storage_get(theme_storage_key) {
+    Ok(Some("light")) => "light"
     _ => "dark"
   }
 }
 
 ///|
 fn persist_theme_cmd(theme : String) -> @rabbita.Cmd {
-  @cmd.custom_cmd(_ => storage_set_item(theme_storage_key, theme))
+  @cmd.custom_cmd(_ => {
+    @base_browser.local_storage_set(theme_storage_key, theme) |> ignore
+  })
 }

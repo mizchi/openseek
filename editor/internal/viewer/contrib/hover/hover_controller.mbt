@@ -1,8 +1,9 @@
 ///|
+#derive(Eq)
 struct HoverView {
   range : @base_common.Range
   parts : Array[HoverPart]
-} derive(Eq)
+}
 
 ///|
 /// Monaco `IHoverPart.isValidForHoverAnchor` (markdown + marker participants):
@@ -37,13 +38,13 @@ let hover_delay_ms = 300
 /// delay, the sync (markers / decorations) compute runs after the remaining
 /// half — so at the full delay — and a loading message is shown at three times
 /// the delay if the async compute has not finished.
-pub let hover_first_wait_ms : Int = hover_delay_ms / 2
+pub let hover_first_wait_ms : Int32 = hover_delay_ms / 2
 
 ///|
-pub let hover_second_wait_ms : Int = hover_delay_ms - hover_first_wait_ms
+pub let hover_second_wait_ms : Int32 = hover_delay_ms - hover_first_wait_ms
 
 ///|
-pub let hover_loading_message_ms : Int = 3 * hover_delay_ms
+pub let hover_loading_message_ms : Int32 = 3 * hover_delay_ms
 
 ///|
 /// VS Code's default `editor.hover.hidingDelay`: once the widget is on screen,
@@ -55,20 +56,21 @@ let hover_hiding_delay_ms = 300
 
 ///|
 /// Source-shaped options retained by one hover operation.
+#derive(Eq, Debug)
 pub struct HoverOperationOptions {
   priv should_focus : Bool
   priv anchor : HoverAnchor
   source : HoverStartSource
   priv insist_on_keeping_hover_visible : Bool
-} derive(Eq, Debug)
+}
 
 ///|
 /// Builds one immutable operation-options snapshot with source defaults.
 fn HoverOperationOptions::HoverOperationOptions(
   anchor : HoverAnchor,
-  should_focus? : Bool = false,
-  source? : HoverStartSource = HoverStartMouse,
-  insist_on_keeping_hover_visible? : Bool = false,
+  should_focus~ : Bool = false,
+  source~ : HoverStartSource = HoverStartMouse,
+  insist_on_keeping_hover_visible~ : Bool = false,
 ) -> HoverOperationOptions {
   { should_focus, anchor, source, insist_on_keeping_hover_visible, }
 }
@@ -80,8 +82,8 @@ fn HoverOperationOptions::HoverOperationOptions(
 /// version at construction.
 struct HoverRequestStamp {
   model : @model.TextModel
-  model_version_id : Int
-  generation : Int
+  model_version_id : Int32
+  generation : Int32
   cancellation_token : @language.CancellationToken
 }
 
@@ -90,7 +92,7 @@ struct HoverRequestStamp {
 /// version. Callers must retain the exact operation generation/token owner.
 fn HoverRequestStamp::HoverRequestStamp(
   model : @model.TextModel,
-  generation : Int,
+  generation : Int32,
   cancellation_token : @language.CancellationToken,
 ) -> HoverRequestStamp {
   {
@@ -117,7 +119,7 @@ pub fn HoverRequestStamp::cancellation_token(
 
 ///|
 /// Returns the monotonic operation generation captured by this request.
-pub fn HoverRequestStamp::generation(self : HoverRequestStamp) -> Int {
+pub fn HoverRequestStamp::generation(self : HoverRequestStamp) -> Int32 {
   self.generation
 }
 
@@ -127,7 +129,7 @@ pub fn HoverRequestStamp::generation(self : HoverRequestStamp) -> Int {
 pub fn HoverRequestStamp::is_current(
   self : HoverRequestStamp,
   current_model : @model.TextModel?,
-  current_generation : Int,
+  current_generation : Int32,
 ) -> Bool {
   if self.cancellation_token.is_cancellation_requested() ||
     self.generation != current_generation ||
@@ -158,8 +160,8 @@ priv struct HoverResult {
 /// and deterministic.
 priv enum HoverOperationStartEffect {
   HoverOperationNoStart
-  HoverOperationScheduleDelayed(Int)
-  HoverOperationRunAsyncAndSync(Int)
+  HoverOperationScheduleDelayed(Int32)
+  HoverOperationRunAsyncAndSync(Int32)
   HoverOperationRunSync
 }
 
@@ -169,13 +171,14 @@ priv enum HoverOperationStartEffect {
 /// `WaitingForAsync*` states cover the post-delay window while the async compute
 /// is still in flight (the second one shows the loading message); `Idle` is the
 /// complete (or quiescent) state.
+#derive(Eq, Debug)
 priv enum HoverOpState {
   HoverOpIdle
   HoverOpFirstWait
   HoverOpSecondWait
   HoverOpWaitingForAsync
   HoverOpWaitingForAsyncShowingLoading
-} derive(Eq, Debug)
+}
 
 ///|
 /// Monaco `HoverOperation`: the fine-tuned hover timing / aggregation core. It
@@ -185,13 +188,14 @@ priv enum HoverOpState {
 /// methods. `parts` is Monaco's accumulating `_result`; `token` rotates per
 /// anchor so stale timers and streamed async results are dropped at their guards
 /// (the role Monaco's scheduler / iterable cancellation plays).
+#derive(Eq, Debug)
 pub struct HoverOperation {
   priv state : HoverOpState
-  token : Int
+  token : Int32
   priv parts : Array[HoverPart]
   priv async_done : Bool
   options : HoverOperationOptions?
-} derive(Eq, Debug)
+}
 
 ///|
 /// Whether the current operation is displaying its delayed loading message.
@@ -202,7 +206,7 @@ pub fn HoverOperation::shows_loading_message(self : HoverOperation) -> Bool {
 
 ///|
 /// Creates an idle operation retaining the supplied monotonic generation.
-fn HoverOperation::idle_at(token : Int) -> HoverOperation {
+fn HoverOperation::idle_at(token : Int32) -> HoverOperation {
   { state: HoverOpIdle, token, parts: [], async_done: false, options: None, }
 }
 
@@ -275,19 +279,20 @@ fn HoverOperation::result(self : HoverOperation) -> HoverResult? {
 /// Pure latest-options half of Monaco's `Debouncer`. The browser controller
 /// owns the clearable timer handle; this value owns the deterministic schedule
 /// generation, selected delay, and latest options read by the callback.
+#derive(Eq, Debug)
 struct HoverDebouncer {
-  default_delay_ms : Int
-  generation : Int
+  default_delay_ms : Int32
+  generation : Int32
   scheduled : Bool
-  delay_ms : Int
+  delay_ms : Int32
   options : HoverOperationOptions?
-} derive(Eq, Debug)
+}
 
 ///|
 /// Creates an idle latest-options debouncer with a caller-selected fallback
 /// delay. Browser timer ownership remains outside this pure value.
 pub fn HoverDebouncer::HoverDebouncer(
-  default_delay_ms? : Int = 0,
+  default_delay_ms~ : Int32 = 0,
 ) -> HoverDebouncer {
   {
     default_delay_ms,
@@ -304,8 +309,8 @@ pub fn HoverDebouncer::HoverDebouncer(
 pub fn HoverDebouncer::schedule(
   self : HoverDebouncer,
   options : HoverOperationOptions,
-  delay_ms? : Int = -1,
-) -> (Int, HoverDebouncer) {
+  delay_ms~ : Int32 = -1,
+) -> (Int32, HoverDebouncer) {
   let generation = self.generation + 1
   let delay_ms = if delay_ms < 0 { self.default_delay_ms } else { delay_ms }
   (
@@ -326,7 +331,7 @@ pub fn HoverDebouncer::cancel(self : HoverDebouncer) -> HoverDebouncer {
 /// A stale or canceled callback is a no-op.
 pub fn HoverDebouncer::take(
   self : HoverDebouncer,
-  generation : Int,
+  generation : Int32,
 ) -> (HoverOperationOptions?, HoverDebouncer) {
   if !self.scheduled || generation != self.generation {
     return (None, self)
@@ -343,10 +348,10 @@ pub(all) enum HoverEffect {
   /// Delayed start (Monaco `start(Delayed)`): schedule the async trigger at
   /// `hover_first_wait_ms` and the loading message at `hover_loading_message_ms`
   /// for this anchor token.
-  HoverScheduleDelayed(Int)
+  HoverScheduleDelayed(Int32)
   /// Immediate start from Idle: launch the async stream, then run the sync
   /// computer without arming the delay/loading schedulers.
-  HoverRunAsyncAndSync(Int)
+  HoverRunAsyncAndSync(Int32)
 }
 
 ///|
@@ -357,6 +362,7 @@ pub(all) enum HoverEffect {
 /// and whether it was complete). Placement (above/below, sizing) is the
 /// content-hover widget's own state, as in the source
 /// (`ContentHoverWidget._positionPreference`).
+#derive(Eq)
 pub struct HoverController {
   /// Monaco `_hoverOperation.options.anchor`: the anchor the operation is
   /// currently computing for (`None` once cleared).
@@ -373,7 +379,7 @@ pub struct HoverController {
   view : HoverView?
   priv current_anchor : HoverAnchor?
   priv current_complete : Bool
-} derive(Eq)
+}
 
 ///|
 /// Creates an idle controller with generation zero and no shown result.
@@ -384,7 +390,7 @@ pub fn HoverController::empty() -> HoverController {
 ///|
 /// Creates an empty controller without resetting the caller-owned monotonic
 /// generation. Browser/controller teardown uses this instead of reusing zero.
-fn HoverController::empty_at(generation : Int) -> HoverController {
+fn HoverController::empty_at(generation : Int32) -> HoverController {
   {
     anchor: None,
     operation: HoverOperation::idle_at(generation),
@@ -448,10 +454,10 @@ pub fn HoverController::start_showing_or_update_hover(
   anchor : HoverAnchor,
   sticky_mouse_getting_closer : Bool,
   show_at_position? : @base_common.Position,
-  mode? : HoverStartMode = HoverStartDelayed,
-  source? : HoverStartSource = HoverStartMouse,
-  should_focus? : Bool = false,
-  live_widget_visible? : Bool = false,
+  mode~ : HoverStartMode = HoverStartDelayed,
+  source~ : HoverStartSource = HoverStartMouse,
+  should_focus~ : Bool = false,
+  live_widget_visible~ : Bool = false,
 ) -> (HoverEffect, HoverController) {
   let content_hover_is_visible = live_widget_visible || self.view is Some(_)
   if !content_hover_is_visible {
@@ -539,9 +545,9 @@ fn HoverController::start_hover_operation_if_necessary(
   self : HoverController,
   anchor : HoverAnchor,
   insist~ : Bool,
-  mode? : HoverStartMode = HoverStartDelayed,
-  source? : HoverStartSource = HoverStartMouse,
-  should_focus? : Bool = false,
+  mode~ : HoverStartMode = HoverStartDelayed,
+  source~ : HoverStartSource = HoverStartMouse,
+  should_focus~ : Bool = false,
 ) -> (HoverEffect, HoverController) {
   match self.anchor {
     Some(current) =>
@@ -581,7 +587,7 @@ fn HoverController::start_hover_operation_if_necessary(
 /// — without the schedulers — is Monaco's immediate (`start(Immediate)`) path.
 fn HoverController::op_trigger_async(
   self : HoverController,
-  token : Int,
+  token : Int32,
 ) -> (Bool, HoverController) {
   if token != self.operation.token {
     return (false, self)
@@ -605,7 +611,7 @@ fn HoverController::op_trigger_async(
 /// emit the accumulated result.
 fn HoverController::op_trigger_sync(
   self : HoverController,
-  token : Int,
+  token : Int32,
   sync_parts : Array[HoverPart],
 ) -> HoverController {
   if token != self.operation.token {
@@ -626,7 +632,7 @@ fn HoverController::op_trigger_sync(
 /// switch to showing the loading message.
 fn HoverController::op_trigger_loading(
   self : HoverController,
-  token : Int,
+  token : Int32,
 ) -> HoverController {
   if token != self.operation.token {
     return self
@@ -649,7 +655,7 @@ fn HoverController::op_trigger_loading(
 /// `_result` and re-fires): accumulate and emit.
 fn HoverController::op_async_item(
   self : HoverController,
-  token : Int,
+  token : Int32,
   parts : Array[HoverPart],
 ) -> HoverController {
   if token != self.operation.token || parts.length() == 0 {
@@ -665,7 +671,7 @@ fn HoverController::op_async_item(
 /// if we were waiting on it, complete to `Idle`, then emit.
 fn HoverController::op_async_done(
   self : HoverController,
-  token : Int,
+  token : Int32,
 ) -> HoverController {
   if token != self.operation.token {
     return self
@@ -694,7 +700,7 @@ fn HoverController::accepts_request(
   self : HoverController,
   request : HoverRequestStamp,
   current_model : @model.TextModel?,
-  current_generation : Int,
+  current_generation : Int32,
 ) -> Bool {
   request.generation == self.operation.token &&
   request.is_current(current_model, current_generation)
@@ -707,7 +713,7 @@ pub fn HoverController::op_trigger_async_request(
   self : HoverController,
   request : HoverRequestStamp,
   current_model : @model.TextModel?,
-  current_generation : Int,
+  current_generation : Int32,
 ) -> (Bool, HoverController) {
   if !self.accepts_request(request, current_model, current_generation) {
     return (false, self)
@@ -722,7 +728,7 @@ pub fn HoverController::op_trigger_sync_request(
   self : HoverController,
   request : HoverRequestStamp,
   current_model : @model.TextModel?,
-  current_generation : Int,
+  current_generation : Int32,
   sync_parts : Array[HoverPart],
 ) -> HoverController {
   if !self.accepts_request(request, current_model, current_generation) {
@@ -737,7 +743,7 @@ pub fn HoverController::op_trigger_loading_request(
   self : HoverController,
   request : HoverRequestStamp,
   current_model : @model.TextModel?,
-  current_generation : Int,
+  current_generation : Int32,
 ) -> HoverController {
   if !self.accepts_request(request, current_model, current_generation) {
     return self
@@ -751,7 +757,7 @@ pub fn HoverController::op_async_item_request(
   self : HoverController,
   request : HoverRequestStamp,
   current_model : @model.TextModel?,
-  current_generation : Int,
+  current_generation : Int32,
   parts : Array[HoverPart],
 ) -> HoverController {
   if !self.accepts_request(request, current_model, current_generation) {
@@ -766,7 +772,7 @@ pub fn HoverController::op_async_done_request(
   self : HoverController,
   request : HoverRequestStamp,
   current_model : @model.TextModel?,
-  current_generation : Int,
+  current_generation : Int32,
 ) -> HoverController {
   if !self.accepts_request(request, current_model, current_generation) {
     return self
@@ -836,7 +842,8 @@ fn HoverController::set_current_result(
     Some(existing) =>
       if existing.parts == sorted &&
         self.current_complete == is_complete &&
-        self.current_anchor == Some(result_anchor) {
+        self.current_anchor is Some(current) &&
+        current == result_anchor {
         return self
       }
     None => ()
@@ -888,10 +895,11 @@ pub fn HoverController::highlight_decorations(
 /// a `RenderedContentHover` and drives the content-hover widget's `show` /
 /// `hide` when it changes — Monaco's `_setCurrentResult` →
 /// `_showHover`/`_hideHover` seam. Placement is the widget's own concern.
+#derive(Eq)
 pub struct HoverWidgetView {
   anchor_range : @base_common.Range
   parts : Array[HoverPart]
-} derive(Eq)
+}
 
 ///|
 /// Host-selected loading augmentation. The live Viewer obtains this from the
@@ -908,11 +916,9 @@ pub fn HoverController::widget_view_with_loading(
       // operation is incomplete; its loading row must be retained with the
       // suppressed replacement, not appended to the old complete view.
       if self.operation.state is HoverOpWaitingForAsyncShowingLoading &&
-        !self.current_complete {
-        match loading_message {
-          Some(message) => parts.push(message)
-          None => ()
-        }
+        !self.current_complete &&
+        loading_message is Some(message) {
+        parts.push(message)
       }
       Some({ anchor_range: hover.range, parts, })
     }

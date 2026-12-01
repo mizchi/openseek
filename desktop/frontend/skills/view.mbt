@@ -2,148 +2,112 @@
 // so the whole page can be rendered in a test from constant values.
 
 ///|
-/// One local-library row: name, description, and — for registry installs
-/// only — the source tag and the uninstall button. Hand-written skills are
-/// listed so the user sees everything the engine advertises, but the app
-/// never offers to delete them.
-fn installed_row(
+/// The list aggregates notices; a detail shows only its skill's operation
+/// failures. Library loading errors apply to either view.
+fn notice_views(
   state : State,
-  skill : InstalledItem,
-  emit : @cmd.Emit[Msg],
-) -> @html.Html {
-  let info : Array[@html.Html] = [@html.div(class="skill-name", skill.name)]
-  if !skill.description.is_blank() {
-    info.push(@html.div(class="skill-desc", skill.description))
+  input : Input,
+  target : PreviewTarget?,
+) -> Array[@html.Html] {
+  let nodes : Array[@html.Html] = []
+  for notice in state.notices {
+    let message = match notice {
+      LibraryLoadFailed(message) => message
+      BuiltinSyncFailed(library~, error~) => {
+        guard library == input.library else { continue }
+        let identity = error.registry.module_name
+        if target is Some(target) {
+          let belongs = match target {
+            Market(item) => item.identity() == identity
+            Installed(item) => item.identity() == Some(identity)
+          }
+          guard belongs else { continue }
+        }
+        "\{identity}: \{error.message}"
+      }
+      SkillActionFailed(operation~, message~) => {
+        guard operation.library == input.library else { continue }
+        guard target is Some(target) else {
+          "\{operation.action.source()}: \{message}"
+        }
+        let belongs = match operation.identity {
+          Registry(identity) =>
+            match target {
+              Market(item) => item.identity() == identity
+              Installed(item) => item.identity() == Some(identity)
+            }
+          LibraryEntry(id) => target is Installed(item) && item.id == id
+        }
+        guard belongs else { continue }
+        message
+      }
+    }
+    nodes.push(@html.div(class="skills-notice danger", message))
   }
-  info.push(
-    @html.div(
-      class="skill-meta",
-      if skill.source.is_empty() {
-        "hand-written"
-      } else {
-        skill.source
-      },
-    ),
-  )
-  let children : Array[@html.Html] = [
-    @html.div(class="skill-avatar", icon(icon_extensions)),
-    @html.div(
-      class="skill-info skill-summary",
-      on_click=emit(PreviewInstalled(skill)),
-      info,
-    ),
-  ]
-  if skill.source.is_empty() {
-    children.push(
-      @html.div(class="skill-actions", [
-        @html.span(class="skill-check ok", "✓"),
-      ]),
-    )
-  } else {
-    let busy = state.busy.contains(skill.id)
-    children.push(
-      @html.div(class="skill-actions", [
-        @html.button(
-          class="button secondary skill-action",
-          disabled=busy,
-          on_click=emit(Uninstall(skill.id)),
-          if busy {
-            "Removing…"
-          } else {
-            "Uninstall"
-          },
-        ),
-      ]),
-    )
-  }
-  @html.div(class="skill-row", children)
+  nodes
 }
 
 ///|
-/// One catalog row. The action button morphs: already installed at this
-/// exact version reads as a disabled "Installed" (an older install keeps
-/// the button alive as the upgrade path), an install in flight reads as
-/// "Installing…".
-fn market_row(
-  state : State,
-  input : Input,
-  item : MarketItem,
-  emit : @cmd.Emit[Msg],
-) -> @html.Html {
-  let source = source_label(item)
-  let busy = state.busy.contains(source)
-  let installed = input.has_installed(source)
-  let info : Array[@html.Html] = [@html.div(class="skill-name", item.name)]
-  if !item.description.is_blank() {
-    info.push(@html.div(class="skill-desc", item.description))
+fn PendingSkillAction::label(self : PendingSkillAction) -> UiMessage {
+  match self {
+    Installing(..) => Installing
+    Uninstalling(..) => Removing
+    Updating(..) => Updating
+    SettingEnabled(enabled~, ..) => if enabled { Enabled } else { Disabled }
   }
-  let meta = if item.author.is_empty() {
-    "v\{item.version}"
-  } else {
-    "v\{item.version} · \{item.author}"
-  }
-  info.push(@html.div(class="skill-meta", meta))
-  let action = if installed {
-    @html.div(class="skill-actions", [
-      @html.span(class="skill-check ok", "✓ Installed"),
-    ])
-  } else {
-    @html.div(class="skill-actions", [
-      @html.button(
-        class="button secondary skill-action",
-        disabled=busy,
-        on_click=emit(Install(item)),
-        if busy {
-          "Installing…"
-        } else {
-          "Install"
-        },
-      ),
-    ])
-  }
-  let children = [
-    @html.div(class="skill-avatar", icon(icon_extensions)),
-    @html.div(
-      class="skill-info skill-summary",
-      on_click=emit(PreviewMarket(item)),
-      info,
-    ),
-    action,
-  ]
-  @html.div(class="skill-row", title=item.repository, children)
 }
 
 ///|
 fn detail_page(
+  locale~ : @i18n.Locale = English,
   state : State,
   input : Input,
   emit : @cmd.Emit[Msg],
+  menu : @html.Html,
 ) -> @html.Html {
+  guard input.available() else {
+    return @html.div(class="skills-empty", ui(locale, LibraryUnavailable))
+  }
   match state.preview {
-    Closed => list_page(state, input, emit)
+    Closed => @html.nothing
     Loading(target~, ..) =>
       detail_shell(
+        locale~,
         target,
-        @html.div(class="skills-empty", "Loading SKILLS.md…"),
+        @html.div(class="skills-empty", ui(locale, LoadingDocument)),
         input,
         state,
         emit,
+        menu,
       )
     Ready(target~, content~, ..) =>
-      detail_shell(target, skill_document_view(content), input, state, emit)
+      detail_shell(
+        locale~,
+        target,
+        skill_document_view(locale~, content),
+        input,
+        state,
+        emit,
+        menu,
+      )
     Failed(target~, message~, ..) =>
       detail_shell(
+        locale~,
         target,
         @html.div(class="skills-empty danger", message),
         input,
         state,
         emit,
+        menu,
       )
   }
 }
 
 ///|
-fn skill_document_view(source : String) -> @html.Html {
+fn skill_document_view(
+  locale~ : @i18n.Locale = English,
+  source : String,
+) -> @html.Html {
   let document = parse_skill_document(source)
   let nodes : Array[@html.Html] = []
   if !document.metadata.is_empty() {
@@ -153,7 +117,7 @@ fn skill_document_view(source : String) -> @html.Html {
     })
     nodes.push(
       @html.div(class="skill-metadata", [
-        @html.div(class="skill-metadata-title", "Metadata"),
+        @html.div(class="skill-metadata-title", ui(locale, Metadata)),
         @html.div(class="skill-metadata-scroll", [
           @html.table(class="skill-metadata-table", rows),
         ]),
@@ -162,8 +126,8 @@ fn skill_document_view(source : String) -> @html.Html {
   }
   nodes.push(
     @html.div(
-      class="skill-preview-markdown msg-content markdown",
-      @markdown.markdown_nodes(document.body),
+      class="skill-preview-markdown msg-content markdown moonbit-viewer-markdown-content",
+      @markdown.markdown_nodes(locale~, document.body),
     ),
   )
   @html.div(nodes)
@@ -171,42 +135,52 @@ fn skill_document_view(source : String) -> @html.Html {
 
 ///|
 fn detail_shell(
+  locale~ : @i18n.Locale = English,
   target : PreviewTarget,
   content : @html.Html,
   input : Input,
   state : State,
   emit : @cmd.Emit[Msg],
+  menu : @html.Html,
 ) -> @html.Html {
-  @html.section(class="skills-page", [
-    @html.div(class="skills-page-inner skill-detail-page", [
-      @html.button(
-        class="button secondary skill-back",
-        on_click=emit(BackToList),
-        "← Back to skills",
-      ),
-      @html.div(class="skill-detail-header", [
-        @html.div(class="page-eyebrow", "Skill details"),
-        @html.h1(preview_name(target)),
-        @html.div(class="skill-detail-meta", preview_meta(target)),
-        detail_action(target, state, input, emit),
-      ]),
-      @html.div(class="skill-detail-card", [
-        @html.div(class="skill-file-bar", [
-          @html.span(class="skill-file-name", "SKILL.md"),
-          match state.preview {
-            Ready(content~, ..) =>
-              @html.button(
-                class="button secondary skill-copy-button",
-                attrs=@html.Attrs::build().aria_label("Copy SKILL.md"),
-                on_click=copy_content(content),
-                "Copy",
-              )
-            _ => @html.span(class="skill-file-status", "Loading…")
+  @html.div(class="skill-detail-page", [
+    @html.div(class="skill-detail-header", [
+      @html.div(class="skill-header", [
+        @html.div(class="skill-title", [
+          @html.h2(preview_name(target)),
+          if detail_action_target(target, state, input) is Some(Installed(item)) {
+            builtin_badge(locale, item)
+          } else {
+            @html.nothing
           },
         ]),
-        content,
+        detail_action(locale~, target, state, input, emit, menu),
       ]),
+      @html.div(class="skill-detail-meta", preview_meta(locale~, target)),
+      match target {
+        Market(item) =>
+          @html.div(class="skill-detail-description", item.description)
+        Installed(item) =>
+          @html.div(class="skill-detail-description", item.description)
+      },
+      @html.div(notice_views(state, input, Some(target))),
     ]),
+    @html.div(class="skill-file-bar", [
+      @html.span(class="skill-file-name", "SKILL.md"),
+      match state.preview {
+        Ready(content~, ..) =>
+          @html.button(
+            class="button secondary skill-copy-button",
+            attrs=@html.Attrs::build().aria_label(ui(locale, CopyDocument)),
+            on_click=copy_content(content),
+            ui(locale, Copy),
+          )
+        Loading(..) =>
+          @html.span(class="skill-file-status", ui(locale, Loading))
+        _ => @html.nothing
+      },
+    ]),
+    content,
   ])
 }
 
@@ -219,17 +193,15 @@ fn preview_name(target : PreviewTarget) -> String {
 }
 
 ///|
-fn preview_meta(target : PreviewTarget) -> String {
+fn preview_meta(
+  locale~ : @i18n.Locale = English,
+  target : PreviewTarget,
+) -> String {
   match target {
-    Market(item) =>
-      if item.author.is_empty() {
-        "v\{item.version}"
-      } else {
-        "v\{item.version} · \{item.author}"
-      }
+    Market(item) => source_label(item)
     Installed(item) =>
       if item.source.is_empty() {
-        "hand-written"
+        ui(locale, HandWritten)
       } else {
         item.source
       }
@@ -238,46 +210,81 @@ fn preview_meta(target : PreviewTarget) -> String {
 
 ///|
 fn detail_action(
+  locale~ : @i18n.Locale = English,
   target : PreviewTarget,
   state : State,
   input : Input,
   emit : @cmd.Emit[Msg],
+  menu : @html.Html,
 ) -> @html.Html {
+  // The preview target records where the document came from. Resolve actions
+  // against the live library instead of treating that snapshot as an install.
+  guard detail_action_target(target, state, input) is Some(target) else {
+    return @html.span(class="skill-meta", ui(locale, NotInstalled))
+  }
   match target {
     Market(item) => {
-      let key = source_label(item)
-      let busy = state.busy.contains(key)
-      if input.has_installed(key) {
-        @html.span(class="skill-check ok", "✓ Installed")
-      } else {
-        @html.button(
-          class="button primary skill-detail-action",
-          disabled=busy,
-          on_click=emit(Install(item)),
-          if busy {
-            "Installing…"
-          } else {
-            "Install skill"
-          },
-        )
-      }
+      let pending = state.pending_action(input.library, item.identity())
+      @html.button(
+        class="button primary skill-action",
+        disabled=pending is Some(_),
+        on_click=emit(Install(item)),
+        if pending is Some(action) {
+          ui(locale, action.label())
+        } else {
+          ui(locale, Install)
+        },
+      )
     }
-    Installed(item) =>
-      if item.source.is_empty() {
-        @html.span(class="skill-check ok", "hand-written skill")
-      } else {
-        let busy = state.busy.contains(item.id)
-        @html.button(
-          class="button secondary skill-detail-action",
-          disabled=busy,
-          on_click=emit(Uninstall(item.id)),
-          if busy {
-            "Removing…"
-          } else {
-            "Uninstall"
-          },
-        )
+    Installed(item) => {
+      let controls = installed_controls(
+        locale,
+        state,
+        input.library,
+        item,
+        emit,
+        "skill-detail-action",
+        menu,
+      )
+      @html.div(class="skill-actions", [
+        controls.status,
+        @html.div(class="skill-actions skill-installed-actions", [
+          controls.toggle,
+          controls.menu,
+        ]),
+      ])
+    }
+  }
+}
+
+///|
+fn detail_action_target(
+  target : PreviewTarget,
+  state : State,
+  input : Input,
+) -> PreviewTarget? {
+  match target {
+    Market(item) => Some(preview_target_for_market(input.installed, item))
+    Installed(item) => {
+      for installed in input.installed {
+        guard installed.id == item.id else { continue }
+        return Some(Installed(installed))
       }
+      guard item.identity() is Some(identity) else { return None }
+      for installed in input.installed {
+        if installed.identity() == Some(identity) {
+          return Some(Installed(installed))
+        }
+      }
+      guard state.catalog is Ready(library~, items~) && library == input.library else {
+        return None
+      }
+      for market in items {
+        guard market.identity() == identity else { continue }
+        return Some(Market(market))
+      }
+      None
+    }
   }
 }
 
@@ -286,127 +293,144 @@ fn detail_action(
 /// keeps everything, otherwise any listed field must contain it
 /// (case-insensitive).
 fn matches(query : String, fields : Array[String]) -> Bool {
-  let query = query.trim().to_owned().to_lower()
+  let query = query.trim().to_lower()
   query.is_empty() || fields.any(field => field.to_lower().contains(query))
 }
 
 ///|
-/// The Skills page, shown in the main area in place of the conversation:
-/// header, search, the local library, then the mooncakes.io catalog.
-fn list_page(state : State, input : Input, emit : @cmd.Emit[Msg]) -> @html.Html {
-  let sections : Array[@html.Html] = [
-    @html.div(class="skills-header", [
-      @html.div(class="page-eyebrow", "Library"),
-      @html.h1("Skills"),
-      @html.div(
-        class="skills-subtitle",
-        "Playbooks the agent reads when a task matches. Skills apply to new chats.",
-      ),
-    ]),
-    @html.div(
-      class="skills-search",
-      attrs=@html.Attrs::build().data_set("focus-owner", ""),
-      [
-        icon(icon_search),
-        @html.input(
-          input_type=@html.InputType::Search,
-          value=state.query,
-          placeholder="Search skills…",
-          on_input=emit.map(value => QueryChanged(value)),
-          attrs=@html.Attrs::build().data_set("focus-target", ""),
-        ),
-      ],
-    ),
-  ]
-  if !state.notice.is_empty() {
-    sections.push(@html.div(class="skills-notice danger", state.notice))
+fn Library::source(self : Library) -> @source_selector.Source {
+  match self {
+    Host(channel) => Device(channel)
+    Cloud(_) => Cloud
   }
-  let installed_rows : Array[@html.Html] = []
-  for skill in input.installed {
-    if matches(state.query, [skill.name, skill.description, skill.source]) {
-      installed_rows.push(installed_row(state, skill, emit))
-    }
-  }
-  if installed_rows.is_empty() {
-    installed_rows.push(
-      @html.div(
-        class="skills-empty",
-        if input.installed.is_empty() {
-          "No skills installed yet."
-        } else {
-          "No installed skill matches the search."
-        },
-      ),
-    )
-  }
-  sections.push(@settings.group(icon_extensions, "Installed", installed_rows))
-  let market_rows : Array[@html.Html] = []
-  match state.catalog {
-    Idle | Loading(_) =>
-      market_rows.push(
-        @html.div(class="skills-empty", "Loading the skill catalog…"),
-      )
-    Failed(message) =>
-      market_rows.push(@html.div(class="skills-empty danger", message))
-    Ready(items) => {
-      for item in items {
-        if matches(state.query, [item.name, item.description, item.author]) {
-          market_rows.push(market_row(state, input, item, emit))
-        }
-      }
-      if market_rows.is_empty() {
-        market_rows.push(
-          @html.div(
-            class="skills-empty",
-            if items.is_empty() {
-              "The registry lists no installable skills yet."
-            } else {
-              "No registry skill matches the search."
-            },
-          ),
-        )
-      }
-    }
-  }
-  let catalog_loading = match state.catalog {
-    Loading(channel~) => channel == input.channel
-    _ => false
-  }
-  sections.push(
-    @html.div(class="settings-group", [
-      @html.div(class="settings-group-head", [
-        icon(icon_package),
-        @html.h2("Mooncakes registry"),
-        @html.button(
-          class="button secondary skills-refresh",
-          disabled=catalog_loading,
-          on_click=emit(RefreshCatalog),
-          if catalog_loading {
-            "Refreshing…"
-          } else {
-            "Refresh"
-          },
-        ),
-      ]),
-      @html.div(class="settings-group-card", market_rows),
-    ]),
-  )
-  @html.section(
-    class="skills-page",
-    attrs=@html.Attrs::build().on_scroll(event => {
-      guard event.target().to_element() is Some(element) else {
-        return @cmd.none
-      }
-      emit(SkillsScrolled(element.get_scroll_top()))
+}
+
+///|
+/// Each library keeps its identity even while unavailable.
+fn library_select(
+  locale : @i18n.Locale,
+  input : Input,
+  emit : @cmd.Emit[Msg],
+) -> @rabbita.Val[@html.Html] {
+  let selector : @source_selector.Input = {
+    label: ui(locale, Library),
+    selected: input.library.source(),
+    choices: input.choices.map(choice => {
+      source: choice.library.source(),
+      label: choice.label(locale),
+      title: None,
+      disabled: !choice.available,
     }),
-    [@html.div(class="skills-page-inner", sections)],
+  }
+  selector.render(
+    id="skills-library",
+    class="skills-library-select",
+    @cmd.Emit(source => {
+      if input.choices
+        .iter()
+        .find_first(choice => choice.library.source() == source)
+        is Some(choice) {
+        emit(SelectLibrary(choice.library))
+      } else {
+        @cmd.none
+      }
+    }),
   )
 }
 
 ///|
-fn page(state : State, input : Input, emit : @cmd.Emit[Msg]) -> @html.Html {
-  match state.preview {
-    Closed => list_page(state, input, emit)
-    _ => detail_page(state, input, emit)
+priv struct InstalledControls {
+  status : @html.Html
+  toggle : @html.Html
+  menu : @html.Html
+}
+
+///|
+fn installed_controls(
+  locale : @i18n.Locale,
+  state : State,
+  library : Library,
+  item : InstalledItem,
+  emit : @cmd.Emit[Msg],
+  button_class : String,
+  menu : @html.Html,
+) -> InstalledControls {
+  let enabled = item.enabled
+  let label = ui(locale, if enabled { Enabled } else { Disabled })
+  let identity = item.identity()
+  let pending = identity.bind(registry => {
+    state.pending_action(library, registry)
+  })
+  let enablement_locked = state.pending_enabled(library, item.id) ||
+    pending.map_or(false, action => action.blocks_enablement())
+  let locked = item.builtin && library.locks_builtins()
+  let toggle = if locked {
+    @html.nothing
+  } else {
+    @ui.switch_control(
+      enabled~,
+      label="\{item.name}: \{label}",
+      title=label,
+      disabled=enablement_locked,
+      on_click=emit(ToggleEnabled(item.id)),
+    )
   }
+  let menu = if identity is Some(_) &&
+    !locked &&
+    (
+      !item.builtin ||
+      state.update_candidate(library, item) is Some(_) ||
+      pending is Some(_)
+    ) {
+    if pending is Some(action) {
+      @rui.button(
+        variant=Ghost,
+        size=IconXs,
+        class="skill-menu-trigger \{button_class}",
+        title=ui(locale, action.label()),
+        disabled=true,
+        attrs=@html.Attrs::build().aria_label(ui(locale, action.label())),
+        icon(@icons.icon_more),
+      )
+    } else {
+      menu
+    }
+  } else {
+    @html.nothing
+  }
+  { status: installed_status(locale, state, library, item), toggle, menu, }
+}
+
+///|
+fn builtin_badge(locale : @i18n.Locale, item : InstalledItem) -> @html.Html {
+  if item.builtin {
+    @html.span(class="skill-builtin-badge", ui(locale, Builtin))
+  } else {
+    @html.nothing
+  }
+}
+
+///|
+fn installed_status(
+  locale : @i18n.Locale,
+  state : State,
+  library : Library,
+  item : InstalledItem,
+) -> @html.Html {
+  guard item.identity() is Some(identity) else { return @html.nothing }
+  if state.pending_action(library, identity) is Some(action) {
+    return @html.span(
+      class="skill-operation",
+      attrs=@html.Attrs::build().role("status"),
+      ui(locale, action.label()),
+    )
+  }
+  guard !(item.builtin && library.locks_builtins()) &&
+    state.update_candidate(library, item) is Some(_) else {
+    return @html.nothing
+  }
+  @html.span(class="skill-update-badge", [
+    icon(@icons.icon_arrow_up),
+    @html.span(ui(locale, UpdateAvailable)),
+  ])
 }

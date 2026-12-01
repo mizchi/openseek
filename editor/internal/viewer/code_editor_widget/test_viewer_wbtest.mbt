@@ -175,9 +175,9 @@ test "model change fires before outgoing owner decorations are swept" {
     },
   ])
   assert_eq(ids.length(), 1)
-  let decorations_seen_in_event = Ref(-1)
+  let mut decorations_seen_in_event = -1
   let subscription = viewer.on_did_change_model(_ => {
-    decorations_seen_in_event.val = model
+    decorations_seen_in_event = model
       .get_decorations_in_range(
         model.get_full_model_range(),
         owner_id=viewer.editor_id,
@@ -186,7 +186,7 @@ test "model change fires before outgoing owner decorations are swept" {
   })
 
   viewer.set_model(None)
-  assert_eq(decorations_seen_in_event.val, 1)
+  assert_eq(decorations_seen_in_event, 1)
   assert_eq(
     model
     .get_decorations_in_range(
@@ -206,7 +206,7 @@ test "model change fires before outgoing owner decorations are swept" {
 /// encoder's gap fill makes every non-empty line exactly two tokens, so the
 /// token count discriminates a registry hit (2) from the null fallback (1).
 priv struct FirstCharKeywordToy {
-  calls : Ref[Int]
+  calls : Ref[Int32]
 }
 
 ///|
@@ -248,8 +248,8 @@ test "initial-build and token-change telemetry read token counts passively" {
     language_id="telemetry-passive-toy",
   )
   defer model.dispose()
-  let lexer_calls_at_event : Array[Int] = []
-  let token_counts : Array[Int] = []
+  let lexer_calls_at_event : Array[Int32] = []
+  let token_counts : Array[Int32] = []
   let subscription = debug_on_did_build_view_model(viewer, event => {
     lexer_calls_at_event.push(calls.val)
     token_counts.push(event.token_count)

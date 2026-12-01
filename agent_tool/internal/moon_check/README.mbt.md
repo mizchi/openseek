@@ -1,13 +1,11 @@
 # agent_tool/internal/moon_check
 
-The shared vocabulary for running a follow-up `moon check`: the command, its
+The shared vocabulary for running a follow-up `moon check`: its
 bounds, how its result is rendered, and where it should run from.
 
-Two callers need to agree on all four. `agent_tool/internal/auto_check` runs a
-check after `write`, `edit`, `multi_edit`, and `remove` change a MoonBit file;
-`agent_tool/shell` recognizes the same check when the model runs it itself. If
-the two disagreed on the command or the output shape, the same failure would
-reach the model looking like two different failures.
+`agent_tool/internal/auto_check` runs `moon check` after editing tools change
+a MoonBit file. Plain writes request one diagnostic. Edits use JSON diagnostics
+to report errors and evaluate rollback guards.
 
 This package holds no policy about *when* to check — only what the check is.
 
@@ -15,17 +13,15 @@ This package holds no policy about *when* to check — only what the check is.
 
 ```mbt check
 ///|
-test "the command and its bounds are constants, not caller choices" {
-  inspect(@moon_check.Command, content="moon check --diagnostic-limit 1")
+test "default check bounds" {
   inspect(@moon_check.TimeoutMs, content="30000")
   inspect(@moon_check.MaxOutputChars, content="12000")
 }
 ```
 
-`--diagnostic-limit 1` is the reason this is cheap enough to run after every
-write: the model needs to know *that* it broke the build and *where*, not the
-full cascade. A 30-second ceiling and a 12000-character capture keep a
-pathological project from stalling a tool call or flooding the conversation.
+Checks default to 30 seconds. A worker's direct `edit` allows 120 seconds
+for a post-write project check in its cold worktree. Plain write feedback
+captures at most 12000 characters.
 
 ## `format_output` — success is the absence of an exit line
 
@@ -122,7 +118,7 @@ async test "the walk stops at the first marker it meets" {
     @fs.mkdir(source, recursive=true)
 
     // Only a workspace marker at the top: the walk climbs all the way up.
-    @fs.write_file(
+    @fs.write_text(
       "\{dir}/moon.work",
       "members = []\n",
       create_mode=CreateOrTruncate,
@@ -133,7 +129,7 @@ async test "the walk stops at the first marker it meets" {
     )
 
     // Add a module marker in between, and it wins — it is nearer.
-    @fs.write_file(
+    @fs.write_text(
       "\{module_dir}/moon.mod",
       "name = \"example/demo\"\n",
       create_mode=CreateOrTruncate,

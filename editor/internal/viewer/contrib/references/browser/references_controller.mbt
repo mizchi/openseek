@@ -98,7 +98,8 @@ pub(all) struct ReferencesPeekHost {
   is_anchor_current : (@goto_symbol.SymbolNavigationAnchor) -> Bool
   mount : (@rdom.Element, @goto_symbol.SymbolNavigationAnchor) -> ReferencesPeekMount?
   reveal_anchor : (@goto_symbol.SymbolNavigationAnchor) -> Unit
-  restore_source_focus : () -> Unit
+  // Revalidate the source surface/model without requiring the original cursor.
+  restore_source_focus : (@goto_symbol.SymbolNavigationAnchor) -> Unit
   open_location : async (
     @language.Location,
     @navigation_api.OpenLocationMode,
@@ -109,15 +110,15 @@ pub(all) struct ReferencesPeekHost {
 
 ///|
 priv struct ReferencesGroupPreviewOwner {
-  group_index : Int
-  mut generation : Int
+  group_index : Int32
+  mut generation : Int32
   mut source : @language.CancellationTokenSource?
   mut reference : @navigation_api.TextModelReference?
 }
 
 ///|
 fn ReferencesGroupPreviewOwner::ReferencesGroupPreviewOwner(
-  group_index : Int,
+  group_index : Int32,
 ) -> ReferencesGroupPreviewOwner {
   { group_index, generation: 0, source: None, reference: None, }
 }
@@ -132,18 +133,20 @@ priv struct DetachedReferencesGroupResources {
 /// One mutable Peek state machine per source surface. Controller instances are
 /// never shared between Code and Markdown surfaces.
 struct ReferencesController {
+  localization : @localization.Localization
   host : ReferencesPeekHost
   preview_factory : ReferencesPeekPreviewFactory
   resolver : @navigation_api.TextModelResolverHandle?
+  resource_path_label : (@base_common.Uri) -> String?
   mut launch_async_task : (async () -> Unit noraise) -> Unit
-  mut generation : Int
-  mut preview_generation : Int
+  mut generation : Int32
+  mut preview_generation : Int32
   mut mode : @references.ReferencesPeekMode?
   mut phase : @references.ReferencesPeekPhase
   mut anchor : @goto_symbol.SymbolNavigationAnchor?
   mut session_key : @references.ReferencesSessionKey?
   mut model : @references.ReferencesModel?
-  mut selected_index : Int
+  mut selected_index : Int32
   mut widget : ReferencesPeekWidget?
   mut mount : ReferencesPeekMount?
   mut preview_source : @language.CancellationTokenSource?
@@ -156,15 +159,19 @@ struct ReferencesController {
 
 ///|
 pub fn ReferencesController::ReferencesController(
+  localization~ : @localization.Localization = Localization(),
   host : ReferencesPeekHost,
   preview_factory : ReferencesPeekPreviewFactory,
   resolver? : @navigation_api.TextModelResolverHandle,
+  resource_path_label~ : (@base_common.Uri) -> String? = _ => None,
   launch_async_task : (async () -> Unit noraise) -> Unit,
 ) -> ReferencesController {
   {
+    localization,
     host,
     preview_factory,
     resolver,
+    resource_path_label,
     launch_async_task,
     generation: 0,
     preview_generation: 0,
@@ -206,7 +213,7 @@ fn ReferencesController::anchor_is_current(
 ///|
 fn ReferencesController::session_is_current(
   self : ReferencesController,
-  generation : Int,
+  generation : Int32,
 ) -> Bool {
   guard !self.disposed && self.generation == generation else { return false }
   guard self.anchor is Some(anchor) && self.anchor_is_current(anchor) else {
@@ -224,8 +231,10 @@ fn ReferencesController::session_is_open(
   key : @references.ReferencesSessionKey,
   mode : @references.ReferencesPeekMode,
 ) -> Bool {
-  self.session_key == Some(key) &&
-  self.mode == Some(mode) &&
+  self.session_key is Some(current_key) &&
+  current_key == key &&
+  self.mode is Some(current_mode) &&
+  current_mode == mode &&
   self.widget is Some(_) &&
   self.mount is Some(_) &&
   self.session_is_current(self.generation)
@@ -261,43 +270,50 @@ pub fn ReferencesController::toggle_locations(
   }
   self.anchor = Some(anchor)
   self.session_key = Some(key)
-  let widget = ReferencesPeekWidget(mode, {
-    on_close: () => {
-      if self.session_is_current(generation) {
-        self.close(restore_focus=true)
-      }
+  let widget = ReferencesPeekWidget(
+    localization=self.localization,
+    mode,
+    {
+      on_close: () => {
+        // Dismissal belongs to this session even after the source cursor moves.
+        // A callback from a replaced session must not close the new Peek.
+        if !self.disposed && self.generation == generation {
+          self.close(restore_focus=true)
+        }
+      },
+      on_select: item => {
+        if self.session_is_current(generation) {
+          self.select_item(item)
+        }
+      },
+      on_confirm: item => {
+        if self.session_is_current(generation) {
+          self.confirm_item(item, Current)
+        }
+      },
+      on_open_side: item => {
+        if self.session_is_current(generation) {
+          self.confirm_item(item, Side)
+        }
+      },
+      on_next: () => {
+        if self.session_is_current(generation) {
+          self.move_selection(1)
+        }
+      },
+      on_previous: () => {
+        if self.session_is_current(generation) {
+          self.move_selection(-1)
+        }
+      },
+      on_expand_group: group => {
+        if self.session_is_current(generation) {
+          self.load_group(group)
+        }
+      },
     },
-    on_select: item => {
-      if self.session_is_current(generation) {
-        self.select_item(item)
-      }
-    },
-    on_confirm: item => {
-      if self.session_is_current(generation) {
-        self.confirm_item(item, Current)
-      }
-    },
-    on_open_side: item => {
-      if self.session_is_current(generation) {
-        self.confirm_item(item, Side)
-      }
-    },
-    on_next: () => {
-      if self.session_is_current(generation) {
-        self.move_selection(1)
-      }
-    },
-    on_previous: () => {
-      if self.session_is_current(generation) {
-        self.move_selection(-1)
-      }
-    },
-    on_expand_group: group => {
-      if self.session_is_current(generation) {
-        self.load_group(group)
-      }
-    },
-  })
+    resource_path_label=self.resource_path_label,
+  )
   self.widget = Some(widget)
   let mount = (self.host.mount)(widget.get_dom_node(), anchor)
   guard mount is Some(mount) else {
@@ -361,7 +377,7 @@ pub fn ReferencesController::toggle_locations(
 ///|
 fn ReferencesController::install_locations(
   self : ReferencesController,
-  generation : Int,
+  generation : Int32,
   locations : Array[@language.Location],
 ) -> Unit {
   guard self.session_is_current(generation) else { return }
@@ -370,46 +386,64 @@ fn ReferencesController::install_locations(
   }
   let result_model = @references.ReferencesModel(locations)
   self.model = Some(result_model)
-  let owners : Array[ReferencesGroupPreviewOwner] = []
-  for group in result_model.groups {
-    owners.push(ReferencesGroupPreviewOwner(group.group_index))
-  }
-  self.group_preview_owners = owners
+  self.group_preview_owners = [
+    for group in result_model.groups => {
+      ReferencesGroupPreviewOwner(group.group_index)
+    }
+  ]
   if result_model.is_empty() {
-    if self.mode == Some(Definitions) {
+    if self.mode is Some(Definitions) {
       self.close(restore_focus=true)
-      (self.host.show_message)(anchor, definition_no_result_message(anchor))
+      (self.host.show_message)(
+        anchor,
+        definition_no_result_message(localization=self.localization, anchor),
+      )
     } else {
       widget.show_empty()
       self.phase = PeekShown(generation, self.preview_generation)
     }
     return
   }
-  guard result_model.nearest_reference(anchor.model().uri, anchor.position())
+  guard result_model.nearest_reference(
+      anchor.model().uri,
+      anchor.position(),
+      prefer_non_test=self.mode is Some(References),
+    )
     is Some(selected) else {
     return
   }
   self.selected_index = selected.flat_index
   widget.set_results(result_model, Some(selected))
   widget.show_preview_loading()
-  self.load_preview(generation, selected.flat_index)
+  self.load_preview(
+    generation,
+    selected.flat_index,
+    reveal_selection=selected.is_test != Some(true),
+  )
 }
 
 ///|
 fn definition_no_result_message(
+  localization~ : @localization.Localization = Localization(),
   anchor : @goto_symbol.SymbolNavigationAnchor,
 ) -> String {
   match anchor.model().get_word_at_position(anchor.position()) {
     Some(word) if !word.word.is_empty() =>
-      "No definition found for '\{word.word}'"
-    _ => "No definition found"
+      match localization.language() {
+        SimplifiedChinese => "未找到“\{word.word}”的定义"
+        TraditionalChinese => "未找到“\{word.word}”的定義"
+        Japanese => "「\{word.word}」の定義が見つかりません"
+        English => "No definition found for '\{word.word}'"
+        Spanish => "No se encontró ninguna definición de «\{word.word}»"
+      }
+    _ => localization.text(NoDefinition)
   }
 }
 
 ///|
 fn ReferencesController::group_is_current(
   self : ReferencesController,
-  generation : Int,
+  generation : Int32,
   group : @references.ReferenceGroup,
 ) -> Bool {
   guard self.session_is_current(generation) && self.model is Some(model) else {
@@ -423,9 +457,9 @@ fn ReferencesController::group_is_current(
 ///|
 fn ReferencesController::group_slot_is_current(
   self : ReferencesController,
-  generation : Int,
+  generation : Int32,
   group : @references.ReferenceGroup,
-  owner_generation : Int,
+  owner_generation : Int32,
 ) -> Bool {
   guard self.group_is_current(generation, group) else { return false }
   guard group.group_index >= 0 &&
@@ -569,9 +603,9 @@ fn ReferencesController::clear_installed_preview(
 ///|
 fn ReferencesController::preview_selection_is_current(
   self : ReferencesController,
-  generation : Int,
+  generation : Int32,
   result_model : @references.ReferencesModel,
-  index : Int,
+  index : Int32,
   item : @references.ReferenceItem,
   widget : ReferencesPeekWidget,
 ) -> Bool {
@@ -588,8 +622,8 @@ fn ReferencesController::preview_selection_is_current(
 ///|
 fn ReferencesController::preview_commit_is_current(
   self : ReferencesController,
-  generation : Int,
-  preview_generation : Int,
+  generation : Int32,
+  preview_generation : Int32,
   expected_uri : String,
   model : @model.TextModel,
   result_model : @references.ReferencesModel,
@@ -608,8 +642,9 @@ fn ReferencesController::preview_commit_is_current(
 ///|
 fn ReferencesController::load_preview(
   self : ReferencesController,
-  generation : Int,
-  index : Int,
+  generation : Int32,
+  index : Int32,
+  reveal_selection~ : Bool = true,
 ) -> Unit {
   guard self.session_is_current(generation) &&
     self.model is Some(result_model) &&
@@ -630,7 +665,9 @@ fn ReferencesController::load_preview(
     return
   }
   self.selected_index = index
-  widget.set_selected(item)
+  if reveal_selection {
+    widget.set_selected(item)
+  }
   guard self.preview_selection_is_current(
     generation, result_model, index, item, widget,
   ) else {
@@ -660,7 +697,9 @@ fn ReferencesController::load_preview(
   }
   guard self.resolver is Some(resolver) else {
     self.show_preview_unavailable(
-      generation, preview_generation, "No preview available",
+      generation,
+      preview_generation,
+      self.localization.text(NoPreview),
     )
     return
   }
@@ -692,7 +731,9 @@ fn ReferencesController::load_preview(
     match reference {
       None =>
         self.show_preview_unavailable(
-          generation, preview_generation, "No preview available",
+          generation,
+          preview_generation,
+          self.localization.text(NoPreview),
         )
       Some(reference) => {
         let model = reference.model()
@@ -700,7 +741,9 @@ fn ReferencesController::load_preview(
           model.uri.to_string() != location.uri.to_string() {
           reference.dispose()
           self.show_preview_unavailable(
-            generation, preview_generation, "No preview available",
+            generation,
+            preview_generation,
+            self.localization.text(NoPreview),
           )
           return
         }
@@ -720,8 +763,8 @@ fn ReferencesController::load_preview(
 #warnings("-unused_async")
 fn ReferencesController::schedule_preview(
   self : ReferencesController,
-  generation : Int,
-  preview_generation : Int,
+  generation : Int32,
+  preview_generation : Int32,
   location : @language.Location,
   model : @model.TextModel,
   reference : @navigation_api.TextModelReference?,
@@ -784,7 +827,9 @@ fn ReferencesController::schedule_preview(
     guard preview is Some(preview) else {
       dispose_reference()
       self.show_preview_unavailable(
-        generation, preview_generation, "No preview available",
+        generation,
+        preview_generation,
+        self.localization.text(NoPreview),
       )
       return
     }
@@ -816,8 +861,8 @@ fn ReferencesController::schedule_preview(
 ///|
 fn ReferencesController::show_preview_unavailable(
   self : ReferencesController,
-  generation : Int,
-  preview_generation : Int,
+  generation : Int32,
+  preview_generation : Int32,
   message : String,
 ) -> Unit {
   guard self.session_is_current(generation) &&
@@ -863,17 +908,14 @@ fn ReferencesController::select_item(
 ///|
 fn ReferencesController::move_selection(
   self : ReferencesController,
-  delta : Int,
+  delta : Int32,
 ) -> Unit {
   guard self.model is Some(model) && !model.references.is_empty() else {
     return
   }
-  let current = if self.selected_index >= 0 &&
-    self.selected_index < model.references.length() {
-    model.references[self.selected_index]
-  } else {
-    model.references[0]
-  }
+  let current = model.references
+    .get(self.selected_index)
+    .unwrap_or(model.references[0])
   let next = if delta < 0 {
     model.previous_reference(current)
   } else {
@@ -919,7 +961,10 @@ fn ReferencesController::confirm_item(
       self.generation == closed_generation &&
       self.anchor_is_current(anchor) &&
       peek_mode == Definitions {
-      (self.host.show_message)(anchor, "Unable to open definition")
+      (self.host.show_message)(
+        anchor,
+        self.localization.text(CannotOpenDefinition),
+      )
     }
   })
 }
@@ -1010,9 +1055,9 @@ pub fn ReferencesController::close(
     !self.disposed &&
     self.generation == closing_generation &&
     self.phase == PeekClosed &&
-    anchor is Some(anchor) &&
-    self.anchor_is_current(anchor) {
-    (self.host.restore_source_focus)()
+    anchor is Some(anchor) {
+    // Disposal callbacks may have replaced the source, so the host checks now.
+    (self.host.restore_source_focus)(anchor)
   }
 }
 

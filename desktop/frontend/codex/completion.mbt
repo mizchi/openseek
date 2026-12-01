@@ -3,19 +3,21 @@
 // symbol lookup, keyboard handling, and mention chips stay inside @composer.
 
 ///|
+#derive(Eq)
 priv struct CodexSkill {
   name : String
   description : String
   path : String
-} derive(Eq)
+}
 
 ///|
+#derive(Eq)
 priv enum CodexSkillCatalog {
   CodexSkillsEmpty
   CodexSkillsLoading(String)
   CodexSkillsReady(String, Array[CodexSkill])
   CodexSkillsFailed(String)
-} derive(Eq)
+}
 
 ///|
 fn CodexSkill::decode_list(value : Json, cwd : String) -> Array[CodexSkill]? {
@@ -83,6 +85,9 @@ fn State::installed_codex_skills(self : State) -> Array[@skills.InstalledItem] {
     name: skill.name,
     description: skill.description,
     source: "codex",
+    registry: None,
+    builtin: false,
+    enabled: true,
   })
 }
 
@@ -91,7 +96,7 @@ fn State::installed_codex_skills(self : State) -> Array[@skills.InstalledItem] {
 /// next to the shared composer projection so send and draft-thread creation
 /// use the same definition of an empty Codex prompt.
 fn State::input_empty(self : State) -> Bool {
-  self.draft.is_blank() && self.mentions.is_empty()
+  self.draft.is_blank() && self.mentions.is_empty() && self.images.is_empty()
 }
 
 ///|
@@ -122,21 +127,21 @@ fn State::submit_composer(
       submitted_first_prompt: Some({
         task: self.draft,
         mentions: self.mentions.copy(),
+        images: self.images.copy(),
       }),
+      selection: CodexDraftTask({ ..draft, thread_start_attempted: true, }),
     }
     (
       next.start_draft_thread(dispatch, channel),
       next.begin_foreground(CodexDraftThreadReply(draft.id)),
     )
-  } else if ready.active_turn_id() is Some(_) {
+  } else if ready.active_turn_id() is Some(turn_id) {
     guard ready.active_thread() is Some(active) else {
       return (@cmd.none, ready)
     }
-    let next = (if ready.active_turn_id() is Some(turn_id) {
-      ready.with_pending_steer(turn_id)
-    } else {
-      ready
-    }).begin_foreground(CodexTurnSteerReply(active.id))
+    let next = ready
+      .with_pending_steer(turn_id)
+      .begin_foreground(CodexTurnSteerReply(active.id))
     (ready.send(dispatch, channel), next)
   } else {
     guard ready.active_thread() is Some(active) else {
@@ -189,6 +194,8 @@ pub(all) struct ComposerContext {
   channel : @interop.ChannelId
   model_control : @composer.ModelSelect
   reasoning_control : @composer.ReasoningSelect?
+  // The shell owns which composer select is open, this one included.
+  permission_menu_open : Bool
   file_candidates : Array[@pathx.Relative]
   open_files : Array[@pathx.Relative]
   active_file : @pathx.Relative?
@@ -201,8 +208,11 @@ fn State::composer_identity(
   channel : @interop.ChannelId,
 ) -> @composer.Identity {
   {
-    owner: { channel, session: self.active_id().unwrap_or("codex.none"), },
-    archive_generation: 0,
+    owner: @interop.Host({
+      channel,
+      session: self.active_id().unwrap_or("codex.none"),
+    }),
+    archive_generation: self.composer_retirements.length(),
   }
 }
 
@@ -216,45 +226,82 @@ pub fn State::accepts_composer_identity(
   identity : @composer.Identity,
   channel : @interop.ChannelId,
 ) -> Bool {
-  self.has_active() && self.composer_identity(channel) == identity
+  guard self.has_active() &&
+    self.composer_identity(channel).owner == identity.owner &&
+    identity.archive_generation <= self.composer_retirements.length() else {
+    return false
+  }
+  // Other conversations retain their cached entries across this migration.
+  // Only a retirement of this owner invalidates its older editor actions.
+  for index in identity.archive_generation..<self.composer_retirements.length() {
+    if @interop.Host(self.composer_retirements[index]) == identity.owner {
+      return false
+    }
+  }
+  true
 }
 
 ///|
-fn CodexPermissionPicker::confirmation_dialog(
-  self : CodexPermissionPicker,
+test "retiring another draft preserves a cached Codex conversation's actions" {
+  let before = State::from_thread_snapshot({
+    "thread": { "id": "existing-thread", "turns": [] },
+  })
+  let identity = before.composer_identity(@interop.Local)
+  let after = {
+    ..before,
+    composer_retirements: [
+      { channel: @interop.Local, session: "migrated-draft", },
+    ],
+  }
+  assert_true(after.accepts_composer_identity(identity, @interop.Local))
+  let retired = {
+    ..after,
+    composer_retirements: [
+      ..after.composer_retirements,
+      identity.owner.host().unwrap(),
+    ],
+  }
+  assert_false(retired.accepts_composer_identity(identity, @interop.Local))
+  assert_true(
+    retired.accepts_composer_identity(
+      retired.composer_identity(@interop.Local),
+      @interop.Local,
+    ),
+  )
+  assert_true(before.composer_retirements.is_empty())
+}
+
+///|
+pub fn permission_dialog(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
-) -> @html.Html? {
-  guard self is CodexPermissionConfirmingFullAccess(_) else { return None }
-  let cancel = dispatch(CancelFullAccess)
-  Some(
-    @html.div(class="modal-backdrop", on_click=cancel, [
-      @html.div(
-        class="modal",
-        attrs=@html.Attrs::build()
-          .role("dialog")
-          .aria_modal("true")
-          .aria_label("Enable full Codex access")
-          .on_click(event => {
-            event.stop_propagation()
-            @cmd.none
-          }),
-        [
-          @html.div(class="modal-title", "Enable full access?"),
-          @html.div(
-            class="modal-body",
-            "Codex will be able to access the internet and read or modify any file on this computer without asking. Approve for me is safer because it keeps the workspace sandbox in place.",
+) -> @html.Html {
+  @rui.dialog(
+    id="codex-permission-dialog",
+    class="dialog-size-small",
+    show_close=false,
+    on_close=_ => dispatch(CancelFullAccess),
+    attrs=@html.Attrs::build().aria_label(ui(locale, EnableFullCodex)),
+    [
+      @rui.dialog_header(@rui.dialog_title(ui(locale, EnableFullQuestion))),
+      @html.div(ui(locale, FullAccessWarning)),
+      @html.form(
+        method_="dialog",
+        @rui.dialog_footer([
+          @html.button(
+            class="button secondary",
+            type_="submit",
+            ui(locale, CancelLabel),
           ),
-          @html.div(class="modal-actions", [
-            @html.button(class="button secondary", on_click=cancel, "Cancel"),
-            @html.button(
-              class="button danger",
-              on_click=dispatch(ConfirmFullAccess),
-              "Enable full access",
-            ),
-          ]),
-        ],
+          @html.button(
+            class="button danger",
+            type_="button",
+            on_click=dispatch(ConfirmFullAccess),
+            ui(locale, EnableFullAccess),
+          ),
+        ]),
       ),
-    ]),
+    ],
   )
 }
 
@@ -263,6 +310,7 @@ fn CodexPermissionPicker::confirmation_dialog(
 /// the shared composer component. No editable or completion state is retained
 /// in this view projection.
 pub fn State::composer_input(
+  locale~ : @i18n.Locale = English,
   self : State,
   context : ComposerContext,
 ) -> @composer.Input {
@@ -273,10 +321,14 @@ pub fn State::composer_input(
     for request in self.pending_requests {
       if request.thread_id == active.id {
         requests.push({
-          request_key: request.request_id.stringify(),
+          request_key: request.response_token,
+          expanded: request.expanded,
           method_: request.method_,
           params: request.params,
           answers: request.answers,
+          questions: request.questions(),
+          question_draft: request.question_draft,
+          connected: self.connection is CodexReady,
         })
       }
     }
@@ -303,7 +355,7 @@ pub fn State::composer_input(
   status.push(
     @composer.PermissionStatus({
       mode: self.permission_picker.mode(),
-      open: self.permission_picker.is_open(),
+      open: context.permission_menu_open,
       enabled: self.can_choose_permission(),
     }),
   )
@@ -316,7 +368,8 @@ pub fn State::composer_input(
       }),
     )
   }
-  if self.git_status is Some(git) && git.presentation() is Some(presentation) {
+  if self.git_status is Some(git) &&
+    git.presentation(locale~) is Some(presentation) {
     status.push(
       @composer.GitStatus({ presentation, open: self.git_details_open, }),
     )
@@ -338,36 +391,39 @@ pub fn State::composer_input(
   }
   {
     identity: self.composer_identity(context.channel),
-    draft: { task: self.draft, mentions: self.mentions, },
-    // Before the first real User item arrives, the only honest progress fact
-    // is that this accepted local submission is starting. Later Codex turns
-    // can overlap, so no broader single-turn heartbeat is inferred here.
-    run: if self.waiting_for_first_user_item() {
-      Some({ stage: @composer.Starting, started_ms: None, tokens: 0, })
-    } else {
-      None
-    },
+    draft: { task: self.draft, mentions: self.mentions, images: self.images, },
     goal: { draft: None, standing: None, pending: None, },
     slash_commands: [
       {
         label: "/compact",
-        detail: "Summarize and shrink this conversation's context",
+        detail: ui(locale, CompactContext),
         command: "compact",
+        prompt: None,
       },
       {
         label: "/review",
-        detail: "Review staged, unstaged, and untracked changes",
+        detail: ui(locale, ReviewChanges),
         command: "review",
+        prompt: None,
       },
     ],
+    // Codex runs its own shell tools; `!` mode is OpenSeek's.
+    shell_available: false,
+    history: [],
     root: self
     .active_placement(context.channel)
     .bind(placement => placement.checkout_root()),
+    cloud_access: None,
+    staged_attachments: [],
     installed_skills: self.installed_codex_skills(),
     context_generation: 0,
     turn_id: active_turn,
     submission_sequence: self.submission_sequence,
-    retirements: [],
+    entry_changes: self.composer_retirements.map(key => {
+      @composer.Retire(@interop.Host(key))
+    }),
+    prediction_source: None,
+    prediction: None,
     file_candidates: context.file_candidates,
     open_files: context.open_files,
     active_file: context.active_file,
@@ -376,13 +432,14 @@ pub fn State::composer_input(
       context: before,
       status,
       placeholder: if active_turn is Some(_) {
-        "Steer the running task — your message joins it at the next step."
+        ui(locale, SteerPlaceholder)
       } else if missing_worktree {
-        "Rebuild this task's worktree before continuing."
+        ui(locale, RebuildWorktree)
       } else {
-        "Ask Codex to inspect, edit, or explain this workspace."
+        ui(locale, AskCodex)
       },
       disabled: !can_edit,
+      images_enabled: !self.loading,
       primary_action,
     },
   }
@@ -429,9 +486,16 @@ fn State::apply_composer_action(
   }
   match action {
     @composer.DraftSubmitted(draft~, ..) => {
-      let next = { ..self, draft: draft.task, mentions: draft.mentions, }
+      let next = {
+        ..self,
+        draft: draft.task,
+        mentions: draft.mentions,
+        images: draft.images,
+      }
       next.submit_composer(dispatch, channel)
     }
+    @composer.DraftPresenceChanged(present=true, ..) =>
+      (@cmd.none, { ..self, draft_addressed: true, })
     @composer.DraftPresenceChanged(
       present=false,
       cleared_source=Some(source),
@@ -443,7 +507,30 @@ fn State::apply_composer_action(
       } else {
         self.mentions
       }
-      (@cmd.none, { ..self, draft, mentions, })
+      (
+        @cmd.none,
+        {
+          ..self,
+          draft,
+          mentions,
+          images: if self.images == source.images {
+            []
+          } else {
+            self.images
+          },
+        },
+      )
+    }
+    @composer.ReviewChangesRemoved(selections~, ..) => {
+      let mut draft : @composer.Draft = {
+        task: self.draft,
+        mentions: self.mentions,
+        images: self.images,
+      }
+      for selection in selections {
+        draft = draft.with_review_changes(selection, adding=false)
+      }
+      (@cmd.none, { ..self, mentions: draft.mentions, })
     }
     @composer.RootMentionRemoved(mention~, ..) =>
       (
@@ -462,10 +549,6 @@ fn State::apply_composer_action(
       (@cmd.none, self.with_selected_model(value))
     @composer.ReasoningSelected(value~, ..) =>
       (@cmd.none, self.with_selected_effort(value))
-    @composer.PermissionMenuToggled(..) =>
-      update(dispatch, TogglePermissionMenu, self, channel, _ => @cmd.none)
-    @composer.PermissionMenuDismissed(..) =>
-      update(dispatch, DismissPermissionMenu, self, channel, _ => @cmd.none)
     @composer.PermissionSelected(mode~, ..) =>
       update(dispatch, ChoosePermission(mode), self, channel, _ => @cmd.none)
     @composer.GitDetailsToggled(..) =>
@@ -482,6 +565,8 @@ fn State::apply_composer_action(
           })
         None => (@cmd.none, self)
       }
+    @composer.CodexRequestToggled(request_key~, ..) =>
+      (@cmd.none, self.toggle_request(request_key))
     @composer.CodexRequestAnswerChanged(request_key~, question_id~, answer~, ..) =>
       update(
         dispatch,
@@ -490,27 +575,68 @@ fn State::apply_composer_action(
         channel,
         _ => @cmd.none,
       )
+    @composer.CodexQuestionChanged(request_key~, action~, ..) =>
+      if action is Submit(skip~) {
+        guard self.pending_requests
+          .iter()
+          .find_first(request => {
+            request.response_token == request_key &&
+            request.method_ == "item/tool/requestUserInput"
+          })
+          is Some(request) &&
+          request.question_draft.can_submit(request.questions(), skip~) else {
+          return (@cmd.none, self)
+        }
+        (
+          self.respond(
+            dispatch,
+            channel,
+            request_key,
+            Json(if skip { "cancel" } else { "accept" }),
+          ),
+          self.with_question_action(request_key, action),
+        )
+      } else {
+        (@cmd.none, self.with_question_action(request_key, action))
+      }
     @composer.CodexRequestResponded(request_key~, decision~, ..) =>
       update(dispatch, Respond(request_key~, decision~), self, channel, _ => {
         @cmd.none
       })
     @composer.DraftPresenceChanged(..)
+    | @composer.ReviewContextChanged(..)
+    | @composer.ReviewChangesOpened(..)
     | @composer.MentionOpened(..)
     | @composer.GoalEditStarted(..)
     | @composer.GoalCancelled(..)
     | @composer.GoalCleared(..)
     | @composer.GoalSubmitted(..)
+    | @composer.CommandResultRecovered(..)
+    | @composer.CommandResultSubmitted(..)
+    | @composer.FeedbackSignIn(..)
+    | @composer.FeedbackSubmitted(..)
+    | @composer.ShellCommandSubmitted(..)
+    | @composer.ShellTerminalRequested(..)
     | @composer.FileIndexEnsured(..)
     | @composer.ModelMenuToggled(..)
     | @composer.ReasoningMenuToggled(..)
     | @composer.SelectMenuDismissed(..)
     | @composer.ApprovalAnswered(..)
+    | @composer.PermissionMenuToggled(..)
+    | @composer.PermissionMenuDismissed(..)
+    | @composer.ApprovalMenuToggled(..)
+    | @composer.ApprovalSelected(..)
     | @composer.ApiSetupRequested(..)
+    | @composer.MoonBit365PrivacySettingsRequested(..)
+    | @composer.MoonBit365PrivacyDismissed(..)
     | @composer.FollowupSubmitted(..)
+    | @composer.DraftAttachmentsSubmitted(..)
     | @composer.QueuedInputEditRequested(..)
     | @composer.QueuedInputSteerRequested(..)
     | @composer.QueuedInputDeleteRequested(..)
-    | @composer.WorktreePlacementRetried(..) => (@cmd.none, self)
+    | @composer.WorktreePlacementRetried(..)
+    // A Codex composer never offers the continuation after a context yield.
+    | @composer.ContextContinueRequested(..) => (@cmd.none, self)
   }
 }
 
@@ -567,12 +693,13 @@ test "Codex projects app-server facts into the shared composer contract" {
       title: "Model",
     },
     reasoning_control: None,
+    permission_menu_open: false,
     file_candidates: [@pathx.Relative("src/main.mbt")],
     open_files: [],
     active_file: None,
     file_index: @composer.FileIndexReady(epoch=1, truncated=false),
   })
-  assert_eq(input.identity.owner.session, "thread-shared-composer")
+  assert_eq(input.identity.owner.session(), "thread-shared-composer")
   assert_eq(input.slash_commands.length(), 2)
   assert_eq(input.file_candidates, [@pathx.Relative("src/main.mbt")])
   guard input.root is Some(root) else {
@@ -587,10 +714,89 @@ test "Codex draft skills wait for the host-confirmed project root" {
   assert_true(pending.active_context() is None)
   let confirmed = pending.with_open_draft("draft-1", {
     "draftId": "draft-1",
+    "cwd": "/canonical/project",
     "projectRoot": "/canonical/project",
   })
   guard confirmed.active_context() is Some(context) else {
     fail("confirmed draft should expose a Codex skill context")
   }
   assert_eq(context.cwd, "/canonical/project")
+}
+
+///|
+test "Codex image-only first prompt stays visible and survives failure" {
+  let ready = {
+    ..State().select_draft("image-draft", ""),
+    connection: CodexReady,
+  }
+  let draft : @composer.Draft = {
+    task: "",
+    mentions: [],
+    images: [{ name: "screen.png", url: "data:image/png;base64,aGVsbG8=", }],
+  }
+  assert_true(ready.can_add_project())
+  let action = @composer.DraftSubmitted(
+    identity=ready.composer_identity(@interop.Local),
+    draft~,
+  )
+  let emit : @cmd.Emit[Msg] = @cmd.Emit(_ => @cmd.none)
+  let (_, once) = ready.apply_composer_action(emit, @interop.Local, action)
+  let (_, twice) = ready.apply_composer_action(emit, @interop.Local, action)
+  assert_true(once == twice)
+  assert_false(once.can_add_project())
+  assert_false(once.input_empty())
+  assert_eq(once.turn_inputs(), [
+    { "type": "image", "url": draft.images[0].url },
+  ])
+  assert_true(
+    once.transcript_items()[0].kind
+    is @transcript.User(content=Content([Text(""), ImageUrl(..)])),
+  )
+  let (_, failed) = update(
+    emit,
+    Failed(kind=CodexDraftThreadReply("image-draft"), message="offline"),
+    once,
+    @interop.Local,
+    _ => @cmd.none,
+  )
+  assert_eq(failed.images, draft.images)
+  assert_false(failed.loading)
+  assert_false(failed.composing_draft())
+  assert_false(failed.can_add_project())
+  let (_, retargeted) = update(
+    emit,
+    Msg::change_draft_project("/other"),
+    failed,
+    @interop.Local,
+    _ => @cmd.none,
+  )
+  assert_true(retargeted == failed)
+}
+
+///|
+test "Codex sends text and every image and clears only on acknowledgement" {
+  let ready = {
+    ..State::from_thread_snapshot({
+      "thread": { "id": "thread-images", "turns": [] },
+    }),
+    draft: "Compare these",
+    images: [
+      { name: "a.png", url: "data:image/png;base64,YQ==", },
+      { name: "b.jpg", url: "data:image/jpeg;base64,Yg==", },
+    ],
+  }
+  assert_eq(ready.turn_inputs(), [
+    { "type": "text", "text": "Compare these" },
+    { "type": "image", "url": "data:image/png;base64,YQ==" },
+    { "type": "image", "url": "data:image/jpeg;base64,Yg==" },
+  ])
+  let steering = ready.with_pending_steer("turn-images")
+  assert_true(
+    steering.pending_steers[0].transcript_item().kind
+    is @transcript.User(content=Content([Text(_), ImageUrl(..), ImageUrl(..)])),
+  )
+  assert_true(steering.with_turn_start_reply({}).images.is_empty())
+  assert_true(
+    steering.with_turn_steer_reply({ "turnId": "turn-images" }).images.is_empty(),
+  )
 }

@@ -1,21 +1,19 @@
 ///|
 fn sample_session() -> @agent_session.Session {
   @agent_session.Session(SessionId("trial-01"), system_prompt="")
-  .append(User(UserMessage("build a toml cli")))
+  .append(User(UserMessage(Content([Text("build a toml cli")]))))
   .append(
     Assistant(
       AssistantMessage("I will run moon check", tool_calls=[
-        ToolCall(
-          id="call_1",
-          name="shell",
-          arguments="{\"cmd\":\"moon check\"}",
-        ),
+        ToolCall(id="call_1", name="mbtx", arguments="{\"cmd\":\"moon check\"}"),
       ]),
     ),
   )
   .append(
     Tool(
-      ToolResult(tool_call_id="call_1", tool_name="shell", content="exit=0\nok"),
+      ToolResult(tool_call_id="call_1", tool_name="mbtx", content=[
+        Text("exit=0\nok"),
+      ]),
     ),
   )
   .append(
@@ -31,7 +29,7 @@ test "a checkpoint between finish result and terminal keeps step attribution" {
       SessionId("compact-on-finish"),
       system_prompt="",
     )
-    .append(User(UserMessage("wrap it up")))
+    .append(User(UserMessage(Content([Text("wrap it up")]))))
     .append(
       Assistant(
         AssistantMessage("finishing", tool_calls=[
@@ -41,11 +39,9 @@ test "a checkpoint between finish result and terminal keeps step attribution" {
     )
     .append(
       Tool(
-        ToolResult(
-          tool_call_id="call_1",
-          tool_name="finish",
-          content="finished: done",
-        ),
+        ToolResult(tool_call_id="call_1", tool_name="finish", content=[
+          Text("finished: done"),
+        ]),
       ),
     )
     .append(
@@ -56,7 +52,11 @@ test "a checkpoint between finish result and terminal keeps step attribution" {
         ToolResult(
           tool_call_id="call_2",
           tool_name="probe",
-          content="skipped: an earlier finish tool call ended the batch before this call ran",
+          content=[
+            Text(
+              "skipped: an earlier finish tool call ended the batch before this call ran",
+            ),
+          ],
           is_error=true,
         ),
       ),
@@ -79,15 +79,13 @@ test "only durable assistant responses count as steps" {
       SessionId("review-on-finish"),
       system_prompt="",
     )
-    .append(User(UserMessage("wrap it up")))
+    .append(User(UserMessage(Content([Text("wrap it up")]))))
     .append(Assistant(AssistantMessage("")))
     .append(
       Tool(
-        ToolResult(
-          tool_call_id="call_finish",
-          tool_name="submit_report",
-          content="finished: done",
-        ),
+        ToolResult(tool_call_id="call_finish", tool_name="submit_report", content=[
+          Text("finished: done"),
+        ]),
       ),
     )
     .append(Runtime(RuntimeNotice("[review] goal-met audit: clean")))
@@ -100,15 +98,13 @@ test "only durable assistant responses count as steps" {
       SessionId("runtime-continuation"),
       system_prompt="",
     )
-    .append(User(UserMessage("wrap it up")))
+    .append(User(UserMessage(Content([Text("wrap it up")]))))
     .append(Assistant(AssistantMessage("")))
     .append(
       Tool(
-        ToolResult(
-          tool_call_id="call_finish",
-          tool_name="submit_report",
-          content="finished: first answer",
-        ),
+        ToolResult(tool_call_id="call_finish", tool_name="submit_report", content=[
+          Text("finished: first answer"),
+        ]),
       ),
     )
     .append(Runtime(RuntimeNotice("background job completed")))
@@ -125,16 +121,18 @@ test "a context-yield terminal is not task success" {
       SessionId("ceiling-yield"),
       system_prompt="",
     )
-    .append(User(UserMessage("build everything")))
+    .append(User(UserMessage(Content([Text("build everything")]))))
     .append(
       Assistant(
         AssistantMessage("working", tool_calls=[
-          ToolCall(id="call_1", name="shell", arguments="{}"),
+          ToolCall(id="call_1", name="mbtx", arguments="{}"),
         ]),
       ),
     )
     .append(
-      Tool(ToolResult(tool_call_id="call_1", tool_name="shell", content="ok")),
+      Tool(
+        ToolResult(tool_call_id="call_1", tool_name="mbtx", content=[Text("ok")]),
+      ),
     )
     .append(
       Summary(
@@ -143,7 +141,7 @@ test "a context-yield terminal is not task success" {
     )
     .append(
       Terminal(
-        Finished(
+        ContextYield(
           "\{@agent_session.ContextYieldAnswerPrefix} continue in a new turn",
         ),
       ),
@@ -165,8 +163,6 @@ test "session analyzer counts typed events" {
   assert_eq(result.steps, 2)
   assert_eq(result.tool_results, 1)
   assert_eq(result.tool_errors, 0)
-  assert_eq(result.shell_uses, 1)
-  assert_eq(result.shell_failures, 0)
   assert_eq(result.runtime_notices, 1)
 }
 
@@ -175,7 +171,7 @@ test "session analyzer counts typed events" {
 /// two shapes differ only in whether the assistant message carries reasoning.
 fn final_pair_session(reasoning_content? : String) -> @agent_session.Session {
   @agent_session.Session(SessionId("reasoning-final"), system_prompt="")
-  .append(User(UserMessage("question")))
+  .append(User(UserMessage(Content([Text("question")]))))
   .append(Assistant(AssistantMessage("unique-answer", reasoning_content?)))
   .append(Terminal(Finished("unique-answer")))
 }
@@ -204,9 +200,9 @@ test "latest non-finished terminal determines success" {
       SessionId("multi-turn"),
       system_prompt="",
     )
-    .append(User(UserMessage("first")))
+    .append(User(UserMessage(Content([Text("first")]))))
     .append(Terminal(Finished("done")))
-    .append(User(UserMessage("second")))
+    .append(User(UserMessage(Content([Text("second")]))))
     .append(Terminal(Failed("agent failed")))
   let result = @session_analyzer.analyze_session(session)
   assert_false(result.success)
@@ -221,7 +217,7 @@ test "finish tool terminal does not double count a model step" {
       SessionId("trial-finish"),
       system_prompt="",
     )
-    .append(User(UserMessage("finish")))
+    .append(User(UserMessage(Content([Text("finish")]))))
     .append(
       Assistant(
         AssistantMessage("", tool_calls=[
@@ -235,11 +231,9 @@ test "finish tool terminal does not double count a model step" {
     )
     .append(
       Tool(
-        ToolResult(
-          tool_call_id="call_finish",
-          tool_name="finish",
-          content="finished: done",
-        ),
+        ToolResult(tool_call_id="call_finish", tool_name="finish", content=[
+          Text("finished: done"),
+        ]),
       ),
     )
     .append(Terminal(Finished("done")))
@@ -255,7 +249,7 @@ test "checkpoint replay assistants do not add model steps" {
       SessionId("checkpoint-replay"),
       system_prompt="",
     )
-    .append(User(UserMessage("finish and keep going")))
+    .append(User(UserMessage(Content([Text("finish and keep going")]))))
     .append(
       Assistant(
         AssistantMessage("", tool_calls=[
@@ -269,11 +263,9 @@ test "checkpoint replay assistants do not add model steps" {
     )
     .append(
       Tool(
-        ToolResult(
-          tool_call_id="call_finish",
-          tool_name="finish",
-          content="finished: first answer",
-        ),
+        ToolResult(tool_call_id="call_finish", tool_name="finish", content=[
+          Text("finished: first answer"),
+        ]),
       ),
     )
     .append(
@@ -282,7 +274,7 @@ test "checkpoint replay assistants do not add model steps" {
       ),
     )
     .append(Assistant(AssistantMessage("first answer", is_replay=true)))
-    .append(User(UserMessage("late steer")))
+    .append(User(UserMessage(Content([Text("late steer")]))))
     .append(Assistant(AssistantMessage("second answer")))
     .append(Terminal(Finished("second answer")))
   let result = @session_analyzer.analyze_session(session)
@@ -291,41 +283,7 @@ test "checkpoint replay assistants do not add model steps" {
   let transcript = @session_analyzer.transcript_text(session)
   // The original completion result remains searchable; the checkpoint's
   // Assistant copy must not index the same provider output a second time.
-  assert_eq(transcript.split("first answer").length(), 3)
-}
-
-///|
-test "shell failures count is_error shell results, not output text" {
-  let session = @agent_session.Session(SessionId("t"), system_prompt="")
-    .append(
-      Tool(ToolResult(tool_call_id="ok", tool_name="shell", content="ok")),
-    )
-    .append(
-      Tool(
-        ToolResult(
-          tool_call_id="bad",
-          tool_name="shell",
-          // The failure is the recorded flag, not anything in the output text.
-          content="boom",
-          is_error=true,
-        ),
-      ),
-    )
-    .append(
-      // A non-shell error counts toward tool_errors but not shell_failures.
-      Tool(
-        ToolResult(
-          tool_call_id="edit",
-          tool_name="edit",
-          content="nope",
-          is_error=true,
-        ),
-      ),
-    )
-  let result = @session_analyzer.analyze_session(session)
-  assert_eq(result.shell_uses, 2)
-  assert_eq(result.shell_failures, 1)
-  assert_eq(result.tool_errors, 2)
+  assert_eq(transcript.split("first answer").count(), 3)
 }
 
 ///|
@@ -337,7 +295,11 @@ test "transcript text ignores user prompts and summaries" {
     .append(
       User(
         UserMessage(
-          "run moon check and moon test with @string.from_str and @argparse.command try?",
+          Content([
+            Text(
+              "run moon check and moon test with @string.from_str and @argparse.command try?",
+            ),
+          ]),
         ),
       ),
     )

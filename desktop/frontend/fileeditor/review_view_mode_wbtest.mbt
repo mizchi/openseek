@@ -4,10 +4,10 @@
 fn reviewed_doc(
   path : @pathx.Relative,
   selected : ChangedFile,
-  baseline? : String = "old source",
-  view_mode? : ReviewViewMode = ReviewDiff,
-  generation? : Int = 1,
-) -> Doc raise {
+  baseline~ : String = "old source",
+  view_mode~ : ReviewViewMode = ReviewDiff,
+  generation~ : Int32 = 1,
+) -> Doc {
   {
     ..loaded_doc(path.0),
     review: Some({
@@ -21,22 +21,89 @@ fn reviewed_doc(
 }
 
 ///|
+test "positioned Content failures settle retained reviews and fence both generations" {
+  let emit = test_emit()
+  let path = @pathx.Relative("src/main.mbt")
+  let file = test_file(path.0)
+  let ctx = { ..test_ctx(), open_files: [file], active_file: Some(file), }
+  let docs = owned_state().docs.copy()
+  docs[file] = reviewed_doc(path, test_modified_change(path))
+  let (_, pending) = open_document(
+    emit,
+    {
+      ..owned_state(),
+      docs,
+      review_generation: 1,
+      file_link_generation: 3,
+      explorer_mode: ExplorerSearch,
+    },
+    ctx,
+    file,
+    name="main.mbt",
+    range=Some(@common.Range(2, 1, 2, 4)),
+    had_active=true,
+  )
+  guard pending.docs.get(file) is Some({ review: Some(review), .. }) else {
+    fail("positioned open lost the comparison")
+  }
+  assert_true(review.view_mode is ReviewSource)
+  // Neither an old review read nor a superseded navigation may publish an
+  // error over the retained document. Current failures belong to that tab.
+  for
+    (file_generation, working_generation, accepted) in [
+      (pending.file_link_generation, review.working_generation - 1, false),
+      (pending.file_link_generation - 1, review.working_generation, false),
+      (pending.file_link_generation, review.working_generation, true),
+    ] {
+    let (_, result) = update(
+      emit,
+      FileFailed(
+        owner=ctx.owner,
+        epoch=ctx.request_epoch,
+        path=file,
+        file_link_generation=Some(file_generation),
+        review_generation=Some(working_generation),
+        message=Diagnostic("permission denied"),
+      ),
+      pending,
+      ctx,
+    )
+    if accepted {
+      assert_true(
+        result.docs.get(file)
+        is Some(
+          {
+            state: TabReadFailed(Diagnostic("permission denied")),
+            review: Some(retained),
+            ..
+          },
+        ) &&
+        retained == review,
+      )
+      assert_true(result.error is None)
+    } else {
+      assert_true(result == pending)
+    }
+  }
+}
+
+///|
 test "new reviews default to the full diff" {
   let path = @pathx.Relative("src/main.mbt")
+  let file = test_file(path.0)
   let change = test_modified_change(path)
   let state = owned_state()
-  assert_true(state.review_view_mode is ReviewDiff)
   assert_true(state.review_diff_layout is ReviewSideBySide)
   assert_false(state.review_diff_navigation_available)
   let (_, opened) = open_changed_document(
     test_emit(),
     state,
-    { ..test_ctx(), open_files: [path], active_file: Some(path), },
+    { ..test_ctx(), open_files: [file], active_file: Some(file), },
     change,
     had_active=false,
   )
   assert_true(
-    opened.docs.get(path)
+    opened.docs.get(file)
     is Some({ review: Some({ view_mode: ReviewDiff, .. }), .. }),
   )
 }
@@ -44,10 +111,11 @@ test "new reviews default to the full diff" {
 ///|
 test "full diff change navigation is enabled only after a nonempty diff" {
   let path = @pathx.Relative("src/main.mbt")
+  let file = test_file(path.0)
   let selected = test_modified_change(path)
   let docs = owned_state().docs.copy()
-  docs[path] = reviewed_doc(path, selected)
-  let ctx = { ..test_ctx(), open_files: [path], active_file: Some(path), }
+  docs[file] = reviewed_doc(path, selected)
+  let ctx = { ..test_ctx(), open_files: [file], active_file: Some(file), }
   let state = { ..owned_state(), docs, }
   let (_, available) = update(
     test_emit(),
@@ -92,9 +160,9 @@ test "full diff change navigation is enabled only after a nonempty diff" {
   assert_true(next_rejected == unavailable)
 
   let source_docs = docs.copy()
-  source_docs[path] = {
-    ..source_docs.get(path).unwrap(),
-    review: source_docs.get(path).unwrap().review.map(review => {
+  source_docs[file] = {
+    ..source_docs.get(file).unwrap(),
+    review: source_docs.get(file).unwrap().review.map(review => {
       ..review,
       view_mode: ReviewSource,
     }),
@@ -128,10 +196,11 @@ test "full diff change navigation is enabled only after a nonempty diff" {
 ///|
 test "full diff layout toggles independently and source mode preserves it" {
   let path = @pathx.Relative("src/main.mbt")
+  let file = test_file(path.0)
   let selected = test_modified_change(path)
   let docs = owned_state().docs.copy()
-  docs[path] = reviewed_doc(path, selected)
-  let ctx = { ..test_ctx(), open_files: [path], active_file: Some(path), }
+  docs[file] = reviewed_doc(path, selected)
+  let ctx = { ..test_ctx(), open_files: [file], active_file: Some(file), }
   let (_, inline) = update(
     test_emit(),
     ToggleReviewDiffLayout,
@@ -140,9 +209,9 @@ test "full diff layout toggles independently and source mode preserves it" {
   )
   assert_true(inline.review_diff_layout is ReviewInline)
   let source_docs = inline.docs.copy()
-  source_docs[path] = {
-    ..source_docs.get(path).unwrap(),
-    review: source_docs.get(path).unwrap().review.map(review => {
+  source_docs[file] = {
+    ..source_docs.get(file).unwrap(),
+    review: source_docs.get(file).unwrap().review.map(review => {
       ..review,
       view_mode: ReviewSource,
     }),
@@ -157,38 +226,37 @@ test "full diff layout toggles independently and source mode preserves it" {
 }
 
 ///|
-test "full diff remains selected when opening another changed file" {
+test "Content and Diff selections belong to their own file tabs" {
   let first_path = @pathx.Relative("src/first.mbt")
   let second_path = @pathx.Relative("src/second.mbt")
   let first_change = test_modified_change(first_path)
   let second_change = test_modified_change(second_path)
   let docs = owned_state().docs.copy()
-  docs[first_path] = reviewed_doc(
+  docs[test_file(first_path.0)] = reviewed_doc(
     first_path,
     first_change,
     view_mode=ReviewSource,
   )
   let first_ctx = {
     ..test_ctx(),
-    open_files: [first_path],
-    active_file: Some(first_path),
+    open_files: [test_file(first_path.0)],
+    active_file: Some(test_file(first_path.0)),
   }
   let (_, full_diff) = update(
     test_emit(),
     ToggleReviewDiff,
-    { ..owned_state(), docs, review_view_mode: ReviewSource, },
+    { ..owned_state(), docs, },
     first_ctx,
   )
-  assert_true(full_diff.review_view_mode is ReviewDiff)
   assert_true(
-    full_diff.docs.get(first_path)
+    full_diff.docs.get(test_file(first_path.0))
     is Some({ review: Some({ view_mode: ReviewDiff, .. }), .. }),
   )
 
   let second_ctx = {
     ..first_ctx,
-    open_files: [first_path, second_path],
-    active_file: Some(second_path),
+    open_files: [test_file(first_path.0), test_file(second_path.0)],
+    active_file: Some(test_file(second_path.0)),
   }
   let (_, switched) = open_changed_document(
     test_emit(),
@@ -198,12 +266,12 @@ test "full diff remains selected when opening another changed file" {
     had_active=true,
   )
   assert_true(
-    switched.docs.get(second_path)
+    switched.docs.get(test_file(second_path.0))
     is Some({ review: Some({ view_mode: ReviewDiff, .. }), .. }),
   )
 
   let loaded_docs = switched.docs.copy()
-  loaded_docs[second_path] = reviewed_doc(
+  loaded_docs[test_file(second_path.0)] = reviewed_doc(
     second_path,
     second_change,
     baseline="second old source",
@@ -215,11 +283,12 @@ test "full diff remains selected when opening another changed file" {
     { ..switched, docs: loaded_docs, },
     second_ctx,
   )
-  assert_true(source_again.review_view_mode is ReviewSource)
-  for path in [first_path, second_path] {
-    assert_true(
-      source_again.docs.get(path)
-      is Some({ review: Some({ view_mode: ReviewSource, .. }), .. }),
-    )
-  }
+  assert_true(
+    source_again.docs.get(test_file(first_path.0))
+    is Some({ review: Some({ view_mode: ReviewDiff, .. }), .. }),
+  )
+  assert_true(
+    source_again.docs.get(test_file(second_path.0))
+    is Some({ review: Some({ view_mode: ReviewSource, .. }), .. }),
+  )
 }

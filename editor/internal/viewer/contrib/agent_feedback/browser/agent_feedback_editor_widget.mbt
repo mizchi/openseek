@@ -46,6 +46,7 @@ pub(all) struct AgentFeedbackEditorWidgetHost {
 
 ///|
 struct AgentFeedbackEditorWidget {
+  localization : @localization.Localization
   host : AgentFeedbackEditorWidgetHost
   id : String
   comments : Array[@agent_feedback.SessionEditorComment]
@@ -64,7 +65,7 @@ struct AgentFeedbackEditorWidget {
   markdown_disposables : Map[String, @base_common.Disposable]
   mut expanded : Bool
   mut disposed : Bool
-  mut start_line : Int
+  mut start_line : Int32
 }
 
 ///|
@@ -72,6 +73,7 @@ struct AgentFeedbackEditorWidget {
 /// into a reply composer that had it before a rebuild
 /// (`IReplyDraftState.focusedCommentId`).
 pub fn AgentFeedbackEditorWidget::AgentFeedbackEditorWidget(
+  localization~ : @localization.Localization = Localization(),
   host : AgentFeedbackEditorWidgetHost,
   id : String,
   comments : Array[@agent_feedback.SessionEditorComment],
@@ -106,6 +108,7 @@ pub fn AgentFeedbackEditorWidget::AgentFeedbackEditorWidget(
   arrow.set_attribute("class", "agent-feedback-widget-arrow")
   root.append_child(arrow.as_node())
   let widget : AgentFeedbackEditorWidget = {
+    localization,
     host,
     id,
     comments,
@@ -147,14 +150,14 @@ pub fn AgentFeedbackEditorWidget::widget_id(
 /// The group's anchor line, stored by the glue's `layout`.
 pub fn AgentFeedbackEditorWidget::anchor_line(
   self : AgentFeedbackEditorWidget,
-) -> Int {
+) -> Int32 {
   self.start_line
 }
 
 ///|
 pub fn AgentFeedbackEditorWidget::set_anchor_line(
   self : AgentFeedbackEditorWidget,
-  line : Int,
+  line : Int32,
 ) -> Unit {
   self.start_line = line
 }
@@ -180,7 +183,15 @@ fn AgentFeedbackEditorWidget::update_title(
   if self.comments.length() == 1 {
     self.title.set_inner_html(@base_common.escape_html(self.comments[0].text))
   } else {
-    self.title.set_inner_html("\{self.comments.length().to_string()} comments")
+    self.title.set_inner_html(
+      match self.localization.language() {
+        SimplifiedChinese => "\{self.comments.length()} 条评论"
+        TraditionalChinese => "\{self.comments.length()} 條評論"
+        Japanese => "\{self.comments.length()} 件のコメント"
+        English => "\{self.comments.length().to_string()} comments"
+        Spanish => "\{self.comments.length()} comentarios"
+      },
+    )
   }
 }
 
@@ -193,12 +204,12 @@ fn AgentFeedbackEditorWidget::update_toggle(
     self.toggle.set_attribute(
       "class", "agent-feedback-widget-toggle agent-feedback-widget-toggle-up",
     )
-    self.toggle.set_attribute("title", "Collapse")
+    self.toggle.set_attribute("title", self.localization.text(CollapseLabel))
   } else {
     self.toggle.set_attribute(
       "class", "agent-feedback-widget-toggle agent-feedback-widget-toggle-down",
     )
-    self.toggle.set_attribute("title", "Expand")
+    self.toggle.set_attribute("title", self.localization.text(ExpandLabel))
   }
 }
 
@@ -243,7 +254,7 @@ fn AgentFeedbackEditorWidget::build_items(
     // lose the composer.
     match self.drafts.get(comment.id) {
       Some(draft) => {
-        let refocus = focused_reply == Some(comment.id)
+        let refocus = focused_reply is Some(reply) && reply == comment.id
         self.open_reply_composer(comment, item, draft, focus=refocus)
       }
       None => ()
@@ -270,10 +281,28 @@ fn AgentFeedbackEditorWidget::build_item(
   line_info.set_attribute("class", "agent-feedback-widget-line-info")
   let range = comment.range
   if range.start_line_number == range.end_line_number {
-    line_info.set_inner_html("Line \{range.start_line_number.to_string()}")
+    line_info.set_inner_html(
+      match self.localization.language() {
+        SimplifiedChinese => "第 \{range.start_line_number} 行"
+        TraditionalChinese => "第 \{range.start_line_number} 行"
+        Japanese => "\{range.start_line_number} 行"
+        English => "Line \{range.start_line_number.to_string()}"
+        Spanish => "Línea \{range.start_line_number}"
+      },
+    )
   } else {
     line_info.set_inner_html(
-      "Lines \{range.start_line_number.to_string()}-\{range.end_line_number.to_string()}",
+      match self.localization.language() {
+        SimplifiedChinese =>
+          "第 \{range.start_line_number}–\{range.end_line_number} 行"
+        TraditionalChinese =>
+          "第 \{range.start_line_number}–\{range.end_line_number} 行"
+        Japanese => "\{range.start_line_number}〜\{range.end_line_number} 行"
+        English =>
+          "Lines \{range.start_line_number.to_string()}-\{range.end_line_number.to_string()}"
+        Spanish =>
+          "Líneas \{range.start_line_number}–\{range.end_line_number}"
+      },
     )
   }
   meta.append_child(line_info.as_node())
@@ -281,7 +310,7 @@ fn AgentFeedbackEditorWidget::build_item(
   if comment.kind == AgentReview {
     let badge = document.create_element("span")
     badge.set_attribute("class", "agent-feedback-widget-item-type")
-    badge.set_inner_html("Agent Review")
+    badge.set_inner_html(self.localization.text(AgentReview))
     meta.append_child(badge.as_node())
   }
   item_header.append_child(meta.as_node())
@@ -298,14 +327,14 @@ fn AgentFeedbackEditorWidget::build_item(
   )
   let reply_action = widget_icon_button(
     "reply",
-    "Add to Comment",
+    self.localization.text(AddToComment),
     "agent-feedback-widget-action-reply",
     () => self.start_reply(comment),
   )
   actions.append_child(reply_action.as_node())
   let edit_action = widget_icon_button(
     "edit",
-    "Edit",
+    self.localization.text(EditLabel),
     "agent-feedback-widget-action-edit",
     () => self.start_editing(comment, text),
   )
@@ -314,7 +343,7 @@ fn AgentFeedbackEditorWidget::build_item(
   if !shows_button_bar {
     let remove_action = widget_icon_button(
       "remove",
-      "Remove",
+      self.localization.text(RemoveLabel),
       "agent-feedback-widget-action-remove",
       () => (self.host.on_remove)(comment),
     )
@@ -389,8 +418,8 @@ fn AgentFeedbackEditorWidget::build_action_buttons(
   let accept = document.create_element("button")
   accept.set_attribute("type", "button")
   accept.set_attribute("class", "agent-feedback-widget-button-accept")
-  accept.set_attribute("title", "Share comment with agent")
-  accept.set_inner_html("Accept")
+  accept.set_attribute("title", self.localization.text(ShareComment))
+  accept.set_inner_html(self.localization.text(AcceptLabel))
   accept.add_event_listener("click", event => {
     event.prevent_default()
     event.stop_propagation()
@@ -400,8 +429,8 @@ fn AgentFeedbackEditorWidget::build_action_buttons(
   let delete = document.create_element("button")
   delete.set_attribute("type", "button")
   delete.set_attribute("class", "agent-feedback-widget-button-delete")
-  delete.set_attribute("title", "Remove agent comment")
-  delete.set_inner_html("Delete")
+  delete.set_attribute("title", self.localization.text(RemoveComment))
+  delete.set_inner_html(self.localization.text(DeleteLabel))
   delete.add_event_listener("click", event => {
     event.prevent_default()
     event.stop_propagation()
@@ -514,7 +543,7 @@ fn AgentFeedbackEditorWidget::open_reply_composer(
   let textarea = document.create_element("textarea")
   textarea.set_attribute("class", "agent-feedback-widget-edit-textarea")
   textarea.set_attribute("rows", "1")
-  textarea.set_attribute("placeholder", "Add a comment…")
+  textarea.set_attribute("placeholder", self.localization.text(AddComment))
   input_set_textarea_value(textarea, initial_text)
   composer.append_child(textarea.as_node())
   item.append_child(composer.as_node())
@@ -779,7 +808,10 @@ fn feedback_comment_target_key(comment_id : String) -> String {
 }
 
 ///|
-fn feedback_reply_target_key(comment_id : String, reply_index : Int) -> String {
+fn feedback_reply_target_key(
+  comment_id : String,
+  reply_index : Int32,
+) -> String {
   "reply:\{comment_id}:\{reply_index.to_string()}"
 }
 

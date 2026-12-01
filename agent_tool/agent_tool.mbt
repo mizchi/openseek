@@ -8,7 +8,7 @@
 /// name and parsed `Json` arguments. The original id stays on the native call
 /// used by the conversation loop when it appends the tool result message.
 pub struct AgentToolCall {
-  /// Local tool name selected by DeepSeek, such as `shell`, `read`, `write`, or
+  /// Local tool name selected by DeepSeek, such as `mbtx`, `write`, or
   /// `finish`.
   name : String
   /// Parsed JSON arguments for the selected local tool. Dispatchers validate the
@@ -29,14 +29,25 @@ pub fn AgentToolCall::AgentToolCall(
 }
 
 ///|
+/// Construct a programmatic call from already-decoded arguments.
+pub fn AgentToolCall::from_arguments(
+  name : String,
+  arguments : Json,
+) -> AgentToolCall {
+  { name, arguments, }
+}
+
+///|
 /// A JSON Schema describing the arguments a tool accepts. Wraps a raw `Json`
 /// value so registry entries advertise schemas explicitly.
-pub(all) struct JsonSchema(Json) derive(Debug)
+#derive(Debug)
+pub(all) struct JsonSchema(Json)
 
 ///|
 /// A locally registered tool: the name and JSON Schema sent to DeepSeek, plus a
 /// callable executor that runs when DeepSeek requests this tool. Construct via
 /// `AgentToolDefinition(name~, description~, schema~, execute~)`.
+#derive(Debug(ignore=ToolExecutor))
 pub struct AgentToolDefinition {
   name : String
   description : String
@@ -69,7 +80,16 @@ pub struct AgentToolDefinition {
   /// never set it on a definition built from dynamic input (MCP listings,
   /// config-supplied tools).
   priv concurrent_safe : Bool
-} derive(Debug(ignore=ToolExecutor))
+  /// Host-owned opt-in for leaf executors; never infer from dynamic listings.
+  /// Callable executors must not wait on agent-loop work. Loop control stays out.
+  priv program_callable : Bool
+  /// The executor already owns the shared file-operation gate.
+  priv owns_file_access : Bool
+  /// Human approval must not inherit a program's ordinary execution deadline.
+  priv can_request_approval : Bool
+  /// Reject calls before execution when the current route cannot accept images.
+  priv requires_image_input : Bool
+}
 
 ///|
 /// Builds a tool definition with a name, JSON Schema for the arguments, and
@@ -79,14 +99,37 @@ pub fn AgentToolDefinition::AgentToolDefinition(
   description~ : String,
   schema~ : JsonSchema,
   execute~ : ToolExecutor,
-  control? : Bool = false,
-  concurrent_safe? : Bool = false,
+  control~ : Bool = false,
+  concurrent_safe~ : Bool = false,
+  program_callable~ : Bool = false,
+  owns_file_access~ : Bool = false,
+  can_request_approval~ : Bool = false,
+  requires_image_input~ : Bool = false,
 ) -> AgentToolDefinition {
-  { name, description, schema, execute, control, concurrent_safe, }
+  {
+    name,
+    description,
+    schema,
+    execute,
+    control,
+    concurrent_safe,
+    program_callable,
+    owns_file_access,
+    can_request_approval,
+    requires_image_input,
+  }
 }
 
 ///|
-/// Whether this tool declared itself a control tool (see the field doc).
+/// Whether this tool explicitly permits program calls and is not loop control.
+pub fn AgentToolDefinition::is_program_callable(
+  self : AgentToolDefinition,
+) -> Bool {
+  self.program_callable && !self.control
+}
+
+///|
+/// Whether this tool declared itself a control tool.
 pub fn AgentToolDefinition::is_control(self : AgentToolDefinition) -> Bool {
   self.control
 }
@@ -119,9 +162,11 @@ async fn ToolExecutor::run(self : ToolExecutor, arguments : Json) -> ToolAction 
 ///|
 /// Normal output produced by a tool and sent back to the model as a
 /// `Tool(id)` chat message.
+#derive(Debug)
 pub struct ToolOutput {
-  /// Text content sent to the model.
+  /// Text and automatically attached images sent to the model.
   content : String
+  images : Array[@protocol.Image]
   /// Whether the host should treat this as a tool-level error. The content is
   /// still sent to the model so it can recover or choose another action.
   is_error : Bool
@@ -129,7 +174,9 @@ pub struct ToolOutput {
   /// files`). Display-only: persisted on the `ToolResult` for the visualizer and
   /// never sent to the model. `None` when the tool supplies no brief.
   brief : String?
-} derive(Debug)
+  /// Optional machine-readable result; not appended to model messages.
+  data : Json?
+}
 
 ///|
 /// Constructs typed tool output. `is_error` defaults to `false` for ordinary
@@ -137,14 +184,17 @@ pub struct ToolOutput {
 /// one-line summary.
 fn ToolOutput::ToolOutput(
   content : String,
-  is_error? : Bool = false,
+  images~ : Array[@protocol.Image] = [],
+  is_error~ : Bool = false,
   brief? : String,
+  data? : Json,
 ) -> ToolOutput {
-  { content, is_error, brief, }
+  { content, images, is_error, brief, data, }
 }
 
 ///|
 /// Agent-level control requested by a tool action.
+#derive(Debug)
 pub enum AgentControl {
   /// Stop the loop and surface the string as the final answer to the user.
   Finish(String)
@@ -152,17 +202,18 @@ pub enum AgentControl {
   Abort(String)
   /// Yield this turn until a selected background job ends or user input arrives.
   WaitJobs(Array[String])
-} derive(Debug)
+}
 
 ///|
 /// The action returned by a tool executor. Normal tools respond to the model;
 /// control tools request an agent-loop state transition.
+#derive(Debug)
 pub enum ToolAction {
   /// Append the output as a `Tool(id)` chat message and keep looping.
   Respond(ToolOutput)
   /// Request a loop-control action such as finishing the task.
   Control(AgentControl)
-} derive(Debug)
+}
 
 ///|
 /// Builds a normal tool response action. `brief` is an optional one-line summary
@@ -170,10 +221,12 @@ pub enum ToolAction {
 /// model.
 pub fn respond(
   content : String,
-  is_error? : Bool = false,
+  images~ : Array[@protocol.Image] = [],
+  is_error~ : Bool = false,
   brief? : String,
+  data? : Json,
 ) -> ToolAction {
-  Respond(ToolOutput(content, is_error~, brief?))
+  Respond(ToolOutput(content, images~, is_error~, brief?, data?))
 }
 
 ///|
@@ -183,15 +236,13 @@ pub fn respond(
 /// other C0 controls and DEL are dropped — briefs and labels reach terminals
 /// raw, so `\r`/ESC must not survive into a "single line". Helper for tools
 /// assembling a brief.
-pub fn brief_line(text : String, limit? : Int = 72) -> String {
+pub fn brief_line(text : String, limit~ : Int32 = 72) -> String {
   let sanitized = StringBuilder()
   for ch in text {
-    if ch is ('\n' | '\r' | '\t') {
-      sanitized.write_char(' ')
-    } else if ch.to_int() < 0x20 || ch.to_int() == 0x7F {
-      continue
-    } else {
-      sanitized.write_char(ch)
+    match ch {
+      '\n' | '\r' | '\t' => sanitized.write_char(' ')
+      '\u{00}'..<='\u{1F}' | '\u{7F}' => ()
+      _ => sanitized.write_char(ch)
     }
   }
   let one = sanitized.to_string().trim()
@@ -235,6 +286,9 @@ struct Tools {
   by_name : Map[String, AgentToolDefinition]
   /// Shared execution registry, also used by the loop for wait/finish decisions.
   background_jobs : @bgjobs.BgJobRuntime?
+  program_trace : Ref[Json?]
+  program_output : Ref[@bgjobs.ImageOutput?]
+  image_input_supported : Ref[Bool]
 }
 
 ///|
@@ -245,6 +299,9 @@ struct Tools {
 pub fn Tools::Tools(
   definitions : Array[AgentToolDefinition],
   background_jobs? : @bgjobs.BgJobRuntime,
+  program_trace~ : Ref[Json?] = Ref(None),
+  program_output~ : Ref[@bgjobs.ImageOutput?] = Ref(None),
+  image_input_supported~ : Ref[Bool] = Ref(false),
 ) -> Tools raise {
   let by_name : Map[String, AgentToolDefinition] = Map([])
   for definition in definitions {
@@ -253,7 +310,19 @@ pub fn Tools::Tools(
     }
     by_name[definition.name] = definition
   }
-  { by_name, background_jobs, }
+  {
+    by_name,
+    background_jobs,
+    program_trace,
+    program_output,
+    image_input_supported,
+  }
+}
+
+///|
+/// Update the route used by both direct tools and the session's PTC registry.
+pub fn Tools::set_image_input_supported(self : Tools, supported : Bool) -> Unit {
+  self.image_input_supported.val = supported
 }
 
 ///|
@@ -281,65 +350,50 @@ pub fn Tools::function_tools(self : Tools) -> Array[@deepseek.ToolDefinition] {
 /// A tool's own execution failure is caught HERE and turned into an error
 /// `ToolAction`, so the model sees it as an ordinary (recoverable) tool result
 /// and the turn continues — one boundary that spares every tool from wrapping
-/// each of its own filesystem/IO calls just to report a failure.
+/// each of its own filesystem/IO calls just to report a failure. `noraise`
+/// makes the compiler hold that contract: every error a tool raises ends here,
+/// including `@async.WaitedTaskAlreadyCancelled` from a `Task::wait` on a child task the
+/// tool saw cancelled — that is the tool's failure, not the turn's.
 ///
-/// Cancellation is the exception: it is re-raised so the loop can abort the
-/// turn (see the terminal handler in `AgentLoop`, which maps it to
-/// `Interrupted`). That is also why this function stays raise-able rather than
-/// `noraise`: since `async` defaults to raising, marking it `noraise` would
-/// force cancellation to be caught and swallowed here too, and the turn would
-/// no longer be cancellable mid-tool-call.
+/// Deliberately NOT `nocancel`: cancelling the caller (a user interrupt, a
+/// deadline, PTC revoking a call) is a separate signal that bypasses `catch`
+/// and unwinds through the tool's `defer`/`errdefer`, so the call stays
+/// interruptible.
 pub async fn execute_tool_call(
   call : AgentToolCall,
   tools : Tools,
-) -> ToolAction {
+) -> ToolAction noraise {
   match tools.find(call.name) {
-    Some(tool) =>
-      tool.execute.run(call.arguments) catch {
-        error =>
-          if @async.is_being_cancelled() || @async.is_cancellation_error(error) {
-            raise error
-          } else {
-            // Keep the transcript label the local catches used to provide:
-            // most file tools carry a `path` argument, so the brief can still
-            // name the file the failed call was about.
-            let brief = match call.arguments {
-              { "path": String(path), .. } =>
-                Some("\{call.name} \{brief_basename(path)}")
-              _ => None
-            }
-            respond(
-              "error: \{call.name} failed: \{error}",
-              is_error=true,
-              brief?,
-            )
-          }
+    Some(tool) => {
+      guard !tool.requires_image_input || tools.image_input_supported.val else {
+        return respond(
+          "error: this model route does not support image input",
+          is_error=true,
+        )
       }
+      tool.execute.run(call.arguments) catch {
+        error => {
+          // Keep the transcript label the local catches used to provide:
+          // most file tools carry a `path` argument, so the brief can still
+          // name the file the failed call was about.
+          let brief = match call.arguments {
+            { "path": String(path), .. } =>
+              Some("\{call.name} \{brief_basename(path)}")
+            _ => None
+          }
+          respond("error: \{call.name} failed: \{error}", is_error=true, brief?)
+        }
+      }
+    }
+    None if call.name.has_prefix("mcp__") =>
+      // A model may still call an MCP tool by the name it once had here, from
+      // habit or from older history.
+      respond(
+        "error: unknown tool \{call.name}. MCP tools are not in your function list: from an mbtx script, find them with `@mcp.search` and call them with `@mcp.call(server, tool, arguments)`.",
+        is_error=true,
+      )
     None => respond("error: unknown tool \{call.name}", is_error=true)
   }
-}
-
-///|
-test "parse native tool call arguments" {
-  let call = AgentToolCall(
-    ToolCall(id="call_123", name="shell", arguments="{\"cmd\":\"moon check\"}"),
-  )
-  assert_eq(call.name, "shell")
-  guard call.arguments is { "cmd": String(cmd), .. } else {
-    fail("missing cmd")
-  }
-  assert_eq(cmd, "moon check")
-}
-
-///|
-test "reject invalid native tool call arguments" {
-  let _ = AgentToolCall(ToolCall(id="call_123", name="shell", arguments="{")) catch {
-    error => {
-      assert_true("\{error}".contains("shell arguments are not valid JSON"))
-      return
-    }
-  }
-  fail("invalid arguments parsed")
 }
 
 ///|
@@ -363,41 +417,6 @@ test "ToolAction helpers build structured actions" {
 }
 
 ///|
-/// One minimal registry entry for the dispatch tests. The privileges
-/// (`control`, `concurrent_safe`) are the constructor's own defaults, so no
-/// test below has to restate them just to build an ordinary tool.
-fn test_tool(
-  name? : String = "echo",
-  description? : String = "Echo.",
-  schema? : Json = { "type": "object" },
-  execute? : ToolExecutor = Sync(_args => respond("ok")),
-) -> AgentToolDefinition {
-  AgentToolDefinition(name~, description~, schema=JsonSchema(schema), execute~)
-}
-
-///|
-test "Tools::find returns the registered definition by name" {
-  let tools = Tools([test_tool()])
-  guard tools.find("echo") is Some(definition) else { fail("missing echo") }
-  assert_eq(definition.name, "echo")
-  assert_true(tools.find("ghost") is None)
-}
-
-///|
-test "Tools::Tools raises on duplicate tool names" {
-  let _ = Tools([
-    test_tool(description="First.", execute=Sync(_args => respond("first"))),
-    test_tool(description="Second.", execute=Sync(_args => respond("second"))),
-  ]) catch {
-    error => {
-      assert_true("\{error}".contains("duplicate tool name: echo"))
-      return
-    }
-  }
-  fail("expected duplicate to raise")
-}
-
-///|
 async test "execute_tool_call reports unknown tool" {
   let call = AgentToolCall(ToolCall(id="call_1", name="ghost", arguments="{}"))
   let result = execute_tool_call(call, Tools([]))
@@ -409,89 +428,15 @@ async test "execute_tool_call reports unknown tool" {
 }
 
 ///|
-async test "execute_tool_call dispatches to registered executor" {
-  let tools = Tools([
-    test_tool(
-      execute=Sync(args => {
-        match args {
-          { "value": String(v), .. } => respond(v)
-          _ => respond("no value", is_error=true)
-        }
-      }),
-    ),
-  ])
+async test "execute_tool_call points an old MCP tool name to the mcp package" {
   let call = AgentToolCall(
-    ToolCall(id="call_1", name="echo", arguments="{\"value\":\"hi\"}"),
+    ToolCall(id="call_1", name="mcp__tracker__list_issues", arguments="{}"),
   )
-  let result = execute_tool_call(call, tools)
-  guard result is Respond(output) else { fail("expected Respond") }
-  assert_eq(output.content, "hi")
-  assert_false(output.is_error)
-}
-
-///|
-async fn async_echo(args : Json) -> ToolAction {
-  @async.pause()
-  match args {
-    { "value": String(v), .. } => respond(v)
-    _ => respond("no value", is_error=true)
+  guard execute_tool_call(call, Tools([])) is Respond(output) else {
+    fail("unknown tool should produce Respond")
   }
-}
-
-///|
-async test "execute_tool_call dispatches to async executor" {
-  let tools = Tools([
-    test_tool(description="Async echo.", execute=Async(async_echo)),
-  ])
-  let call = AgentToolCall(
-    ToolCall(id="call_1", name="echo", arguments="{\"value\":\"async-hi\"}"),
-  )
-  let result = execute_tool_call(call, tools)
-  guard result is Respond(output) else { fail("expected Respond") }
-  assert_eq(output.content, "async-hi")
-  assert_false(output.is_error)
-}
-
-///|
-async test "execute_tool_call turns a tool failure into a recoverable error result" {
-  // Local to the test on purpose: an always-failing executor must not be
-  // callable from anywhere else in the package.
-  async fn async_boom(_args : Json) -> ToolAction {
-    @async.pause()
-    fail("disk on fire")
-  }
-
-  let tools = Tools([
-    test_tool(
-      name="boom",
-      description="Always fails.",
-      execute=Async(async_boom),
-    ),
-  ])
-  let call = AgentToolCall(ToolCall(id="call_1", name="boom", arguments="{}"))
-  // The tool's failure is caught at the dispatch boundary and returned as an
-  // error action the model can react to — the turn is NOT aborted.
-  let result = execute_tool_call(call, tools)
-  guard result is Respond(output) else { fail("expected Respond") }
   assert_true(output.is_error)
-  assert_true(output.content.contains("boom failed"))
-}
-
-///|
-test "Tools::function_tools preserves description and schema" {
-  let tools = Tools([
-    test_tool(description="Echo what comes in.", schema={
-      "type": "object",
-      "properties": Json::empty_object(),
-    }),
-  ])
-  let function_tools = tools.function_tools()
-  assert_eq(function_tools.length(), 1)
-  assert_eq(function_tools[0].name, "echo")
-  assert_eq(function_tools[0].description, "Echo what comes in.")
-  let text = function_tools[0].parameters.stringify()
-  assert_true(text.contains("\"type\":\"object\""))
-  assert_true(text.contains("\"properties\""))
+  assert_true(output.content.contains("@mcp.search"))
 }
 
 ///|
@@ -500,48 +445,6 @@ test "Tools::Tools accepts an empty registry" {
   assert_eq(tools.function_tools().length(), 0)
   assert_true(tools.find("anything") is None)
 }
-
-///|
-test "Tools::function_tools yields one entry per definition" {
-  let tools = Tools([
-    test_tool(
-      name="first",
-      description="First.",
-      execute=Sync(_args => respond("1")),
-    ),
-    test_tool(
-      name="second",
-      description="Second.",
-      execute=Sync(_args => respond("2")),
-    ),
-    test_tool(
-      name="third",
-      description="Third.",
-      execute=Sync(_args => respond("3")),
-    ),
-  ])
-  let function_tools = tools.function_tools()
-  assert_eq(function_tools.length(), 3)
-  let names = [ for t in function_tools => t.name ]
-  assert_true(names.contains("first"))
-  assert_true(names.contains("second"))
-  assert_true(names.contains("third"))
-}
-
-///|
-pub extend AgentControl with Debug::{to_repr}
-
-///|
-pub extend AgentToolDefinition with Debug::{to_repr}
-
-///|
-pub extend JsonSchema with Debug::{to_repr}
-
-///|
-pub extend ToolAction with Debug::{to_repr}
-
-///|
-pub extend ToolOutput with Debug::{to_repr}
 
 ///|
 /// Request event-driven waiting inside the current agent loop.
@@ -554,4 +457,59 @@ pub fn ToolAction::wait_jobs(ids : Array[String]) -> ToolAction {
 /// Kept behind an accessor so the storage is not part of the public record.
 pub fn Tools::background_job_runtime(self : Tools) -> @bgjobs.BgJobRuntime? {
   self.background_jobs
+}
+
+///|
+/// Take nested-call metadata, including when a cancelled mbtx produced no
+/// normal result. Only the owning agent loop drains this session-local slot.
+pub fn Tools::take_program_trace(self : Tools) -> Json? {
+  let trace = self.program_trace.val
+  self.program_trace.val = None
+  trace
+}
+
+///|
+/// Whether the executor can wait for a human permission decision.
+pub fn AgentToolDefinition::can_request_approval(
+  self : AgentToolDefinition,
+) -> Bool {
+  self.can_request_approval
+}
+
+///|
+/// Take completed foreground PTC images when persisting an interrupted call.
+pub fn Tools::take_program_output(self : Tools) -> @bgjobs.ImageOutput? {
+  let output = self.program_output.val
+  self.program_output.val = None
+  output
+}
+
+///|
+async test "direct and program dispatch share image capability and reject before execution" {
+  let calls = Ref(0)
+  let tools = Tools([
+    AgentToolDefinition(
+      name="image",
+      description="image",
+      schema=JsonSchema({}),
+      program_callable=true,
+      requires_image_input=true,
+      execute=Sync(_ => {
+        calls.val += 1
+        respond("read")
+      }),
+    ),
+  ])
+  let program = tools.program_tools()
+  let call = AgentToolCall::from_arguments("image", {})
+  for enabled in [false, true, false] {
+    tools.set_image_input_supported(enabled)
+    for registry in [tools, program] {
+      guard execute_tool_call(call, registry) is Respond(output) else {
+        fail("expected response")
+      }
+      assert_eq(output.is_error, !enabled)
+    }
+  }
+  assert_eq(calls.val, 2)
 }

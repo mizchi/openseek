@@ -8,10 +8,11 @@
 ///|
 /// One changed path with how it changed. Renames yield TWO records (source
 /// and target) — both sides must be in scope for the change to merge.
+#derive(Debug, Eq)
 struct Change {
   path : String
   kind : String
-} derive(Debug, Eq)
+}
 
 ///|
 /// Parse `git status --porcelain=v1 -z --untracked-files=all` output.
@@ -25,8 +26,8 @@ fn parse_status_z(output : String) -> Array[Change] {
       index += 1
       continue
     }
-    let xy = record.view(end_offset=2).to_owned()
-    let path = record.view(start_offset=3).to_owned()
+    let xy = record.exact_view(end=2).to_owned()
+    let path = record.exact_view(start=3).to_owned()
     changes.push({ path, kind: xy.trim().to_owned(), })
     // A rename/copy consumes the NEXT field as its source path.
     if xy.contains("R") || xy.contains("C") {
@@ -79,7 +80,7 @@ fn scope_violations(
   let violations : Array[String] = []
   for change in changes {
     let parts = components(change.path)
-    let admitted = allowed.any(prefix => parts.starts_with(prefix))
+    let admitted = allowed.any(prefix => parts.has_prefix(prefix))
     if !admitted && !violations.contains(change.path) {
       violations.push(change.path)
     }
@@ -101,8 +102,7 @@ fn gitlink_introductions_in_raw_z(output : String) -> Array[String] {
     if meta.has_prefix(":") && index + 1 < fields.length() {
       // :src_mode dst_mode src_oid dst_oid status
       let parts = meta
-        .view(start_offset=1)
-        .to_owned()
+        .exact_view(start=1)
         .split(" ")
         .map(p => p.to_owned())
         .collect()
@@ -159,9 +159,3 @@ test "gitlink introductions are detected from raw -z records" {
     "vendor/embedded", "lib/swapped",
   ])
 }
-
-///|
-pub extend Change with Debug::{to_repr}
-
-///|
-pub extend Change with Eq::{equal, not_equal}

@@ -1,6 +1,5 @@
 import {
-  "moonbit-community/rabbita/html",
-  "openseek_desktop/frontend/icons",
+  "openseek_desktop/frontend/i18n",
 }
 
 supported_targets = "js"

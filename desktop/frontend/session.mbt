@@ -5,10 +5,15 @@
 fn rotate_session(
   dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
+  revision : Int32,
 ) -> @cmd.Cmd {
   @cmd.custom_cmd(scheduler => {
     scheduler.add(
-      dispatch(SessionRotated({ channel, session: generated_session_id(), })),
+      dispatch(
+        Navigation(
+          SessionReady({ channel, session: generated_session_id(), }, revision~),
+        ),
+      ),
     )
   })
 }
@@ -20,6 +25,7 @@ fn rotate_session(
 /// and keeps `update` deterministic.
 priv struct CodexDraftRotation {
   cwd : String
+  revision : Int32
 }
 
 ///|
@@ -29,7 +35,15 @@ fn CodexDraftRotation::rotate(
 ) -> @cmd.Cmd {
   @cmd.custom_cmd(scheduler => {
     scheduler.add(
-      dispatch(CodexDraftRotated(cwd=self.cwd, id=generated_session_id())),
+      dispatch(
+        Navigation(
+          CodexDraftReady(
+            cwd=self.cwd,
+            id=generated_session_id(),
+            revision=self.revision,
+          ),
+        ),
+      ),
     )
   })
 }
@@ -51,7 +65,9 @@ fn new_codex_chat(
     .bind(project => @resource.path_for(project, model.focused))
     .unwrap_or(model.codex.new_thread_cwd())
   (
-    CodexDraftRotation::{ cwd, }.rotate(dispatch),
+    CodexDraftRotation::{ cwd, revision: model.navigation.revision, }.rotate(
+      dispatch,
+    ),
     {
       ..model,
       screen: Codex,
@@ -67,9 +83,9 @@ fn new_codex_chat(
 /// separate conversations.
 fn generated_session_id() -> String {
   let date_constructor : @js.Value = @js.globalThis.get_with_string("Date")
-  let now : @js.Value = date_constructor.new(([] : Array[@js.Value]))
-  fn utc(name : String) -> Int {
-    now.apply_with_string(name, ([] : Array[@js.Value]))
+  let now : @js.Value = date_constructor.new(([] : FixedArray[@js.Value]))
+  fn utc(name : String) -> Int32 {
+    now.apply_with_string(name, ([] : FixedArray[@js.Value]))
   }
 
   let date = pad(utc("getUTCFullYear"), 4) +
@@ -84,11 +100,14 @@ fn generated_session_id() -> String {
 ///|
 fn random_salt() -> String {
   let math : @js.Value = @js.globalThis.get_with_string("Math")
-  let value : Double = math.apply_with_string("random", ([] : Array[@js.Value]))
+  let value : Double = math.apply_with_string(
+    "random",
+    ([] : FixedArray[@js.Value]),
+  )
   pad((value * 1_000_000_000.0).to_int(), 9)
 }
 
 ///|
-fn pad(value : Int, width : Int) -> String {
+fn pad(value : Int32, width : Int32) -> String {
   value.to_string().pad_start(width, '0')
 }

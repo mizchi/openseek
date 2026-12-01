@@ -13,11 +13,15 @@ async test "stream failure diagnostics preserve HTTP error payload after exhaust
     )
     try
       client.chat(
-        [ChatMessage(User, content="private prompt")],
+        [ChatMessage(User, content=[Text("private prompt")])],
         stream=StreamHandler(on_content_delta=_ => ()),
       )
     catch {
-      Failure(message) => assert_true(message.contains("synthetic failure"))
+      @client.HttpError(status~, body~, detail~) => {
+        assert_eq(status, 503)
+        assert_true(body.contains("synthetic failure"))
+        assert_true(detail.contains("synthetic failure"))
+      }
       error => raise error
     } noraise {
       _ => fail("expected failure")
@@ -35,11 +39,11 @@ async test "stream never retries a non-retryable HTTP error" {
     }
     try
       @client.Client(api_key="test", api_url=url).chat(
-        [ChatMessage(User, content="hello")],
+        [ChatMessage(User, content=[Text("hello")])],
         stream=StreamHandler(on_content_delta=_ => ()),
       )
     catch {
-      Failure(_) => ()
+      @client.HttpError(status~, ..) => assert_eq(status, 400)
       error => raise error
     } noraise {
       _ => fail("expected failure")
@@ -75,7 +79,7 @@ async test "idle stream delivers partial output once without retrying" {
         api_url="http://127.0.0.1:\{server.addr.port()}/",
         idle_timeout_ms=100,
       ).chat(
-        [ChatMessage(User, content="hello")],
+        [ChatMessage(User, content=[Text("hello")])],
         stream=StreamHandler(on_content_delta=delta => deltas.push(delta)),
       )
     catch {
@@ -119,7 +123,7 @@ async test "a thrown body read after a buffered data line cannot replay the requ
         api_url="http://127.0.0.1:\{server.addr.port()}/",
         retry_backoff_ms=1,
       ).chat(
-        [ChatMessage(User, content="hello")],
+        [ChatMessage(User, content=[Text("hello")])],
         stream=StreamHandler(on_content_delta=_ => ()),
       )
     catch {
@@ -148,7 +152,7 @@ async test "cancellation is not wrapped as a request failure" {
         api_key="test",
         api_url="http://127.0.0.1:\{server.addr.port()}/",
       ).chat(
-        [ChatMessage(User, content="hello")],
+        [ChatMessage(User, content=[Text("hello")])],
         stream=StreamHandler(on_content_delta=_ => ()),
       )
     })
@@ -182,7 +186,7 @@ async test "idle flush preserves malformed response payload without retrying" {
         api_url="http://127.0.0.1:\{server.addr.port()}/",
         idle_timeout_ms=100,
       ).chat(
-        [ChatMessage(User, content="hello")],
+        [ChatMessage(User, content=[Text("hello")])],
         stream=StreamHandler(on_content_delta=_ => ()),
       )
     catch {
@@ -196,9 +200,10 @@ async test "idle flush preserves malformed response payload without retrying" {
 }
 
 ///|
+#derive(Debug)
 suberror StreamCallbackError {
   StreamCallbackError(String)
-} derive(Debug)
+}
 
 ///|
 async test "fallback diagnostics preserve the original error payload" {
@@ -209,7 +214,7 @@ async test "fallback diagnostics preserve the original error payload" {
     }
     try
       @client.Client(api_key="test", api_url=url).chat(
-        [ChatMessage(User, content="hello")],
+        [ChatMessage(User, content=[Text("hello")])],
         stream=StreamHandler(on_content_delta=_ => {
           raise StreamCallbackError("callback error payload")
         }),

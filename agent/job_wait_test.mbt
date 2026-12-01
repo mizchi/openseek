@@ -41,12 +41,13 @@ async fn exercise_job_wait(wake : WaitWake) -> Unit {
         runtime.queue_steer(Notice("JOB-COMPLETE \{job.id}"))
       })
       let (input, release) = @process.write_to_process()
+      defer input.close()
       defer release.close()
       let id = jobs.start(
         program="/bin/cat",
         args=[],
         command="gated result",
-        stdin=input,
+        stdin=Shared(input),
       )
       let bodies : Array[String] = []
       let responses = [
@@ -73,7 +74,7 @@ async fn exercise_job_wait(wake : WaitWake) -> Unit {
             api_key="test",
             model=Deepseek(V4Flash),
             session=saved,
-            task="process the result",
+            content=Content([Text("process the result")]),
             tools~,
             api_url=url,
             max_steps=3,
@@ -96,10 +97,13 @@ async fn exercise_job_wait(wake : WaitWake) -> Unit {
       assert_eq(bodies.length(), 1)
       match wake {
         Complete => {
-          release.write("RESULT\n")
+          release.text.write("RESULT\n")
           release.close()
         }
-        UserInput => runtime.queue_steer(Prompt("NEW-DIRECTION"))
+        UserInput =>
+          runtime.queue_steer(
+            Prompt(Content([Text("NEW-DIRECTION")]), submission_id=None),
+          )
         GoalChange => runtime.queue_steer(Notice("NEW-GOAL"), wake=true)
         Stop => {
           let _ = jobs.stop(id)
@@ -111,6 +115,16 @@ async fn exercise_job_wait(wake : WaitWake) -> Unit {
         assert_eq(bodies.length(), 1)
         assert_true(
           saved.events().iter().any(e => e.item() is Terminal(Interrupted(_))),
+        )
+        // Exactly one terminal closes the cancelled turn: the errdefer's
+        // Interrupted record and the real-failure path must not both append one.
+        assert_eq(
+          saved
+          .events()
+          .iter()
+          .filter(event => event.item() is Terminal(_))
+          .count(),
+          1,
         )
         assert_true(
           saved
@@ -204,13 +218,14 @@ async fn exercise_plain_finish(existing : Bool) -> Unit {
     let scope = @agent_runtime.AgentTaskScope(group)
     let jobs = @bgjobs.BgJobRuntime(scope)
     let (input, release) = @process.write_to_process()
+    defer input.close()
     defer release.close()
     async fn start_job() -> Unit {
       let _ = jobs.start(
         program="/bin/cat",
         args=[],
         command="long lived server",
-        stdin=input,
+        stdin=Shared(input),
       )
     }
     if existing {
@@ -235,7 +250,7 @@ async fn exercise_plain_finish(existing : Bool) -> Unit {
       api_key="test",
       model=Deepseek(V4Flash),
       session=Session(SessionId("finish-live-job"), system_prompt="system"),
-      task="start server",
+      content=Content([Text("start server")]),
       api_url=url,
       max_steps=3,
       tools=Tools(
@@ -304,7 +319,7 @@ async test "job_wait unknown ids return a tool error and let the model recover" 
       api_key="test",
       model=Deepseek(V4Flash),
       session=Session(SessionId("wait-invalid"), system_prompt="system"),
-      task="test",
+      content=Content([Text("test")]),
       api_url=url,
       max_steps=2,
       tools=Tools([@job_wait.definition()], background_jobs=jobs),
@@ -334,7 +349,7 @@ async test "job_wait in the last model step records an error rather than waiting
       api_key="test",
       model=Deepseek(V4Flash),
       session=Session(SessionId("wait-budget"), system_prompt="system"),
-      task="test",
+      content=Content([Text("test")]),
       api_url=url,
       max_steps=1,
       tools=Tools([@job_wait.definition()]),
@@ -349,7 +364,7 @@ async test "job_wait in the last model step records an error rather than waiting
     )
     assert_true(
       result.events().peek() is Some(e) &&
-      e.item() is Terminal(Failed("max steps exhausted")),
+      e.item() is Terminal(MaxStepsExhausted),
     )
   })
 }
@@ -397,7 +412,7 @@ async test "mixed job_wait batch returns an error and executes the following too
       api_key="test",
       model=Deepseek(V4Flash),
       session=Session(SessionId("wait-mixed"), system_prompt="system"),
-      task="test",
+      content=Content([Text("test")]),
       api_url=url,
       max_steps=2,
       tools=Tools([@job_wait.definition(), @finish.definition()]),

@@ -7,6 +7,7 @@
 /// next move differs for each — a person who said no is not a session with
 /// nobody to ask, and collapsing them tells the model to retry exactly where
 /// retrying cannot work.
+#derive(Eq, Debug)
 pub(all) enum ApprovalOutcome {
   /// A person allowed this one action. It grants nothing beyond the action
   /// that was asked about: no rule, no session-wide permission, and nothing
@@ -21,17 +22,17 @@ pub(all) enum ApprovalOutcome {
   /// There was nobody to ask: no approval channel is wired to this runtime.
   /// The fail-closed default, and what an unconfigured runtime always answers.
   Unavailable
-} derive(Eq, Debug)
+}
 
 ///|
 /// One permission question: who is asking, what they would be granted, and
 /// what they would do with it. A prompt missing any of the three cannot be
 /// decided on.
 ///
-/// No field names the tool CALL. Only one asking call can be in flight at a
-/// time — escalation belongs to `mbtx`, which is not `concurrent_safe`
-/// — so nothing needs pairing. A tool family that asks and admits adjacent
-/// concurrency would need the call id here.
+/// The transport assigns each question its own approval id. Direct tools and
+/// programmatic file operations use the same channel; grants are consumed only
+/// by the operation that asked, never by another call.
+#derive(Eq, Debug)
 pub(all) struct ApprovalAsk {
   /// The tool asking, for the prompt's title.
   tool_name : String
@@ -39,9 +40,9 @@ pub(all) struct ApprovalAsk {
   /// never by the model: a model-authored justification is prose that can
   /// misdescribe the code beneath it, which is why the code is carried too.
   detail : String
-  /// What would be RUN, verbatim.
+  /// The requested operation: snippet source or the target path and rationale.
   body : String?
-} derive(Eq, Debug)
+}
 
 ///|
 /// Where one tool's permission questions go. A caller holding one of these
@@ -66,9 +67,9 @@ pub async fn ApprovalChannel::ask(
 /// can answer one.
 ///
 /// One accessor, because its two readers want the same fact in two forms and
-/// must never disagree: a tool REGISTRY reads the presence to decide whether
-/// the arguments that ask are advertised at all, and the asking tool reads the
-/// payload. `None` is the fail-closed default.
+/// must never disagree: a tool REGISTRY passes it to tools that can ask,
+/// and the asking tool reads the payload. `mbtx` also uses its presence to
+/// decide whether to advertise its escalation argument. `None` is the fail-closed default.
 pub fn AgentRuntime::approval_channel(self : AgentRuntime) -> ApprovalChannel? {
   self.approval
 }
@@ -103,15 +104,3 @@ async test "a wired channel is handed over intact" {
   // from.
   assert_eq(asked[0].body, Some("fn main { println(1) }"))
 }
-
-///|
-pub extend ApprovalAsk with Debug::{to_repr}
-
-///|
-pub extend ApprovalAsk with Eq::{equal, not_equal}
-
-///|
-pub extend ApprovalOutcome with Debug::{to_repr}
-
-///|
-pub extend ApprovalOutcome with Eq::{equal, not_equal}

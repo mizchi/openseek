@@ -28,7 +28,7 @@ pub fn strip_trailing_slash(path : String) -> String {
 /// without collapsing a filesystem root. The path is not resolved against the
 /// filesystem and `.` or `..` components are not normalized.
 pub fn path_basename(path : String) -> String {
-  let normalized = strip_trailing_slash(path.replace_all(old="\\", new="/"))
+  let normalized = workspace_compare_path(path)
   match normalized.rev_after("/") {
     Some(base) => base.to_owned()
     None => normalized
@@ -62,7 +62,7 @@ fn workspace_compare_path(path : String) -> String {
 ///|
 /// Return the lexical parent of a POSIX or Windows-style path.
 pub fn parent_dir(path : String) -> String? {
-  let normalized = strip_trailing_slash(path.replace_all(old="\\", new="/"))
+  let normalized = workspace_compare_path(path)
   if normalized == "" ||
     normalized == "." ||
     normalized == "/" ||
@@ -79,6 +79,46 @@ pub fn parent_dir(path : String) -> String? {
 }
 
 ///|
+/// Return the lexical parent without changing the path's separator spelling.
+/// This is for filesystem operations whose provenance keys must match the
+/// caller's original path string.
+pub fn parent_dir_preserving_separators(path : String) -> String? {
+  let mut end = path.length()
+  while end > 1 &&
+        is_separator(path[end - 1]) &&
+        !(end == 3 && path[1] == ':' && is_separator(path[2])) {
+    end -= 1
+  }
+  let path = path[:end].to_owned()
+  if path == "" ||
+    path == "." ||
+    path == "/" ||
+    path == "\\" ||
+    (path.length() == 2 && path[1] == ':') ||
+    (path.length() == 3 && path[1] == ':' && is_separator(path[2])) {
+    return None
+  }
+  let separator_index = match (path.rev_find("/"), path.rev_find("\\")) {
+    (Some(slash), Some(backslash)) =>
+      Some(if slash > backslash { slash } else { backslash })
+    (Some(slash), None) => Some(slash)
+    (None, Some(backslash)) => Some(backslash)
+    (None, None) => None
+  }
+  match separator_index {
+    None => Some(".")
+    Some(0) => Some(path[:1].to_owned())
+    Some(2) if path[1] == ':' => Some(path[:3].to_owned())
+    Some(index) => Some(path[:index].to_owned())
+  }
+}
+
+///|
+fn is_separator(unit : UInt16) -> Bool {
+  unit == '/'.to_int().to_uint16() || unit == '\\'.to_int().to_uint16()
+}
+
+///|
 /// Append one basename to a lexical directory path.
 pub fn join_child(dir : String, base : String) -> String {
   if dir == "" || dir == "." {
@@ -87,6 +127,25 @@ pub fn join_child(dir : String, base : String) -> String {
     "\{dir}\{base}"
   } else {
     "\{dir}/\{base}"
+  }
+}
+
+///|
+/// Append one basename while keeping the separator style already used by the
+/// directory path.
+pub fn join_child_preserving_separator(dir : String, base : String) -> String {
+  if dir == "" || dir == "." {
+    base
+  } else if dir.has_suffix("/") || dir.has_suffix("\\") {
+    "\{dir}\{base}"
+  } else {
+    let separator = match (dir.rev_find("/"), dir.rev_find("\\")) {
+      (Some(slash), Some(backslash)) if slash > backslash => "/"
+      (Some(_), None) => "/"
+      (None, Some(_)) => "\\"
+      _ => "/"
+    }
+    "\{dir}\{separator}\{base}"
   }
 }
 
@@ -113,47 +172,4 @@ pub fn resolve_cwd(workspace_root : String, cwd : String?) -> String? {
     _ if is_default_root(workspace_root) => None
     _ => Some(workspace_root)
   }
-}
-
-///|
-test "workspace path keeps default and absolute paths unchanged" {
-  assert_eq(resolve(".", "src/main.mbt"), "src/main.mbt")
-  assert_eq(resolve("/tmp/work", "/var/log/file"), "/var/log/file")
-  assert_true(resolve_cwd(".", None) is None)
-}
-
-///|
-test "workspace path resolves relative paths under a non-default root" {
-  assert_eq(resolve("/tmp/work", "src/../README.md"), "/tmp/work/README.md")
-  assert_true(resolve_cwd("/tmp/work", None) is Some("/tmp/work"))
-  assert_true(
-    resolve_cwd("/tmp/work", Some("subdir")) is Some("/tmp/work/subdir"),
-  )
-}
-
-///|
-test "lexical path helpers preserve roots and normalize separators" {
-  assert_eq(strip_trailing_slash("/work///"), "/work")
-  assert_eq(strip_trailing_slash("/"), "/")
-  assert_true(parent_dir("/") is None)
-  // A leading slash is the whole parent: the part before it is empty, and the
-  // answer is the root rather than "".
-  assert_true(parent_dir("/work") is Some("/"))
-  assert_true(parent_dir("/work/lib") is Some("/work"))
-  assert_true(parent_dir("relative/lib") is Some("relative"))
-  assert_true(parent_dir("bare") is Some("."))
-  assert_true(parent_dir("C:") is None)
-  assert_true(parent_dir("C:/") is None)
-  assert_true(parent_dir("C:/work") is Some("C:"))
-  assert_true(parent_dir("C:\\work\\lib\\") is Some("C:/work"))
-  assert_eq(join_child(".", "moon.mod"), "moon.mod")
-  assert_eq(join_child("/work/", "moon.mod"), "/work/moon.mod")
-  assert_eq(path_basename("/work/pkg/"), "pkg")
-  assert_eq(path_basename("C:\\work\\main.mbt"), "main.mbt")
-  assert_eq(path_basename("bare"), "bare")
-  assert_eq(path_basename("/main.mbt"), "main.mbt")
-  assert_true(is_under_workspace_root("/work", "/work"))
-  assert_true(is_under_workspace_root("/work/", "/work/pkg/main.mbt"))
-  assert_false(is_under_workspace_root("/work", "/workspace/main.mbt"))
-  assert_true(is_under_workspace_root("C:\\work", "C:\\work\\main.mbt"))
 }

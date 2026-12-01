@@ -128,6 +128,7 @@ pub(all) struct ContentHoverWidgetHost {
 /// `containerDomNode` (`.monaco-hover.fade-in`), `scrollable` wraps its
 /// `contentsDomNode` (`.monaco-hover-content`).
 pub struct ContentHoverWidget {
+  priv localization : @localization.Localization
   wrapper : @rdom.Element
   priv hover : @rdom.Element
   scrollable : @scrollbar.ScrollableElementDom
@@ -181,6 +182,7 @@ pub fn ContentHoverWidget::content_widget_handle(
 /// `HoverWidget(fadeIn: true)`); starts hidden (`_setRenderedHover(undefined)`).
 /// The caller mounts it exactly once through the editor's content-widget seam.
 pub fn ContentHoverWidget::ContentHoverWidget(
+  localization~ : @localization.Localization = Localization(),
   host : ContentHoverWidgetHost,
 ) -> ContentHoverWidget {
   let document = @rdom.document()
@@ -194,6 +196,7 @@ pub fn ContentHoverWidget::ContentHoverWidget(
   hover.append_child(scrollable.wrapper().as_node())
   wrapper.append_child(hover.as_node())
   let widget : ContentHoverWidget = {
+    localization,
     wrapper,
     hover,
     scrollable,
@@ -212,10 +215,7 @@ pub fn ContentHoverWidget::ContentHoverWidget(
   wrapper.add_event_listener("mouseleave", event => {
     match event.to_mouse_event() {
       Some(mouse) =>
-        (host.handle_mouseleave)(
-          mouse.get_client_x().to_double(),
-          mouse.get_client_y().to_double(),
-        )
+        (host.handle_mouseleave)(mouse.get_client_x(), mouse.get_client_y())
       None => ()
     }
     event.stop_propagation()
@@ -295,6 +295,7 @@ fn ContentHoverWidget::set_rendered_hover(
 /// touching the currently displayed hover. Each row receives the source's
 /// `_registerListenersOnRenderedParts` `tabIndex = 0`.
 fn render_hover_rows(
+  localization~ : @localization.Localization = Localization(),
   parts : Array[@hover.HoverPart],
   language_id : String,
 ) -> HoverRowsRender {
@@ -304,25 +305,22 @@ fn render_hover_rows(
     let row = match part {
       MarkdownHover(contents~, ..) =>
         render_markdown_hover_row(disposables, contents, language_id)
-      MarkerHover(marker~, ..) => marker_hover_row(marker.message)
-      LoadingHover(message~, ..) => standard_hover_row(message)
+      MarkerHover(marker~, ..) =>
+        marker_hover_row(localization~, marker.message)
+      LoadingHover(message~, ..) =>
+        standard_hover_row(
+          if message == "Loading..." {
+            localization.text(LoadingLabel)
+          } else {
+            message
+          },
+        )
     }
     row.set_attribute("tabindex", "0")
     fragment.append_child(row.as_node())
   }
   { fragment, disposables, transferred: false, disposed: false, }
 }
-
-///|
-extern "js" fn replace_hover_contents(
-  contents : @rdom.Element,
-  fragment : @rdom.DocumentFragment,
-) -> Unit =
-  #| (contents, fragment) => {
-  #|   contents.style.paddingBottom = '';
-  #|   contents.textContent = '';
-  #|   contents.appendChild(fragment);
-  #| }
 
 ///|
 /// One Markdown participant part is one row with one `.markdown-hover` child
@@ -409,7 +407,10 @@ fn standard_hover_row(text : String) -> @rdom.Element {
 ///|
 /// Marker rows remain ordinary retained DOM and keep the existing diagnostic
 /// copy affordance. Text nodes and attribute writes replace manual escaping.
-fn marker_hover_row(text : String) -> @rdom.Element {
+fn marker_hover_row(
+  localization~ : @localization.Localization = Localization(),
+  text : String,
+) -> @rdom.Element {
   let document = @rdom.document()
   let row = document.create_element("div")
   row.set_attribute("class", "hover-row hover-row-with-copy")
@@ -419,7 +420,7 @@ fn marker_hover_row(text : String) -> @rdom.Element {
   let copy = document.create_element("button")
   copy.set_attribute("type", "button")
   copy.set_attribute("class", "hover-copy-button")
-  copy.set_attribute("aria-label", "Copy")
+  copy.set_attribute("aria-label", localization.text(CopyLabel))
   copy.set_attribute("data-hover-copy", text)
   let icon = document.create_element("span")
   icon.set_attribute("class", "codicon codicon-copy")
@@ -440,6 +441,7 @@ fn ContentHoverWidget::render_rendered_hover(
   rendered_hover : RenderedContentHover,
 ) -> Unit {
   let hover_rows = render_hover_rows(
+    localization=self.localization,
     rendered_hover.parts,
     rendered_hover.language_id,
   )
@@ -845,39 +847,42 @@ fn hover_prefer_above(
 /// Monaco `dom.getDomNodePagePosition(editorDomNode).top`: client-rect top
 /// plus the window's vertical scroll.
 fn dom_node_page_top(node : @rdom.Element) -> Double {
-  node.get_bounding_client_rect().get_top() +
-  @rdom.window().scroll_y().to_double()
+  node.get_bounding_client_rect().get_top() + @rdom.window().scroll_y()
 }
 
 ///|
-extern "js" fn handle_hover_copy_click(event : @rdom.Event) -> Bool =
-  #| (event) => {
-  #|   const target = event?.target;
-  #|   const button = target?.closest?.(".hover-copy-button");
-  #|   if (!button || !button.closest?.('.monaco-resizable-hover')) {
-  #|     return false;
-  #|   }
-  #|   const row = button.closest(".hover-row");
-  #|   const content = button.getAttribute("data-hover-copy") || row?.innerText || "";
-  #|   try {
-  #|     const write = globalThis.navigator?.clipboard?.writeText;
-  #|     if (typeof write === "function") {
-  #|       write.call(globalThis.navigator.clipboard, content).catch(() => {});
-  #|     }
-  #|   } catch {
-  #|   }
-  #|   return true;
-  #| }
-
-///|
-extern "js" fn hover_mousedown_is_interactive(event : @rdom.Event) -> Bool =
-  #| (event) => {
-  #|   const target = event?.target;
-  #|   return Boolean(target?.closest?.("button, a, input, textarea, select, [role='button'], .hover-copy-button"));
-  #| }
-
-///|
-/// Monaco `dom.getClientArea(editorDomNode.ownerDocument.body).height`
-/// (`resizableContentWidget.ts:81`).
-extern "js" fn body_client_height(node : @rdom.Element) -> Double =
-  #| (node) => node.ownerDocument.body.clientHeight
+fn handle_hover_copy_click(event : @rdom.Event) -> Bool {
+  guard event.target().to_element() is Some(target) else { return false }
+  guard target.closest(".hover-copy-button") is Some(button) else {
+    return false
+  }
+  guard button.closest(".monaco-resizable-hover") is Some(_) else {
+    return false
+  }
+  let content = match button.get_attribute("data-hover-copy") {
+    Some(text) if !text.is_empty() => text
+    _ =>
+      match button.closest(".hover-row") {
+        Some(row) =>
+          match row.to_html_element() {
+            Some(row) => row.get_inner_text()
+            None => ""
+          }
+        None => ""
+      }
+  }
+  // Clipboard access can throw synchronously (missing capability) or reject.
+  // Neither should escape this optional hover action.
+  let promise = @js.Error_::wrap(
+    () => {
+      @js.Value::cast_from(
+        @rdom.window().navigator().clipboard().write_text(content),
+      )
+    },
+    map_ok=value => (value.cast() : @js.Promise[Unit]),
+  ) catch {
+    _ => return true
+  }
+  @js.Promise::from_async(() => promise.wait() catch { _ => () }) |> ignore
+  true
+}

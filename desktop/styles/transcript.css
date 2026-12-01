@@ -1,6 +1,9 @@
 
-/* ---------- transcript ---------- */
 .transcript {
+  /* Shell animation values are unused here. Stop their changes from
+     invalidating styles throughout a long streaming reply. */
+  --sidebar-column-width: initial;
+  --main-titlebar-leading-inset: initial;
   /* Keep clipped accessibility controls in this scroller's coordinate
      space. Proton's CEF otherwise positions a focused tool-tab radio
      against the document and scrolls the entire app out of the viewport. */
@@ -10,25 +13,181 @@
   /* Reserve both edges so the centered stream does not shift when overflow
      appears and the native scrollbar claims its lane. */
   scrollbar-gutter: stable both-edges;
-  padding: 24px 24px 22px;
+  /* The conversation overview's rail adds its width to this inset. */
+  --transcript-padding-inline: var(--conversation-padding-inline);
+  --conversation-inline-inset: calc(
+    var(--transcript-padding-inline) + var(--scrollbar-lane)
+  );
+  padding: 24px var(--transcript-padding-inline) 22px;
   background: transparent;
-  /* The overview rail's container: its cq units measure this scroller's
-     own viewport, so the rail centers and bounds itself against the real
-     transcript height whatever the topbar, composer, or terminal do. Safe
-     to contain: the grid row sizes this element, not its content. */
+  /* Size the overview rail against this scroller. Containment is safe because
+     the parent grid, not transcript content, determines its dimensions. */
   container-type: size;
 }
 
+.transcript-loading-older {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  max-width: var(--conversation-width);
+  margin: 0 auto 20px;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+.transcript-loading-older::before,
+.transcript-loading-older::after {
+  content: "";
+  flex: 1;
+  border-top: 1px solid var(--color-border);
+}
+
 .stream {
-  display: grid;
-  /* A bare `auto` column takes its minimum from content, so one wide
-     <pre> or long token would blow the track past max-width and shove
-     the message off the right. minmax(0, …) lets it shrink so the
-     pre's own `overflow: auto` scrolls and plain text wraps instead. */
-  grid-template-columns: minmax(0, 1fr);
-  gap: 20px;
-  max-width: 820px;
+  /* Avoid grid track sizing across the full conversation on streaming updates.
+     Stretched flex rows also keep wide code blocks within the stream's width. */
+  --stream-gap: 20px;
+  display: flex;
+  flex-direction: column;
+  gap: var(--stream-gap);
+  max-width: var(--conversation-width);
   margin: 0 auto;
+  padding-inline: 2em;
+}
+
+/* Skip layout for offscreen stream rows; scroll_anchor.mbt keeps returning
+   conversations and prepended history pages aligned without priming them. */
+.stream > :not(.empty, .transcript-run-status) {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 120px;
+}
+
+.transcript-run-status {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  margin-block-start: 12px;
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.stream > .transcript-run-status:not(:first-child) {
+  margin-block-start: calc(12px - var(--stream-gap));
+}
+
+.transcript-run-status.retrying {
+  color: var(--color-danger);
+}
+
+.transcript-run-label {
+  font-size: 0.786em;
+}
+
+.transcript-run-dots {
+  --dot-size: 0.3em;
+  --bounce-cycle: 2.6s;
+  --dot-cycle: 1.2s;
+  display: flex;
+  align-items: center;
+  gap: calc(var(--dot-size) * 0.75);
+  flex-shrink: 0;
+  width: calc(var(--dot-size) * 4.5);
+  height: calc(var(--dot-size) * 4);
+  color: var(--color-accent);
+}
+
+.transcript-run-dots > span {
+  width: var(--dot-size);
+  height: var(--dot-size);
+  border-radius: 50%;
+  background: currentColor;
+  animation: transcript-run-dots-bounce var(--bounce-cycle) ease-in-out infinite backwards;
+}
+
+.transcript-run-dots > span:nth-child(2) {
+  animation-delay: calc(var(--bounce-cycle) * 0.09);
+}
+
+.transcript-run-dots > span:nth-child(3) {
+  animation-delay: calc(var(--bounce-cycle) * 0.18);
+}
+
+.transcript-run-dots:not(.working) > span:nth-child(4) {
+  display: none;
+}
+
+.transcript-run-dots.working {
+  --swap-step: calc(var(--dot-size) * 2.5);
+  display: grid;
+  grid-template: repeat(2, var(--dot-size)) / repeat(2, var(--dot-size));
+  place-content: center start;
+  gap: calc(var(--swap-step) - var(--dot-size));
+}
+
+.transcript-run-dots.working > span {
+  /* Each dot pivots around the neighboring corner. */
+  transform-origin: 50% calc(50% + var(--swap-step));
+  animation: transcript-run-dots-swap var(--dot-cycle) ease-in-out infinite;
+}
+
+.transcript-run-dots.working > span:nth-child(even) {
+  animation-delay: calc(var(--dot-cycle) * -0.5);
+}
+
+.transcript-run-dots.working > span:nth-child(2) {
+  transform-origin: calc(50% - var(--swap-step)) 50%;
+}
+
+.transcript-run-dots.working > span:nth-child(3) {
+  grid-area: 2 / 2;
+  transform-origin: 50% calc(50% - var(--swap-step));
+}
+
+.transcript-run-dots.working > span:nth-child(4) {
+  grid-area: 2 / 1;
+  transform-origin: calc(50% + var(--swap-step)) 50%;
+}
+
+.transcript-run-dots.paused > span {
+  animation: none;
+  opacity: 0.4;
+}
+
+@keyframes transcript-run-dots-swap {
+  0% { transform: rotate(0deg); }
+  56%, 100% { transform: rotate(90deg); }
+}
+
+/* The second wave starts after three 9% staggers, keeping all six peaks evenly spaced. */
+@keyframes transcript-run-dots-bounce {
+  0%, 27%, 58%, 100% {
+    transform: translateY(0) scale(1);
+    opacity: 0.4;
+  }
+
+  5%, 32% {
+    transform: translateY(calc(var(--dot-size) * 0.08)) scale(1.12, 0.88);
+    opacity: 0.55;
+    animation-timing-function: ease-out;
+  }
+
+  13%, 40% {
+    transform: translateY(calc(var(--dot-size) * -1)) scale(0.94, 1.06);
+    opacity: 1;
+    animation-timing-function: ease-in;
+  }
+
+  22%, 49% {
+    transform: translateY(calc(var(--dot-size) * 0.12)) scale(1.18, 0.82);
+    opacity: 0.55;
+    animation-timing-function: ease-out;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .transcript-run-dots > span,
+  .transcript-run-dots.working > span {
+    animation: none;
+  }
 }
 
 /* Floating "jump to latest" over the transcript's bottom edge, shown
@@ -40,6 +199,8 @@
   bottom: 0;
   display: flex;
   justify-content: center;
+  max-width: var(--conversation-width);
+  margin-inline: auto;
   height: 0;
   overflow: visible;
   z-index: 5;
@@ -54,15 +215,12 @@
   border-radius: var(--radius-pill);
   background: var(--color-bg-surface);
   color: var(--color-text-secondary);
-  font-size: 15px;
   line-height: var(--line-height-tight);
   cursor: pointer;
-  box-shadow: var(--shadow-overlay);
 }
 .jump-latest:hover {
   background: var(--color-accent-soft);
-  color: var(--color-accent-strong);
-  border-color: var(--color-accent-border);
+  color: var(--color-accent);
 }
 
 /* ---------- transcript overview ---------- */
@@ -84,9 +242,7 @@
      the viewport top; 50cqh is its middle. */
   top: 50cqh;
   transform: translateY(-50%);
-  /* Into the scroller's own 24px padding, flush with its left edge — the
-     rail must not depend on the centered stream leaving a gutter, because
-     at common window widths it leaves none. */
+  /* Use the scroller's padding; a narrow pane may leave no stream gutter. */
   left: -20px;
   display: flex;
   flex-direction: column;
@@ -124,9 +280,7 @@
   align-items: center;
   justify-items: start;
 }
-/* Text-gray tones, not border tones: the border palette is intentionally too
-   quiet for a navigation mark against the dark canvas. The muted resting
-   state comes from opacity so one semantic text family carries both themes. */
+/* Navigation marks use opaque text tones to stay visible in both themes. */
 .overview-tick-button::before {
   content: "";
   width: 7px;
@@ -134,7 +288,7 @@
   max-height: 100%;
   border-radius: 1px;
   background: var(--color-text-muted);
-  opacity: 0.5;
+  opacity: 1;
   transition:
     width 0.12s ease,
     background 0.12s ease,
@@ -151,23 +305,13 @@
   background: var(--color-accent);
   opacity: 1;
 }
-/* A turn that hit a tool error. Declared last so its color wins, and setting
-   no width so hover and active keep theirs: the two states occupy separate
-   channels, and a failed tick stays red while it is the one you are reading —
-   which is usually the one you clicked the mark to reach. The tick's
-   aria-label and its hover preview say the same thing in words; the color is
-   never the only carrier. */
+/* Failure color wins over hover/active color without changing tick width. */
 .overview-tick.failed .overview-tick-button::before {
   background: var(--color-danger);
   opacity: 1;
 }
-/* The hovered tick's preview: the prompt, its send time, and the answer it
-   got. Preview only — pointer events pass through, so it can never trap the
-   pointer or cover the text beneath from a click. The nav's child, hung
-   from the hovered tick's enter-time anchor (its inline CSS variable,
-   measured against the nav): the scrolling rail would clip a popover
-   nested in its ticks. 10px = the rail's -20px inset plus the old 30px
-   tick-to-preview gap. */
+/* Keep the preview outside the scrolling rail to avoid clipping. Its anchor
+   is measured relative to the nav; pointer events pass through to the transcript. */
 .overview-preview {
   position: absolute;
   left: 10px;
@@ -175,9 +319,8 @@
   width: min(360px, 44cqw);
   padding: 10px 12px;
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-surface);
   background: var(--color-bg-surface);
-  box-shadow: var(--shadow-overlay);
   pointer-events: none;
   z-index: 7;
 }
@@ -194,6 +337,7 @@
   font-weight: 600;
   color: var(--color-text-primary);
   display: -webkit-box;
+  line-clamp: 3;
   -webkit-line-clamp: 3;
   -webkit-box-orient: vertical;
   overflow: hidden;
@@ -218,94 +362,104 @@
   line-height: var(--line-height-normal);
   color: var(--color-text-secondary);
   display: -webkit-box;
+  line-clamp: 4;
   -webkit-line-clamp: 4;
   -webkit-box-orient: vertical;
   overflow: hidden;
   overflow-wrap: anywhere;
   white-space: pre-line;
 }
-/* The rail lives in the scroller's padding, so it survives any width the
-   desktop layout produces; only a phone-narrow column drops it. */
 @container (max-width: 700px) {
   .transcript-overview {
     display: none;
   }
 }
 
-/* empty state */
 .empty {
   display: grid;
   justify-items: center;
   align-content: center;
-  gap: 14px;
+  gap: var(--space-6);
   min-height: 46vh;
   text-align: center;
-  padding: 32px 12px;
+  padding: 2rem var(--space-6);
+}
+/* Center only a lone empty state in the transcript's content box. Auto
+   margins collapse to zero when there isn't room, so the pane can scroll. */
+.transcript > .stream:has(> .empty:only-child) {
+  min-block-size: 100cqb;
+}
+.transcript > .stream > .empty:only-child {
+  min-block-size: 0;
+  margin-block: auto;
 }
 .empty-badge {
-  /* Not a control glyph: the empty state's hero mark, sized to its 52px tile. */
-  --icon-size: 30px;
+  --icon-size: 3em;
   display: grid;
   place-items: center;
-  width: 52px;
-  height: 52px;
-  border-radius: var(--radius-lg);
-  background: var(--color-control-surface);
-  border: 1px solid var(--color-border-subtle);
-  color: var(--color-text-secondary);
+}
+@media (hover: hover) {
+  .empty-badge:hover {
+    --color-moonbit-logo-primary: var(--color-moonbit-logo-primary-hover);
+  }
 }
 .empty-title {
-  display: flex;
-  align-items: baseline;
-  justify-content: center;
-  flex-wrap: wrap;
-  font-size: calc(var(--font-size-base) + 12px);
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--font-size-page-title);
   font-weight: 600;
   line-height: 1.25;
   color: var(--color-text-primary);
 }
-.empty-title-project {
-  display: inline-flex;
-  align-items: baseline;
-  min-width: 0;
+.empty-detail {
+  max-width: 36rem;
+  margin: 0;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-md);
 }
 .empty-project-control {
   anchor-scope: --empty-project-trigger;
-  display: inline-flex;
-  min-width: 0;
+  min-inline-size: 0;
 }
 .empty-project-trigger {
   anchor-name: --empty-project-trigger;
   display: inline-flex;
-  align-items: center;
-  max-width: min(42vw, 420px);
+  align-items: baseline;
+  max-inline-size: min(100%, 42vw, 28rem);
   margin: 0;
-  padding: 0.08em 0.34em;
-  overflow: hidden;
-  border: 1px solid var(--color-border-subtle);
-  border-radius: var(--radius-sm);
-  background: var(--color-bg-subtle);
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-control);
+  background: transparent;
   color: inherit;
-  font-family: var(--font-family-mono);
-  font-size: 0.9em;
-  font-weight: 500;
-  line-height: 1.15;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  font: inherit;
+  letter-spacing: inherit;
+  text-decoration-line: underline;
+  text-decoration-style: dotted;
+  text-decoration-color: var(--color-text-muted);
+  text-decoration-thickness: 0.05em;
+  text-decoration-skip-ink: none;
+  text-underline-offset: 0.16em;
   vertical-align: baseline;
   cursor: pointer;
 }
+.empty-project-trigger-label {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
 .empty-project-trigger:hover,
 .empty-project-trigger.open {
-  border-color: var(--color-accent-border);
-  background: var(--color-accent-soft);
-  color: var(--color-accent-strong);
+  color: var(--color-accent);
 }
 .empty-project-trigger:focus-visible {
   outline: 2px solid var(--color-focus-ring);
   outline-offset: 2px;
 }
+/* Reuse the select-menu frame without its floating shadow in the transcript. */
 .empty-project-menu {
+  --empty-project-menu-gap: var(--space-5);
   position: fixed;
   position-anchor: --empty-project-trigger;
   position-visibility: anchors-visible;
@@ -315,19 +469,19 @@
   z-index: var(--z-menu);
   display: none;
   grid-template-rows: auto minmax(0, 1fr) auto;
-  width: min(360px, calc(100dvw - 24px));
+  width: min(24rem, calc(100dvw - 2 * var(--space-6)));
   /* 100% is the chosen position-area block. Constraining to it keeps a tall
      project list on one side of the title instead of shifting across it. */
-  max-height: min(420px, calc(100dvh - 24px), calc(100% - 18px));
-  margin: 9px 0;
+  max-height: min(
+    28rem,
+    calc(100dvh - 2 * var(--space-6)),
+    calc(100% - 2 * var(--empty-project-menu-gap))
+  );
+  margin: var(--empty-project-menu-gap) 0;
   overflow: hidden;
-  padding: 8px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-lg);
-  background: var(--color-bg-surface);
+  box-shadow: none;
   color: var(--color-text-primary);
-  box-shadow: var(--shadow-overlay);
-  font-family: var(--font-family-mono);
+  font-family: var(--font-family-sans);
   font-size: var(--font-size-md);
   font-weight: 400;
   line-height: var(--line-height-normal);
@@ -339,33 +493,27 @@
 .empty-project-search {
   --icon-size: var(--icon-md);
   display: grid;
-  grid-template-columns: 20px minmax(0, 1fr);
+  grid-template-columns: var(--space-7) minmax(0, 1fr);
   align-items: center;
   min-width: 0;
-  margin-bottom: 6px;
-  padding: 0 9px;
+  margin-bottom: var(--space-4);
+  padding: 0 var(--space-5);
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  background: var(--color-bg-surface);
+  border-radius: var(--radius-control);
   color: var(--color-text-muted);
 }
 .empty-project-search input {
   width: 100%;
-  padding: 8px 0;
+  padding: var(--space-5) 0;
   border: 0;
-  background: transparent;
   color: var(--color-text-primary);
   font-family: inherit;
   font-size: inherit;
 }
-.empty-project-search input::placeholder {
-  color: var(--color-text-muted);
-  opacity: 1;
-}
 .empty-project-options {
   display: grid;
   min-height: 0;
-  max-height: 300px;
+  max-height: 20rem;
   overflow-y: auto;
   overscroll-behavior: contain;
   padding: 1px 0;
@@ -373,14 +521,14 @@
 .empty-project-option {
   --icon-size: var(--icon-lg);
   display: grid;
-  grid-template-columns: 20px minmax(0, 1fr) 18px;
+  grid-template-columns: var(--space-7) minmax(0, 1fr) var(--icon-lg);
   align-items: center;
-  gap: 8px;
+  gap: var(--space-5);
   width: 100%;
   margin: 0;
-  padding: 8px 9px;
+  padding: var(--space-5);
   border: 0;
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-control);
   background: transparent;
   color: var(--color-text-primary);
   font: inherit;
@@ -408,26 +556,27 @@
   white-space: nowrap;
 }
 .empty-project-option-check {
+  --icon-size: var(--icon-md);
   color: var(--color-text-secondary);
   text-align: center;
 }
 .empty-project-no-results {
-  padding: 18px 10px;
+  padding: var(--space-7) var(--space-5);
   color: var(--color-text-muted);
   text-align: center;
 }
 .empty-project-new {
   --icon-size: var(--icon-lg);
   display: grid;
-  grid-template-columns: 20px minmax(0, 1fr);
+  grid-template-columns: var(--space-7) minmax(0, 1fr);
   align-items: center;
-  gap: 8px;
+  gap: var(--space-5);
   width: 100%;
-  margin-top: 6px;
-  padding: 9px;
+  margin-top: var(--space-4);
+  padding: var(--space-5);
   border: 0;
-  border-top: 1px solid var(--color-border-subtle);
-  border-radius: 0 0 var(--radius-md) var(--radius-md);
+  border-top: 1px solid var(--color-border);
+  border-radius: 0 0 var(--radius-surface) var(--radius-surface);
   background: transparent;
   color: var(--color-text-secondary);
   font: inherit;
@@ -438,14 +587,6 @@
   background: var(--color-bg-subtle);
   color: var(--color-text-primary);
 }
-.empty-sub {
-  max-width: 400px;
-  color: var(--color-text-muted);
-  font-size: var(--font-size-md);
-  line-height: var(--line-height-relaxed);
-}
-
-/* messages */
 .msg {
   display: flex;
   gap: 12px;
@@ -454,26 +595,41 @@
   animation: riseIn 0.34s cubic-bezier(0.2, 0.7, 0.2, 1) both;
 }
 
-/* Nothing labels the speaker: the user's turn is a bubble pushed to the
-   right, the agent's prose and its work log are unbubbled and flush
-   left, so either side reads as one voice however many messages it
-   spans. Extra room above the bubble marks the turn boundary the labels
-   used to. */
 .msg.user {
-  justify-content: flex-end;
+  flex-direction: column;
+  align-items: flex-end;
+  gap: 4px;
   margin-top: 8px;
 }
 .user-bubble {
   min-width: 0;
   max-width: 85%;
-  padding: 10px 14px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
-  background: var(--color-bg-subtle);
+  padding: 13px 17px;
+  border-radius: var(--radius-surface);
+  background: var(--color-bg-content);
+}
+.session-message-source {
+  margin-bottom: 6px;
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-sm);
+  line-height: var(--line-height-normal);
+}
+.session-message-source:only-child {
+  margin-bottom: 0;
 }
 
-/* In the accessibility tree, out of the layout: speaker names and the
-   like, which the redesign says visually through alignment and fill. */
+.question-response-item + .question-response-item {
+  margin-top: 12px;
+}
+
+.question-response-title {
+  font-weight: 600;
+  margin-bottom: 4px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+/* Keep semantic labels available to assistive technology without visible layout. */
 .visually-hidden {
   position: absolute;
   width: 1px;
@@ -486,21 +642,16 @@
   white-space: nowrap;
 }
 
-/* Closes the user's turn: a hairline running to the right edge, where a
-   trailing label (the send time) can sit under the bubble it belongs
-   to. Empty of children it is simply the full-width rule. */
-.turn-rule {
+.user-message-actions {
   display: flex;
   align-items: center;
-  gap: 10px;
-  color: var(--color-text-faint);
-  font-size: var(--font-size-xs);
+  justify-content: flex-end;
+  gap: 8px;
 }
-.turn-rule::before {
-  content: "";
-  flex: 1;
-  height: 1px;
-  background: var(--color-border);
+.turn-time {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+  font-variant-numeric: tabular-nums;
 }
 
 .msg-body {
@@ -508,10 +659,7 @@
   min-width: 0;
 }
 
-/* A completed assistant answer closes with a left-aligned metadata row: the
-   raw-Markdown action first, followed by the durable event's completion time.
-   The icon stays visible instead of relying on hover so touch and keyboard
-   users can discover it. */
+/* Keep the Markdown action discoverable without hover for touch and keyboard use. */
 .assistant-message-actions {
   display: flex;
   align-items: center;
@@ -519,7 +667,7 @@
   gap: 8px;
   margin-top: 4px;
 }
-.assistant-message-copy {
+.message-copy {
   --icon-size: var(--icon-md);
   display: grid;
   place-items: center;
@@ -527,7 +675,7 @@
   height: 28px;
   padding: 0;
   border: 0;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-control);
   background: transparent;
   color: var(--color-text-muted);
   cursor: pointer;
@@ -537,13 +685,19 @@
   font-size: var(--font-size-xs);
   font-variant-numeric: tabular-nums;
 }
-.assistant-message-copy:hover {
+.message-copy:hover {
   background: var(--color-hover-subtle);
   color: var(--color-text-primary);
 }
-.assistant-message-copy:focus-visible {
+.message-copy:focus-visible {
   outline: 1px solid var(--color-focus-ring);
   outline-offset: 1px;
+}
+.codicon-markdown::before {
+  content: "\eb1d";
+}
+.codicon-file-code::before {
+  content: "\eae9";
 }
 
 .msg-content {
@@ -553,6 +707,7 @@
   color: var(--color-text-primary);
   font-size: var(--font-size-md);
   line-height: var(--line-height-relaxed);
+  letter-spacing: normal;
   overflow-wrap: anywhere;
   white-space: pre-wrap;
 }
@@ -594,73 +749,112 @@
   line-height: var(--line-height-normal);
 }
 
-/* markdown-rendered assistant content: block elements own the spacing,
-   so the pre-wrap used for plain text would double every newline */
 .msg-content.markdown {
   white-space: normal;
+  --markdown-paragraph-margin: 0.55em 0;
+  --markdown-block-margin: 0.55em 0;
+  --markdown-heading-margin: 0.95em 0 0.45em;
+  --markdown-heading-size: 1.15em;
+  --markdown-heading-line-height: 1.35;
+  --markdown-list-margin: 0.45em 0;
+  --markdown-quote-padding: 2px 12px;
+  --markdown-quote-border: var(--color-border);
+  --markdown-quote-radius: 0;
+  --markdown-quote-background: transparent;
+  --markdown-quote-color: var(--color-text-secondary);
+  --markdown-code-padding: 10px 13px;
+  --markdown-code-border: 1px solid var(--color-border);
+  --markdown-code-radius: 6px;
+  --markdown-code-background: var(--color-bg-surface);
+  --markdown-code-font: var(--font-family-mono);
+  --markdown-code-size: var(--font-size-sm);
+  --markdown-code-line-height: var(--line-height-relaxed);
+  --markdown-inline-code-size: 0.92em;
+  --markdown-inline-code-radius: var(--radius-inline);
+  --markdown-inline-code-background: var(--color-bg-content);
+  --markdown-inline-code-color: var(--color-text-inline-code);
+  --markdown-border: var(--color-border);
+  --markdown-cell-padding: 4px 10px;
+  --markdown-rule-margin: 0.9em 0;
+  --markdown-link-color: var(--color-accent);
+  --markdown-note-color: var(--color-text-muted);
+  --markdown-note-size: var(--font-size-sm);
 }
-.msg-content.markdown > :first-child {
-  margin-top: 0;
-}
-.msg-content.markdown > :last-child {
-  margin-bottom: 0;
-}
-.msg-content.markdown p {
+
+.msg-content.markdown .chat-code-block {
+  position: relative;
+  min-width: 0;
   margin: 0.55em 0;
 }
-.msg-content.markdown h1,
-.msg-content.markdown h2,
-.msg-content.markdown h3,
-.msg-content.markdown h4,
-.msg-content.markdown h5,
-.msg-content.markdown h6 {
-  margin: 0.95em 0 0.45em;
-  line-height: 1.35;
-  font-weight: 600;
+.chat-code-toolbar {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  z-index: 1;
+  display: flex;
+  pointer-events: none;
 }
-.msg-content.markdown h1 {
-  font-size: 1.3em;
-}
-.msg-content.markdown h2 {
-  font-size: 1.18em;
-}
-.msg-content.markdown h3 {
-  font-size: 1.08em;
-}
-.msg-content.markdown h4,
-.msg-content.markdown h5,
-.msg-content.markdown h6 {
-  font-size: 1em;
-}
-.msg-content.markdown ul,
-.msg-content.markdown ol {
-  margin: 0.45em 0;
-  padding-left: 1.5em;
-}
-.msg-content.markdown li {
-  margin: 0.2em 0;
-}
-.msg-content.markdown ul.tight p,
-.msg-content.markdown ol.tight p {
-  margin: 0;
-}
-.msg-content.markdown pre {
-  margin: 0.55em 0;
-  padding: 10px 13px;
-  overflow: auto;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-sm);
-  background: var(--color-bg-surface);
-  color: var(--color-code);
-  font-size: var(--font-size-sm);
-  line-height: var(--line-height-relaxed);
-  white-space: pre;
-}
-.msg-content.markdown pre code {
+.chat-code-copy.button {
+  --icon-size: var(--icon-lg);
+  display: grid;
+  place-items: center;
+  width: 26px;
+  height: 26px;
   padding: 0;
+  line-height: 1;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 120ms ease;
+}
+.chat-code-block:hover > .chat-code-toolbar .chat-code-copy,
+.chat-code-copy:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+/* Avoid an inline text baseline shifting either Codicon above the center. */
+.copy-button-symbol {
+  display: flex;
+}
+.copy-button-check,
+[data-copy-state="copied"] .copy-button-symbol {
+  display: none;
+}
+[data-copy-state="copied"] .copy-button-check {
+  display: inline-flex;
+}
+/* Put the control beside the first line, without adding a toolbar row. The
+   source scrolls in its own column so long lines cannot cover the button.
+   Rendered diagrams retain their own frame and controls. */
+.msg-content.markdown .chat-code-block:has(> pre) {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  border: 1px solid var(--color-border);
+  border-radius: var(--markdown-code-radius, 6px);
+  background: var(--color-bg-surface);
+}
+.msg-content.markdown .chat-code-block:has(> pre) > .chat-code-toolbar {
+  position: static;
+  grid-column: 2;
+  grid-row: 1;
+  align-self: start;
+  margin-bottom: 0;
+  padding: 4px;
+}
+.msg-content.markdown .chat-code-block > pre {
+  grid-column: 1;
+  grid-row: 1;
+  min-width: 0;
+  margin: 0;
   border: none;
-  background: none;
-  font-size: inherit;
+  background: transparent;
+}
+.msg-content.markdown :is(.chat-mermaid, .chat-diago) > pre {
+  margin: 0;
+  min-height: 38px;
+  padding-right: 42px;
+}
+.msg-content.markdown .chat-code-block .moonbit-viewer-markdown-diagram-controls {
+  right: 40px;
 }
 
 /* Mermaid, D2/Diago and UML/PlantUML use the shared Viewer renderers. Bind
@@ -686,6 +880,13 @@
   box-sizing: border-box;
   max-width: 100%;
 }
+.msg-content.markdown :is(
+  .moonbit-viewer-markdown-diagram-viewport,
+  .moonbit-viewer-markdown-diagram-controls
+) {
+  border: 1px solid var(--color-border);
+  box-shadow: none;
+}
 .msg-content.markdown
   .chat-markdown-diagram:not(
     .moonbit-viewer-markdown-diagram-viewport
@@ -694,7 +895,7 @@
   padding: 12px;
   overflow: auto;
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-sm);
+  border-radius: var(--markdown-code-radius, 6px);
   background: var(--color-bg-surface);
 }
 .msg-content.markdown
@@ -707,7 +908,6 @@
   max-height: min(50vh, 456px);
   margin-inline: auto;
 }
-/* Plain-text fallback when the markdown parser rejects an input. */
 .msg-content.markdown pre.markdown-fallback {
   margin: 0;
   padding: 0;
@@ -722,44 +922,19 @@
   color: var(--color-text-muted);
   white-space: pre-wrap;
 }
-.msg-content.markdown blockquote {
-  margin: 0.55em 0;
-  padding: 2px 12px;
-  border-left: 3px solid var(--color-border-subtle);
-  color: var(--color-text-secondary);
-}
-.msg-content.markdown table {
-  /* Scroll a wide table horizontally inside the message (like a code
-     block) rather than letting it widen or get clipped: display:block +
-     max-content lets overflow-x engage while max-width keeps it in
-     column. */
-  display: block;
-  width: max-content;
-  max-width: 100%;
-  overflow-x: auto;
-  margin: 0.55em 0;
-  border-collapse: collapse;
-  font-size: var(--font-size-md);
-}
-.msg-content.markdown th,
-.msg-content.markdown td {
-  padding: 4px 10px;
-  border: 1px solid var(--color-border);
-}
-.msg-content.markdown th {
-  background: var(--color-bg-subtle);
-  font-weight: 600;
-}
-.msg-content.markdown hr {
-  margin: 0.9em 0;
-  border: none;
-  border-top: 1px solid var(--color-border);
-}
-.msg-content a {
+.msg-content:not(.markdown) a,
+.file-link {
   color: var(--color-accent);
+  text-decoration-line: underline;
+  text-decoration-thickness: 0.1em;
+  text-underline-offset: 0.16em;
+  text-decoration-color: color-mix(in srgb, currentColor 38%, transparent);
 }
-.msg-content.markdown img {
-  max-width: 100%;
+.msg-content:not(.markdown) a:hover,
+.msg-content:not(.markdown) a:focus-visible,
+.file-link:hover,
+.file-link:focus-visible {
+  text-decoration-color: currentColor;
 }
 .msg-content.markdown .transcript-image.pending {
   min-width: 1px;
@@ -768,17 +943,198 @@
 .msg-content.markdown .transcript-image.unavailable {
   color: var(--color-text-muted);
 }
-.msg-content.markdown .footnote {
-  margin: 0.45em 0;
-  color: var(--color-text-muted);
-  font-size: var(--font-size-sm);
-}
 .msg-content.markdown .footnote-label {
   margin-right: 6px;
   color: var(--color-text-secondary);
 }
 
-/* live streaming bubble: a blinking caret after the latest text */
+.msg-content.markdown .citation {
+  display: inline;
+  vertical-align: baseline;
+  font-size: inherit;
+  line-height: 0;
+}
+.msg-content.markdown .citation-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 1.55em;
+  min-height: 1.55em;
+  margin: 0 0.15em;
+  padding: 0 0.35em;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-inline);
+  background: var(--color-bg-subtle);
+  color: var(--color-text-secondary);
+  font-size: 0.75em;
+  font-weight: 500;
+  line-height: 1.4;
+  text-decoration: none;
+  vertical-align: 0.15em;
+}
+.msg-content.markdown :is(a, button).citation-link:hover {
+  color: var(--color-accent);
+}
+.msg-content.markdown .citation-link:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+.msg-content.markdown .citation-sources {
+  margin-top: 1.2em;
+  font-size: var(--font-size-sm);
+}
+.msg-content.markdown .citation-sources-heading {
+  display: flex;
+  align-items: center;
+  gap: var(--space-4);
+  width: fit-content;
+  min-height: 34px;
+  padding: var(--space-2) var(--space-5) var(--space-2) var(--space-4);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-pill);
+  background: var(--color-bg-surface);
+  color: var(--color-text-secondary);
+  font-weight: 500;
+  line-height: 1.4;
+  list-style: none;
+  cursor: pointer;
+}
+.msg-content.markdown .citation-sources-heading::-webkit-details-marker {
+  display: none;
+}
+.msg-content.markdown .citation-sources-heading:hover {
+  background: var(--color-bg-subtle);
+  color: var(--color-text-primary);
+}
+.msg-content.markdown .citation-sources[open] > .citation-sources-heading {
+  margin-bottom: var(--space-5);
+}
+.msg-content.markdown .citation-sources-heading:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 3px;
+}
+.msg-content.markdown .citation-sources-count {
+  min-width: 18px;
+  padding: var(--space-1) var(--space-2);
+  border-radius: var(--radius-inline);
+  background: var(--color-bg-subtle);
+  color: var(--color-text-muted);
+  font-size: var(--font-size-caption);
+  font-weight: 400;
+  text-align: center;
+}
+.msg-content.markdown .citation-sources-chevron {
+  display: flex;
+  color: var(--color-text-muted);
+}
+.msg-content.markdown .citation-sources[open] .citation-sources-chevron {
+  transform: rotate(180deg);
+}
+.msg-content.markdown .citation-source-previews {
+  display: flex;
+  padding-right: var(--space-1);
+}
+.msg-content.markdown .citation-source-glyph {
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-inline);
+  background: var(--color-bg-subtle);
+}
+.msg-content.markdown .citation-source-glyph svg {
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+.msg-content.markdown .citation-source-previews .citation-source-glyph {
+  width: 23px;
+  height: 23px;
+  border: 2px solid var(--color-border);
+  border-radius: 50%;
+}
+.msg-content.markdown .citation-source-previews .citation-source-glyph + .citation-source-glyph {
+  margin-left: calc(-1 * var(--space-4));
+}
+.msg-content.markdown .citation-source-previews svg {
+  width: 13px;
+  height: 13px;
+}
+.msg-content.markdown ol.citation-source-list {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 220px), 1fr));
+  gap: var(--space-4);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.msg-content.markdown li.citation-source {
+  position: relative;
+  display: grid;
+  grid-template-columns: 28px minmax(0, 1fr) auto;
+  align-items: start;
+  gap: var(--space-4);
+  margin: 0;
+  padding: var(--space-5);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-surface);
+  background: var(--color-bg-surface);
+}
+.msg-content.markdown .citation-source-number {
+  min-width: 14px;
+  color: var(--color-text-muted);
+  font-size: var(--font-size-caption);
+  line-height: 1.7;
+  text-align: center;
+}
+.msg-content.markdown .citation-source-content {
+  min-width: 0;
+  color: var(--color-text-muted);
+  overflow-wrap: anywhere;
+}
+.msg-content.markdown .citation-source-origin {
+  margin-bottom: var(--space-2);
+  font-size: var(--font-size-caption);
+  line-height: 1.5;
+}
+.msg-content.markdown .citation-source-copy {
+  font-size: var(--font-size-xs);
+  line-height: 1.5;
+}
+.msg-content.markdown .citation-source-copy :is(a, button.file-link) {
+  position: relative;
+  z-index: 1;
+}
+.msg-content.markdown .citation-source-copy > p:first-child > :is(a, button.file-link):first-child {
+  position: static;
+  z-index: auto;
+  display: block;
+  width: fit-content;
+  margin-bottom: var(--space-2);
+  color: var(--color-text-primary);
+  font-size: var(--font-size-sm);
+  font-weight: 600;
+  text-decoration: none;
+}
+.msg-content.markdown .citation-source-copy > p:first-child > :is(a, button.file-link):first-child::after {
+  position: absolute;
+  inset: 0;
+  border-radius: var(--radius-pill);
+  content: "";
+}
+.msg-content.markdown .citation-source:has(:focus-visible) {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+.msg-content.markdown .citation-source-copy > p:first-child > :is(a, button.file-link):first-child:hover {
+  color: var(--color-accent);
+  text-decoration: underline;
+}
+.msg-content.markdown .citation-source-copy > :first-child {
+  margin-top: 0;
+}
+.msg-content.markdown .citation-source-copy > :last-child {
+  margin-bottom: 0;
+}
+
 .msg.streaming .msg-content::after {
   content: "▍";
   margin-left: 2px;
@@ -794,13 +1150,13 @@
 
 
 .inline-code {
-  border-radius: var(--radius-xs);
-  background: var(--color-bg-subtle);
-  color: inherit;
-  border: 1px solid var(--color-border-subtle);
+  border-radius: var(--radius-inline);
+  background: var(--color-bg-content);
+  color: var(--color-text-inline-code);
+  box-decoration-break: clone;
   padding: 0.08em 0.34em;
   font-size: 0.92em;
-  overflow-wrap: anywhere;
+  overflow-wrap: var(--markdown-inline-code-wrap, anywhere);
 }
 
 /* A clickable file reference in transcript text. It is a <button> (the
@@ -814,30 +1170,105 @@
   border: none;
   background: none;
   font: inherit;
+  font-family: var(--font-family-mono);
+  font-size: 0.92em;
   text-align: left;
-  color: var(--color-accent);
   cursor: pointer;
   vertical-align: baseline;
 }
-.file-link:hover,
-.file-link:focus-visible {
-  text-decoration: underline;
-  text-underline-offset: 2px;
-}
 .file-link .inline-code {
+  font-size: inherit;
   color: var(--color-accent);
-  border-color: var(--color-accent);
   text-decoration: none;
 }
 .file-link:hover .inline-code,
 .file-link:focus-visible .inline-code {
   background: var(--color-accent);
-  color: var(--bg, var(--color-on-accent));
+  color: var(--color-on-accent);
 }
 
-/* One provider response: its thought fold, its prose, and its tool rows, in
-   the order the model produced them. The same grid and gap as the stream, so
-   a response's parts space exactly as separate stream children would. */
+/* A fenced `openseek-file` reference. The same markup is usable as a button
+   in the live transcript and as a static div in exported visualizations. */
+.msg-content.markdown .chat-artifact-context {
+  margin: 0.35em 0 0.8em;
+  padding: 5px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-surface, 9px);
+  background: var(--color-bg-surface);
+  color: var(--color-text-primary);
+  font: inherit;
+  cursor: pointer;
+}
+.msg-content.markdown .chat-artifact-context:hover,
+.msg-content.markdown .chat-artifact-context:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 2px;
+}
+.workspace-file-card {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: min(100%, 520px);
+  min-width: 0;
+  margin: 0.65em 0;
+  padding: 7px 10px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-surface, 9px);
+  background: var(--color-bg-surface);
+  color: inherit;
+  text-align: left;
+  text-decoration: none;
+}
+.msg-content.markdown button.workspace-file-card {
+  font: inherit;
+  cursor: pointer;
+}
+.msg-content.markdown button.workspace-file-card:hover,
+.msg-content.markdown button.workspace-file-card:focus-visible {
+  background: var(--color-bg-subtle);
+  outline: none;
+}
+.workspace-file-glyph {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 auto;
+  width: 2em;
+  height: 2em;
+  color: var(--color-accent);
+}
+.workspace-file-glyph svg {
+  width: 100%;
+  height: 100%;
+}
+.workspace-file-glyph.spreadsheet { color: #18a058; }
+.workspace-file-glyph.document,
+.workspace-file-glyph.text { color: #4b82d9; }
+.workspace-file-glyph.presentation { color: #d97831; }
+.workspace-file-glyph.image { color: #8a68c7; }
+.workspace-file-glyph.pdf { color: #c34f5d; }
+.workspace-file-glyph.archive { color: #a17b26; }
+.workspace-file-glyph.code { color: #2c9a94; }
+.workspace-file-copy {
+  display: grid;
+  min-width: 0;
+  gap: 2px;
+}
+.workspace-file-name {
+  min-width: 0;
+  overflow: hidden;
+  color: var(--color-text-primary);
+  font-size: var(--font-size-md);
+  font-weight: 600;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.workspace-file-kind {
+  color: var(--color-text-secondary);
+  font-size: var(--font-size-sm);
+}
+
+/* Match the outer stream's spacing within a provider response. */
 .step {
   min-width: 0;
   display: grid;
@@ -845,12 +1276,6 @@
   gap: 20px;
 }
 
-/* One model step's work: a heading (or thought fold) carrying the ordinal
-   and commit instant, then every tool call on display as its own row. Flush
-   with the agent's prose, not indented: the work is the agent's, and an
-   indent under a user bubble would read as the user's. Only reasoning sits
-   behind a fold; a quiet guide line groups the call rows without turning
-   them into a card. */
 .activity-row {
   min-width: 0;
   display: grid;
@@ -905,17 +1330,22 @@
   text-overflow: ellipsis;
   white-space: nowrap;
 }
-.activity-text::before {
-  content: "▸ ";
+/* A real icon node keeps disclosure markers independent of caption text. */
+.transcript-disclosure {
+  --icon-size: var(--icon-md);
+  display: inline-flex;
+  flex: none;
+  align-self: center;
+  transition: transform var(--disclosure-duration) ease;
 }
-.activity[open] > .activity-summary .activity-text::before {
-  content: "▾ ";
+.activity[open] > .activity-summary > .transcript-disclosure,
+.summary-card[open] > .summary-card-label > .transcript-disclosure,
+.tool-call[open] > .tool-call-summary > .transcript-disclosure,
+.tool-result[open] > .tool-result-summary > .transcript-disclosure {
+  transform: rotate(90deg);
 }
 
-/* The model-step ordinal stays in the transcript's neutral hierarchy so step
-   status does not compete with selection, primary actions, or failures. Tabular
-   numerals in a fixed right-aligned column hold every `·` on the same x as the
-   count crosses #9 → #10. */
+/* Reserve a right-aligned ordinal slot so single- and double-digit steps align. */
 .activity-step {
   display: inline-block;
   min-width: 3ch;
@@ -925,41 +1355,19 @@
   transition: color 0.15s ease;
 }
 
-/* Hover and disclosure raise contrast without introducing another blue state. */
 .activity-summary:hover .activity-step,
 .activity[open] > .activity-summary .activity-step {
   color: var(--color-text-secondary);
 }
-.activity:has(> .activity-summary .activity-step) > .activity-body {
-  border-left-color: var(--color-border);
-}
-
-/* The step heading when the step went straight to tools: the same ordinal and
-   instant columns the thought fold's summary carries, on a plain line — there
-   is nothing to disclose, every call below is already on display. The hidden
-   marker reserves exactly the lead the summary's `▸ ` takes (same font, same
-   text), so `#N` and the instant line up in one column across both header
-   forms; the gap between them is the markup's real space, as in the summary. */
+/* Reserve the disclosure marker's width even when the step has no thought fold. */
 .activity-heading {
+  padding-left: calc(var(--icon-md) + 10px);
   color: var(--color-text-muted);
   font-size: var(--font-size-sm);
 }
-.activity-heading::before {
-  content: "▸ ";
-  visibility: hidden;
-}
 
-/* When the step committed, in the summary's second fixed column, right after
-   the ordinal — which a real space in the markup separates it from, not a
-   margin here, so the gap survives being copied or read aloud. No color of its
-   own: it inherits the summary's, so it is exactly as legible as the line it
-   belongs to and brightens with it on hover. Setting one would only have
-   restated the same token, or made the row's least important item its highest
-   contrast. Tabular numerals so the seconds digits do not shift against the
-   rows above and below — reading the gaps between steps is the whole point of
-   showing them. */
 .activity-time {
-  color: var(--color-text-faint);
+  color: var(--color-text-muted);
   font-size: var(--font-size-xs);
   font-variant-numeric: tabular-nums;
 }
@@ -971,8 +1379,6 @@
   border-left: 2px solid var(--color-border);
 }
 
-/* compaction checkpoint between turns: a quiet labeled fold with the
-   summary prose behind it */
 .summary-card-label {
   cursor: pointer;
   list-style: none;
@@ -995,12 +1401,6 @@
   display: inline-flex;
   align-items: center;
 }
-.summary-card-text::after {
-  content: " ▸";
-}
-.summary-card[open] > .summary-card-label .summary-card-text::after {
-  content: " ▾";
-}
 .summary-card-body {
   padding: 10px 0 4px;
   font-size: var(--font-size-md);
@@ -1019,11 +1419,6 @@
   overflow-wrap: anywhere;
 }
 
-/* A step's tool exchanges, always on display: one row per request and result,
-   with every request in a proven parallel burst preceding its result rows.
-   They hang behind
-   the same quiet guide line an expanded fold used to draw, so the step still
-   reads as one block under its heading or thought fold. */
 .activity-work {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
@@ -1051,10 +1446,61 @@
   color: var(--color-text-muted);
   font-size: var(--font-size-sm);
 }
+.tool-caption-icon {
+  display: inline-flex;
+  vertical-align: -0.15em;
+  --icon-size: var(--icon-md);
+}
+.tool-caption-icon > .codicon,
+.minimal-tool-icon > .codicon {
+  font-size: var(--icon-size, var(--icon-md));
+}
+.tool-caption-icon > svg {
+  width: var(--icon-size);
+  height: var(--icon-size);
+}
 .tool-flow {
-  flex: 0 0 1em;
-  color: var(--color-text-faint);
-  text-align: center;
+  --icon-size: var(--icon-md);
+  display: inline-flex;
+  align-self: center;
+  justify-content: center;
+  flex: 0 0 var(--icon-md);
+  color: var(--color-text-muted);
+}
+/* Keep status at the far right, after the disclosure icon.
+   The arrow stays beside the caption while the auto margin separates status. */
+.tool-status {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  align-self: center;
+  flex: 0 0 16px;
+  width: 16px;
+  height: 16px;
+  margin-left: auto;
+  order: 1;
+}
+.tool-status.failed {
+  color: var(--color-danger);
+}
+.tool-status-spinner {
+  box-sizing: border-box;
+  width: 12px;
+  height: 12px;
+  border: 1.5px solid currentColor;
+  border-right-color: transparent;
+  border-radius: 50%;
+  animation: tool-status-spin 0.8s linear infinite;
+}
+@keyframes tool-status-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .tool-status-spinner {
+    animation: none;
+  }
 }
 .tool-call-summary:hover,
 .tool-result-summary:hover {
@@ -1093,18 +1539,6 @@
   min-width: 0;
   overflow-wrap: anywhere;
 }
-/* The trailing marker belongs to rows that own a fold; `.tool-call-label`
-   rows have nothing to disclose and stay bare. It is the summary's own last
-   flex item rather than part of the text span, so a truncated brief cannot
-   ellipsize it away. */
-.tool-call-summary::after,
-.tool-result-summary::after {
-  content: "▸";
-}
-.tool-call[open] > .tool-call-summary::after,
-.tool-result[open] > .tool-result-summary::after {
-  content: "▾";
-}
 .tool-call-label.error,
 .tool-call.error > .tool-call-summary,
 .tool-result-label.error,
@@ -1118,25 +1552,18 @@
   color: var(--color-danger);
   font-size: var(--font-size-xs);
 }
-/* An mbtx build failure reads amber, not the error red: the fix lives in the
-   source, and its BRIEF already carries the literal stage words ("build
-   failed", "build timeout"), so the row appends no marker — appending one
-   repeated the brief verbatim. Runtime failures keep the red row plus the
-   "runtime error" marker, which does add a word the brief lacks. */
+/* Build failures read amber; runtime failures keep the error color.
+   The brief names the phase, while the status icon conveys the outcome. */
 .tool-call-label.error.stage-build,
 .tool-call.error.stage-build > .tool-call-summary,
 .tool-result-label.error.stage-build,
 .tool-result.error.stage-build > .tool-result-summary {
   color: var(--color-warning);
 }
-/* The result row's own "build error" word (its label shows no brief). */
 .tool-call-failed.tool-stage-build {
   color: var(--color-warning);
 }
 
-/* Arguments and output grow the page instead of scrolling in place: the
-   transcript stays the only scroll area, so the wheel is never trapped by a
-   nested scrollbar. Long result dumps are clamped in the renderer. */
 .tool-call-section + .tool-call-section {
   margin-top: 8px;
 }
@@ -1148,20 +1575,13 @@
   letter-spacing: 0.08em;
   text-transform: uppercase;
 }
-/* The way out of a sub-run's tool card and into the child's own transcript.
-   This card holds the subagent's REPORT; the work behind it is a whole
-   transcript of its own, and until this link that transcript was reachable
-   only by matching an `sr-N` against a sidebar row by eye. Accent-soft rather
-   than a filled button: it is a way to go deeper, not the card's primary
-   action, and it sits above quoted output that must stay the loudest thing
-   in the card. */
 .subrun-chip {
   display: inline-flex;
   align-items: center;
   gap: 6px;
   margin: 2px 0 4px;
   padding: 3px 9px;
-  border: 1px solid var(--color-accent-border);
+  border: 1px solid var(--color-border);
   border-radius: var(--radius-pill);
   background: var(--color-accent-soft);
   color: var(--color-accent);
@@ -1172,16 +1592,15 @@
 .subrun-chip:hover {
   background: var(--color-accent);
   color: var(--color-on-accent);
-  border-color: var(--color-accent);
 }
 
 .tool-call pre,
 .tool-result pre {
   margin: 6px 0 8px;
   padding: 10px 12px;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-surface);
   background: var(--color-bg-subtle);
-  color: var(--color-code);
+  color: var(--color-text-primary);
   font-size: var(--font-size-sm);
   line-height: var(--line-height-relaxed);
   white-space: pre-wrap;
@@ -1225,7 +1644,7 @@
   color: var(--color-text-secondary);
 }
 .tool-call-tab-input:checked + .tool-call-tab-label {
-  border-bottom-color: var(--color-accent);
+  border-bottom-color: var(--color-border);
   color: var(--color-text-primary);
 }
 .tool-call-tab-panels {
@@ -1257,9 +1676,9 @@
 .tool-call-arguments-friendly {
   margin: 6px 0 8px;
   padding: 10px 12px;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-surface);
   background: var(--color-bg-subtle);
-  color: var(--color-code);
+  color: var(--color-text-primary);
   font-size: var(--font-size-sm);
   line-height: var(--line-height-relaxed);
 }
@@ -1308,11 +1727,7 @@
   padding-left: 10px;
   border-left: 2px solid var(--color-border);
 }
-/* ---------- custom tool cards ----------
-   One tool's arguments rendered in the shape a reader wants — an `mbtx`
-   call as its program, an `edit` as the change it describes — instead of the
-   escaped JSON the generic path shows. A chip row carries arguments the card
-   does not dramatize; the shared tab set carries the exact payload. */
+/* ---------- custom tool cards ---------- */
 .tool-card-meta {
   display: flex;
   flex-wrap: wrap;
@@ -1322,7 +1737,7 @@
 .tool-card-chip {
   padding: 0 6px;
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-inline);
   color: var(--color-text-muted);
   font-size: var(--font-size-xs);
   overflow-wrap: anywhere;
@@ -1338,11 +1753,6 @@
   color: var(--color-text-secondary);
 }
 
-/* The `mbtx` program block needs no rule of its own: the shared
-   `.tool-call pre` already gives it the padding and background, and its
-   `pre-wrap` keeps the listing's indentation while wrapping the overflow — so
-   a long line grows the page rather than adding a nested scrollbar. Its
-   numbered lines are the shared `moonbit-line` gutter grid below. */
 
 /* Numbered MoonBit lines — a `read` result's protocol gutter and an `mbtx`
    program's generated one — keep the number muted while the source uses the
@@ -1368,13 +1778,11 @@
 .read-moonbit-code,
 .moonbit-code {
   min-width: 0;
-  color: var(--color-code);
+  color: var(--color-text-primary);
   font: inherit;
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
-/* The numbered renderer's elision row for a degenerate line count: no number
-   of its own, muted like the gutters whose sequence it interrupts. */
 .moonbit-skip {
   color: var(--color-text-muted);
 }
@@ -1392,7 +1800,7 @@
 .tool-diff {
   margin: 6px 0 8px;
   padding: 10px 12px;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-surface);
   background: var(--color-bg-subtle);
   font-size: var(--font-size-sm);
   line-height: var(--line-height-relaxed);
@@ -1408,8 +1816,6 @@
 .tool-diff .diff-ctx {
   color: var(--color-text-muted);
 }
-/* One edit of a batch: the anchoring chips sit with the diff they anchor,
-   with a quiet rule between entries so a long batch reads as a list. */
 .edit-entry + .edit-entry {
   margin-top: 10px;
   padding-top: 4px;
@@ -1420,11 +1826,7 @@
   font-size: var(--font-size-xs);
 }
 
-/* ---------- plan ----------
-   One checklist, rendered at three altitudes: a meter riding a folded run's
-   summary line, the full card inside an expanded `plan` call, and the
-   standing plan docked above the composer. The row and meter rules are shared
-   by all three so they cannot drift apart. */
+/* ---------- plan ---------- */
 .plan-steps {
   margin: 8px 0 0;
   padding: 0;
@@ -1439,11 +1841,12 @@
   margin: 3px 0;
 }
 .plan-step .step-icon {
+  --icon-size: var(--icon-md);
+  display: inline-flex;
+  align-self: center;
   flex: none;
-  width: 14px;
+  width: var(--icon-md);
   color: var(--color-text-muted);
-  font-size: var(--font-size-sm);
-  text-align: center;
 }
 .plan-step.completed .step-icon {
   color: var(--color-success);
@@ -1457,7 +1860,7 @@
   flex: none;
   padding: 0 5px;
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-inline);
   color: var(--color-text-muted);
   font-size: var(--font-size-xs);
 }
@@ -1478,9 +1881,6 @@
 .plan-step.in_progress .step-title {
   font-weight: 600;
 }
-/* The meter: the completed run, then one step's worth of lighter fill for the
-   step in progress — the only thing a per-step ribbon showed that a plain bar
-   does not. Fixed width, so a twenty-step plan does not stretch it. */
 .plan-progress {
   display: flex;
   align-items: center;
@@ -1527,4 +1927,297 @@
   color: var(--color-text-muted);
   font-size: var(--font-size-sm);
   font-style: italic;
+}
+
+/* Minimal mode: neutral activity descriptions, with native disclosures for
+   keyboard access and browser-owned expansion state. Tool bodies contain only
+   captions, edit previews and collapsible images; parameters and text output
+   never enter this subtree. */
+/* The outer grid already separates each message group from the next user. */
+.minimal-messages + .msg.user {
+  margin-top: 0;
+}
+.minimal-context-summary {
+  margin: 0;
+  min-width: 0;
+}
+.minimal-tools {
+  margin: 0;
+  min-width: 0;
+}
+/* The outer stream separates users from message groups by 20px. Everything
+   inside a message group uses this spacing, before and after completion. */
+.minimal-rows,
+.minimal-call-list {
+  --minimal-row-gap: 12px;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--minimal-row-gap);
+}
+.minimal-activity-summary,
+.minimal-call,
+.minimal-note {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
+  line-height: 1.6;
+}
+.minimal-activity-summary {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  list-style: none;
+  cursor: pointer;
+  min-width: 0;
+}
+/* Keep every summary on one line without shrinking its chevron. The complete
+   text remains available through the label's native title and expanded body. */
+.minimal-summary-text {
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.minimal-activity-summary:hover {
+  color: var(--color-text-primary);
+}
+.minimal-activity-summary:focus-visible {
+  outline: 2px solid var(--color-accent);
+  outline-offset: 4px;
+  border-radius: var(--radius-control);
+}
+.minimal-call-list,
+.minimal-process-body {
+  margin-top: var(--minimal-row-gap);
+}
+.minimal-tool-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: 0 0 var(--icon-size, var(--icon-md));
+  width: var(--icon-size, var(--icon-md));
+  height: var(--icon-size, var(--icon-md));
+}
+.minimal-tool-icon > svg {
+  width: var(--icon-size, var(--icon-md));
+  height: var(--icon-size, var(--icon-md));
+}
+:is(.minimal-tools, .minimal-image-call) > .minimal-activity-summary {
+  --icon-size: var(--icon-lg);
+}
+.minimal-call,
+.minimal-note {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.minimal-runtime-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+}
+.minimal-runtime-note > .minimal-note-text {
+  flex: 1;
+  min-width: 0;
+}
+/* Align the icon to the first text line, not the full wrapped notice. */
+.minimal-runtime-note > .minimal-tool-icon {
+  height: 1lh;
+}
+.minimal-tool-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex: 0 0 auto;
+  white-space: nowrap;
+}
+.minimal-tool-status > .tool-status {
+  margin-left: 0;
+  order: 0;
+}
+.minimal-activity-summary > .minimal-tool-status {
+  margin-left: auto;
+}
+/* Every call keeps its status on the right, independently of caption length.
+   Explicit grid placement also keeps detail mode's icon order from moving the
+   status below an edit preview. */
+.minimal-call {
+  display: grid;
+  grid-template-columns: 14px minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: 8px;
+  row-gap: var(--minimal-row-gap);
+  min-width: 0;
+}
+.minimal-call > .tool-status,
+.minimal-call > .minimal-tool-status {
+  grid-column: 3;
+  grid-row: 1;
+  order: 0;
+}
+.minimal-call-caption {
+  grid-column: 2;
+  grid-row: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.minimal-call > .minimal-image-call {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+.minimal-image-body {
+  margin-top: var(--minimal-row-gap);
+  padding-left: 22px;
+}
+.minimal-image-body > .user-images {
+  margin-top: 0;
+}
+.minimal-image-body > .user-images + .user-images {
+  margin-top: 8px;
+}
+.minimal-note.transcript-error-message {
+  color: var(--color-danger);
+}
+
+.minimal-activity-summary::-webkit-details-marker {
+  display: none;
+}
+.minimal-activity-summary::marker {
+  content: "";
+}
+.minimal-chevron {
+  display: inline-flex;
+  align-self: center;
+  flex: 0 0 14px;
+  width: 14px;
+  height: 14px;
+  transform: rotate(-90deg);
+}
+:is(.minimal-tools, .minimal-image-call) > .minimal-activity-summary > .minimal-chevron {
+  transition: transform var(--disclosure-duration) ease;
+}
+.minimal-chevron svg {
+  width: 14px;
+  height: 14px;
+}
+.minimal-tools[open] > .minimal-activity-summary > .minimal-chevron,
+.minimal-image-call[open] > .minimal-activity-summary > .minimal-chevron,
+.minimal-context-summary[open] > .minimal-activity-summary > .minimal-chevron {
+  transform: rotate(0deg);
+}
+
+/* The browser owns each disclosure's state; only its content box animates. */
+:where(.activity, .tool-call, .tool-result, .minimal-tools, .minimal-image-call) {
+  interpolate-size: allow-keywords;
+}
+:where(.activity, .tool-call, .tool-result, .minimal-tools, .minimal-image-call)::details-content {
+  block-size: 0;
+  overflow: clip;
+  opacity: 0;
+  transition: block-size var(--disclosure-duration) ease,
+    opacity var(--disclosure-duration) ease,
+    content-visibility var(--disclosure-duration) allow-discrete;
+}
+:where(.activity, .tool-call, .tool-result, .minimal-tools, .minimal-image-call)[open]::details-content {
+  block-size: auto;
+  opacity: 1;
+}
+@media (prefers-reduced-motion: reduce) {
+  :where(.activity, .tool-call, .tool-result, .minimal-tools, .minimal-image-call)::details-content,
+  .transcript-disclosure,
+  .minimal-chevron {
+    transition: none;
+  }
+}
+
+.user-images {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 8px;
+}
+.user-image {
+  max-width: min(100%, 320px);
+  max-height: 240px;
+  object-fit: contain;
+  border-radius: var(--radius-surface);
+}
+
+.user-shell-command {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+.user-shell-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.user-shell-line {
+  font-family: var(--font-family-mono);
+  font-weight: 600;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.user-shell-status {
+  color: var(--color-danger);
+  font-size: var(--font-size-sm);
+}
+
+.user-shell-output {
+  margin: 0;
+  max-height: 320px;
+  overflow: auto;
+  padding: 8px 10px;
+  border-radius: var(--radius-surface);
+  background: color-mix(in srgb, var(--color-bg-canvas) 70%, transparent);
+  font: var(--font-size-sm) / 1.5 var(--font-family-mono);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.user-shell-note {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-sm);
+}
+
+.message-fork:disabled { cursor: default; opacity: 0.5; }
+.message-fork-spinner { display: inline-flex; animation: message-fork-spin 1s linear infinite; }
+@keyframes message-fork-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .message-fork-spinner { animation: none; }
+}
+
+/* Inline editing shares the composer surface, input, attachments, and action
+   buttons. Only its placement inside a transcript row is specific here. */
+.message-editor {
+  box-sizing: border-box;
+}
+.message-edit-input {
+  box-sizing: border-box;
+}
+.message-edit-actions {
+  display: flex;
+  justify-content: flex-end;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+.message-edit-attachments:empty {
+  display: none;
+}
+.message-edit-attachments {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  padding: 0 6px;
+}
+.message-edit-attachments .mention-chip {
+  max-width: 100%;
+  padding: 2px 8px;
 }

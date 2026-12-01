@@ -1,9 +1,10 @@
 # Plan v3: parallel worker subagents with worktree isolation ("subtask")
 
-> Status (2026-09-06): the model-facing `subtask` tool described here was
-> removed; the worker kind (`agent_worker`), the worktree/capture/integrate
-> machinery (`agent_subtask`), and the sandboxes live on under
-> `agent_workflow`'s worker runner (`worker`, `slices`, `integrate_slice`).
+> Status (2026-09-12): the model-facing `subtask` tool and the unused
+> `agent_workflow` adapter have been removed. The worker kind (`agent_worker`),
+> worktree/capture/integrate primitives (`agent_subtask`), and sandboxes remain,
+> but no product entry point currently provisions worker slices. The bundled
+> agent workflows use `moonbitlang/workflow/hosted` for read-only children.
 
 Date: 2026-07-31. Status: revised after subal xhigh round-2 (subal-round2.log,
 NO-GO with 3 blockers + majors — all adopted below). v2: subtask-plan-v2.md.
@@ -57,7 +58,7 @@ reaches the profile). Ship first, alone.
    - workspace_root must equal the selected worktree's toplevel. Main and
      linked worktrees are both supported integration targets.
 2. Enumerate `git worktree list --porcelain` → every worktree root.
-3. Reserve FIRST: worker slot (semaphore 4) + SubrunBudget slot; every later
+3. Reserve FIRST: worker slot (semaphore 4); every later
    failure path rolls back provisioned state explicitly (postcondition
    inspection: branch? dir? admin entry? registry entry?) before the error
    result.
@@ -204,8 +205,8 @@ subrun tools); substantial worker system prompt (.mbt.md + dev_build; "do
 not run git commit/worktree — the harness commits; permission errors on
 those are expected"); report v1 {status, summary, verification}; child
 session persistence; viz gate + tests; TUI unchanged; about-text fix;
-budget (SubrunBudget shared backstop + 4-slot semaphore, 45 min, 300
-steps since 2026-08-04); prompt guidance incl. warning-sweep recipe (partitions =
+budget (4-slot semaphore, 45 min, 300 steps since 2026-08-04; the per-turn
+SubrunBudget backstop was removed in #1464); prompt guidance incl. warning-sweep recipe (partitions =
 allowed_paths; integrate one at a time re-checking after each); dogfood
 eval with negative controls (seeded out-of-scope worker must yield a
 scope-violation error; final verdict from the checker).

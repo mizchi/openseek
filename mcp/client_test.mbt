@@ -16,7 +16,6 @@ impl @jsonrpc.Transport for FakeTransport with fn send(self, message) {
 ///|
 impl @jsonrpc.Transport for FakeTransport with fn recv(self) {
   Some(self.inbound.get()) catch {
-    error if @async.is_being_cancelled() => raise error
     _ => None
   }
 }
@@ -36,7 +35,7 @@ fn new_transport() -> FakeTransport {
 fn id_of(request : Json) -> Json {
   match request {
     { "id": id, .. } => id
-    _ => Json::null()
+    _ => null
   }
 }
 
@@ -56,7 +55,7 @@ fn success(request : Json, result : Json) -> Json {
 
 ///|
 /// A JSON-RPC error reply echoing the request's id.
-fn failure(request : Json, code : Int, message : String) -> Json {
+fn failure(request : Json, code : Int32, message : String) -> Json {
   {
     "jsonrpc": "2.0",
     "id": id_of(request),
@@ -70,6 +69,19 @@ fn stock_initialize_result() -> Json {
   {
     "protocolVersion": "2025-11-25",
     "serverInfo": { "name": "fake", "version": "1.0" },
+  }
+}
+
+///|
+/// A responder that answers exactly one method with `respond`'s reply and
+/// ignores every other message (notifications, other methods).
+fn answers(method_ : String, respond : (Json) -> Json) -> (Json) -> Json? {
+  fn(request : Json) -> Json? {
+    if method_of(request) == method_ {
+      Some(respond(request))
+    } else {
+      None
+    }
   }
 }
 
@@ -88,45 +100,26 @@ fn stock_reply(tools_result : Json, call_result : Json) -> (Json) -> Json? {
 }
 
 ///|
-fn[X] spawn_client(group : @async.TaskGroup[X], rpc : @jsonrpc.Client) -> Unit {
-  group.spawn_bg(no_wait=true, allow_failure=true, () => rpc.run_message_pump())
-  group.spawn_bg(no_wait=true, allow_failure=true, () => rpc.run_writer())
-}
-
-///|
-async fn serve_loop(transport : FakeTransport, reply : (Json) -> Json?) -> Unit {
-  for ;; {
-    let request = transport.outbound.get()
-    if reply(request) is Some(response) {
-      transport.inbound.put(response)
-    }
-  }
-}
-
-///|
-fn[X] spawn_server(
-  group : @async.TaskGroup[X],
-  transport : FakeTransport,
-  reply : (Json) -> Json?,
-) -> Unit {
-  group.spawn_bg(no_wait=true, allow_failure=true, () => {
-    serve_loop(transport, reply)
-  })
-}
-
-///|
 /// An MCP client wired to a fake server that answers with `reply`: the queue
 /// transport, the jsonrpc client with its message pump, and the server loop,
 /// all spawned on `group`.
-fn[X] fake_client(
-  group : @async.TaskGroup[X],
+fn fake_client(
+  group : @async.TaskGroup,
   reply : (Json) -> Json?,
 ) -> @mcp.McpClient {
   let transport = new_transport()
   let rpc = @jsonrpc.Client(transport)
-  spawn_client(group, rpc)
-  spawn_server(group, transport, reply)
-  @mcp.McpClient(rpc)
+  group.spawn_bg(no_wait=true, allow_failure=true, () => rpc.run_message_pump())
+  group.spawn_bg(no_wait=true, allow_failure=true, () => rpc.run_writer())
+  group.spawn_bg(no_wait=true, allow_failure=true, () => {
+    for ;; {
+      let request = transport.outbound.get()
+      if reply(request) is Some(response) {
+        transport.inbound.put(response)
+      }
+    }
+  })
+  McpClient(rpc)
 }
 
 ///|
@@ -138,26 +131,20 @@ async test "initialize completes the handshake and returns server identity" {
     )
     let init = client.initialize(client_name="openseek", client_version="0.1")
     assert_eq(init.protocol_version, "2025-11-25")
-    assert_eq(init.server_name, "fake")
-    assert_eq(init.server_version, "1.0")
+    assert_eq(init.server_name, Some("fake"))
+    assert_eq(init.server_version, Some("1.0"))
   })
 }
 
 ///|
 async test "initialize accepts a supported older protocol version" {
   @async.with_task_group(group => {
-    let reply = fn(request : Json) -> Json? {
-      match method_of(request) {
-        "initialize" =>
-          Some(
-            success(request, {
-              "protocolVersion": "2024-11-05",
-              "serverInfo": { "name": "old", "version": "0.1" },
-            }),
-          )
-        _ => None
-      }
-    }
+    let reply = answers("initialize", request => {
+      success(request, {
+        "protocolVersion": "2024-11-05",
+        "serverInfo": { "name": "old", "version": "0.1" },
+      })
+    })
     let client = fake_client(group, reply)
     let init = client.initialize(client_name="openseek", client_version="0.1")
     assert_eq(init.protocol_version, "2024-11-05")
@@ -167,25 +154,18 @@ async test "initialize accepts a supported older protocol version" {
 ///|
 async test "initialize rejects an unsupported negotiated protocol version" {
   @async.with_task_group(group => {
-    let reply = fn(request : Json) -> Json? {
-      match method_of(request) {
-        "initialize" =>
-          Some(
-            success(request, {
-              "protocolVersion": "1999-01-01",
-              "serverInfo": { "name": "future", "version": "9.9" },
-            }),
-          )
-        _ => None
-      }
-    }
+    let reply = answers("initialize", request => {
+      success(request, {
+        "protocolVersion": "1999-01-01",
+        "serverInfo": { "name": "future", "version": "9.9" },
+      })
+    })
     let client = fake_client(group, reply)
     let outcome = try {
       client.initialize(client_name="openseek", client_version="0.1") |> ignore
       "no error raised"
     } catch {
       @mcp.Protocol(_) => "protocol"
-      error if @async.is_being_cancelled() => raise error
       _ => "other error"
     }
     assert_eq(outcome, "protocol")
@@ -229,25 +209,15 @@ async test "list_tools returns tools with pass-through schemas" {
 ///|
 async test "list_tools follows nextCursor pagination" {
   @async.with_task_group(group => {
-    let calls : Ref[Int] = { val: 0, }
-    let reply = fn(request : Json) -> Json? {
-      match method_of(request) {
-        "tools/list" => {
-          calls.val += 1
-          if calls.val == 1 {
-            Some(
-              success(request, {
-                "tools": [{ "name": "a" }],
-                "nextCursor": "page-2",
-              }),
-            )
-          } else {
-            Some(success(request, { "tools": [{ "name": "b" }] }))
-          }
-        }
-        _ => None
+    let mut calls : Int32 = 0
+    let reply = answers("tools/list", request => {
+      calls += 1
+      if calls == 1 {
+        success(request, { "tools": [{ "name": "a" }], "nextCursor": "page-2" })
+      } else {
+        success(request, { "tools": [{ "name": "b" }] })
       }
-    }
+    })
     let client = fake_client(group, reply)
     let tools = client.list_tools()
     assert_eq(tools.length(), 2)
@@ -290,19 +260,15 @@ async test "call_tool surfaces a tool-level error as is_error" {
 ///|
 async test "call_tool raises on a JSON-RPC error reply" {
   @async.with_task_group(group => {
-    let reply = fn(request : Json) -> Json? {
-      match method_of(request) {
-        "tools/call" => Some(failure(request, -32602, "unknown tool"))
-        _ => None
-      }
-    }
+    let reply = answers("tools/call", request => {
+      failure(request, -32602, "unknown tool")
+    })
     let client = fake_client(group, reply)
     let outcome = try {
       client.call_tool(name="ghost", arguments=Json::empty_object()) |> ignore
       "no error raised"
     } catch {
       @jsonrpc.Failed(code~, message~, data=_) => "failed \{code} \{message}"
-      error if @async.is_being_cancelled() => raise error
       _ => "other error"
     }
     assert_eq(outcome, "failed -32602 unknown tool")
@@ -312,19 +278,15 @@ async test "call_tool raises on a JSON-RPC error reply" {
 ///|
 async test "list_tools raises Protocol on a malformed result" {
   @async.with_task_group(group => {
-    let reply = fn(request : Json) -> Json? {
-      match method_of(request) {
-        "tools/list" => Some(success(request, Json::empty_object()))
-        _ => None
-      }
-    }
+    let reply = answers("tools/list", request => {
+      success(request, Json::empty_object())
+    })
     let client = fake_client(group, reply)
     let outcome = try {
       client.list_tools() |> ignore
       "no error raised"
     } catch {
       @mcp.Protocol(_) => "protocol"
-      error if @async.is_being_cancelled() => raise error
       _ => "other error"
     }
     assert_eq(outcome, "protocol")

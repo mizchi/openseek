@@ -1,0 +1,1370 @@
+---
+import {
+  "moonbitlang/openseek_tools@0.4.2" @tools,
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/process",
+  "moonbitlang/core/env",
+  "moonbitlang/core/json",
+}
+---
+
+///|
+/// Run with mbtx(description="Simplify the project", filename="@builtin/simplify.mbtx", args=["--", "optional focus"]).
+/// Sweeps the repository's MoonBit packages for safe, obvious
+/// simplifications: explore scouts list candidates, one worker per chosen
+/// package makes the change in its own worktree, a fresh explore child
+/// reviews each change, and each accepted one is pushed and opened as its own
+/// pull request, never merged (docs/plans/simplify-swarm.md).
+const Usage : String =
+  #|usage: @builtin/simplify.mbtx [width] [--path DIR ...] [--scouts N] [--max-prs N]
+  #|                              [--rounds N] [--pr | --no-pr] [--] [FOCUS...]
+  #|
+  #|Sweeps this repository's MoonBit packages for safe, obvious
+  #|simplifications. Scouts list candidates, one worker per chosen package
+  #|makes the change in its own worktree, a fresh reviewer reads each change,
+  #|and each accepted change is pushed and opened as its own pull request.
+  #|Run at the repository root. Publishing fetches the base from origin and
+  #|requires gh authentication. Workers use isolated worktrees at that commit.
+  #|Needs an OpenSeek session that can start subagents.
+  #|
+  #|--path DIR (repeatable) sweeps only packages under DIR. --scouts N runs N
+  #|scouts (default and maximum 16). --max-prs N changes at most N packages
+  #|per round (default and maximum 16). --rounds N consumes the ranked queue
+  #|for up to N rounds (default 1, maximum 4), stopping when empty. A leading
+  #|number sets both --scouts and --max-prs. --pr publishes accepted changes
+  #|(the default). --no-pr keeps accepted changes on
+  #|their local branches and reads cached origin refs (HEAD in a local-only
+  #|repository). FOCUS, joined with spaces, is an emphasis for scouts and workers.
+
+///|
+const MaxScouts : Int32 = 16
+
+///|
+const MaxPrs : Int32 = 16
+
+///|
+/// The engine's per-script subagent limit. Reserve one review per worker.
+const StartQuota : Int32 = 128
+
+///|
+const ScoutSteps : Int32 = 80
+
+///|
+const ReviewSteps : Int32 = 60
+
+///|
+/// The engine's limit for a worktree name: `[a-z0-9][a-z0-9-]{0,39}`.
+const NameChars : Int32 = 40
+
+///|
+/// MoonBit guidance shared by scouts, workers and reviewers.
+const Guidance : String =
+  #|# Simplifying MoonBit safely
+  #|
+  #|Bar: a rewrite must be strictly simpler with identical behavior and
+  #|performance. "Different" is not "simpler". Leave code that is already
+  #|clear, and never trade an invariant for fewer lines.
+  #|
+  #|## Worth doing
+  #|- Patterns that bind what a check guarded: `guard parts is [name, value]`,
+  #|  `if xs is [.., last] && last.ok`, `argv is ["env", ..]`,
+  #|  `[..s.split("=")] is [key, _, ..]`, string patterns such as
+  #|  `s is [.. "prefix", .. rest]`. Only where the body then indexes the same
+  #|  container; a bare `xs.is_empty()` stays as it is.
+  #|- Range loops for C-style index loops with step +1 or -1 and no
+  #|  reassignment of the loop variable: `for i in 0..<n`, `for i, x in xs`.
+  #|  Descending forms bind the start and include the end: `n>=..m` is
+  #|  n, n-1, ..., m; `n>..m` is n-1, ..., m.
+  #|- Comprehensions for a fresh array filled by exactly one push loop:
+  #|  `[for x in xs => f(x)]`, `[for x in xs if p(x) => f(x)]`,
+  #|  `[for i, x in xs => g(i, x)]`. Two generators in one literal do not parse.
+  #|- Slices for prefixes and suffixes: `xs[:n]`, `s[i:]`.
+  #|- Container methods called directly: `xs.any(p)`, not `xs.iter().any(p)`;
+  #|  `xs.length()`, not `xs.iter().count()`.
+  #|- When a loop snapshots Map or Set keys just to remove matches, keep the
+  #|  survivors in place: `map.retain((k, _) => !drop(k))` or `set.retain(keep)`.
+  #|  Use a pure predicate independent of the changing collection. If callers
+  #|  need the original and a filtered copy, use `filter`. For a snapshot
+  #|  traversed only once, building a filtered Set adds a second hash table.
+  #|- `split_once`, `rev_split_once` and `strip_prefix` instead of index
+  #|  arithmetic around `find`.
+  #|- For literal prefix alternatives followed by slicing, an anchored pattern
+  #|  can bind the original suffix: `url =~ (re"^(?i:https?)://", after~)`.
+  #|  A capture such as `(re"/[^?#]*" as path)` can also replace a delimiter scan.
+  #|  Omit `(?i:...)` for a lowercase-only allowlist. Keep any nonempty-suffix
+  #|  guard (`!after.is_empty()`) and downstream URL validation.
+  #|  Check mixed case, an empty suffix and a scheme embedded later in the input.
+  #|- Interpolation `"\{a}/\{b}"` instead of `+` chains of strings, when the
+  #|  result fits on one line of about 100 columns. `moon fmt` never wraps a
+  #|  string literal, so leave a chain that splits a long string across lines.
+  #|- A functional `for` with state instead of the deprecated `loop`:
+  #|  `for v = view { match v { [x, .. rest] => continue rest
+  #|  [] => break } }`.
+  #|- Inlining a private function with exactly one caller whose body reads as
+  #|  well at the call site.
+  #|- Deleting dead code and exact-duplicate tests.
+  #|
+  #|## Do not
+  #|- add `mut`, widen visibility, merge a builder into its result type, or
+  #|  change a public signature: pkg.generated.mbti must not change;
+  #|- reorder side effects or change their timing;
+  #|- replace String subscripting with a pattern: indexing is by UTF-16 code
+  #|  unit, while a pattern binds a Char;
+  #|- replace an index that documents an upstream constant, or one guarded by
+  #|  a non-empty invariant (the pattern would add an impossible branch);
+  #|- convert multi-branch accumulators, real tokenizers, or prefix checks
+  #|  against shared named constants;
+  #|- turn a String stored in a long-lived structure into a StringView: a
+  #|  stored view pins its whole string. Own at storage, view in transit;
+  #|- collapse match arms that name variants into a wildcard or catch-all such
+  #|  as `Info(_)` or `_`: a variant added later would silently take that arm
+  #|  instead of failing to compile;
+  #|- touch generated files (generated_*.mbt, *.mbti) or vendored code, or add
+  #|  files.
+
+///|
+const VerifyChange : String =
+  #|## Verify
+  #|`moon check` and `moon test` for the package, then `moon fmt` with the
+  #|package path, and confirm pkg.generated.mbti is unchanged. `moon ide hover`
+  #|confirms a method resolves on the receiver's type before you call it.
+
+///|
+fn main {
+  let paths : Array[String] = []
+  let mut scouts = MaxScouts
+  let mut max_prs = MaxPrs
+  let mut rounds = 1
+  let mut publish = true
+  let words : Array[String] = []
+  let args = match @env.args()[1:] {
+    [n, .. rest] if !n.is_empty() && n.iter().all(c => c >= '0' && c <= '9') => {
+      scouts = count("width", n, MaxScouts)
+      max_prs = scouts
+      rest
+    }
+    args => args
+  }
+  for args = args {
+    match args {
+      [] => break
+      ["--help" | "-h", ..] => {
+        println(Usage)
+        return
+      }
+      ["--path", dir, .. rest] => {
+        paths.push(directory(dir))
+        continue rest
+      }
+      ["--scouts", value, .. rest] => {
+        scouts = count("--scouts", value, MaxScouts)
+        continue rest
+      }
+      ["--max-prs", value, .. rest] => {
+        max_prs = count("--max-prs", value, MaxPrs)
+        continue rest
+      }
+      ["--rounds", value, .. rest] => {
+        rounds = count("--rounds", value, 4)
+        continue rest
+      }
+      ["--pr" | "--no-pr" as mode, .. rest] => {
+        publish = mode == "--pr"
+        continue rest
+      }
+      ["--path" | "--scouts" | "--max-prs" | "--rounds" as flag] =>
+        fail("\{flag} needs a value\n\{Usage}")
+      ["--", .. rest] => {
+        words.append(rest.to_owned())
+        break
+      }
+      [word, .. rest] => {
+        words.push(word)
+        continue rest
+      }
+    }
+  }
+  let focus = words.join(" ").trim().to_owned()
+  // Preflight: everything that would stop the run is checked before any
+  // child starts, so a run that cannot finish spends no tokens.
+  let prefix = run("git", ["rev-parse", "--show-prefix"]).trim()
+  guard prefix.is_empty() else {
+    fail(
+      "run this from the repository root, not \{prefix}: workers' worktrees are made from the session's workspace, which must be the root",
+    )
+  }
+  let (base, head, target) = sweep_base(publish)
+  println("base=\{base} commit=\{head}")
+  let packages = inventory(paths, head)
+  guard packages is [_, ..] else {
+    fail("no MoonBit package with source files to sweep")
+  }
+  // Scout.
+  let groups = slices(packages, scouts)
+  let launches : Array[Launch] = []
+  let mut scouts_live : Array[String] = []
+  let slots : Slots = { total: MaxPrs, workers: MaxPrs, starts: 0, }
+  for index, group in groups {
+    for ;; {
+      if slots.total <= 0 && !scouts_live.is_empty() {
+        let ended = wait_any(scouts_live, slots)
+        scouts_live = scouts_live.filter(id => !ended.contains(id))
+        continue
+      }
+      let launch = start(
+        "explore",
+        scout_input(group, focus, head),
+        "simplify:scout-\{index + 1}",
+        ScoutSteps,
+      )
+      match launch {
+        Busy(_) if !scouts_live.is_empty() => slots.total = 0
+        _ => {
+          if launch is Running(id) {
+            slots.starts += 1
+            scouts_live.push(id)
+            slots.total -= 1
+          }
+          launches.push(launch)
+          break
+        }
+      }
+    }
+  }
+  while !scouts_live.is_empty() {
+    let ended = wait_any(scouts_live, slots)
+    scouts_live = scouts_live.filter(id => !ended.contains(id))
+  }
+  let failures : Array[String] = []
+  let mut tokens = 0
+  let found : Array[Candidate] = []
+  let mut reported = 0
+  for index, launch in launches {
+    let group = groups[index]
+    let name = "scout \{index + 1}"
+    let id = match launch {
+      Running(id) => id
+      Refused(why) | Busy(why) => {
+        println("\{name}: not started: \{why}")
+        failures.push("\{name} was not started")
+        continue
+      }
+    }
+    let end = finish(id)
+    tokens += end.tokens
+    guard end.report is Some(report) else {
+      println("\{name}: no report: \{end.outcome} (tokens=\{end.tokens})")
+      failures.push("\{name} did not report")
+      continue
+    }
+    reported += 1
+    let own = candidates(report, group)
+    println(
+      "\{name}: packages=\{group.length()} candidates=\{own.length()} tokens=\{end.tokens}",
+    )
+    found.append(own)
+  }
+  guard reported > 0 else {
+    fail("no scout reported: the sweep did not run (\{failures.join("; ")})")
+  }
+  let queue = rank_packages(packages, found)
+  let mut chosen = 0
+  let mut completed = 0
+  while completed < rounds && chosen < queue.length() {
+    let room = (StartQuota - slots.starts) / 2
+    if room == 0 {
+      break
+    }
+    let end = chosen + max_prs.min(room).min(queue.length() - chosen)
+    println("round=\{completed + 1} packages=\{end - chosen}")
+    tokens += run_round(
+      queue[chosen:end],
+      chosen,
+      focus,
+      head,
+      target,
+      slots,
+      failures,
+    )
+    for work in queue[chosen:end] {
+      report_package(work)
+    }
+    chosen = end
+    completed += 1
+    if !failures.is_empty() {
+      break
+    }
+  }
+  let stop = if !failures.is_empty() {
+    "incomplete"
+  } else if chosen == queue.length() {
+    "queue empty"
+  } else if StartQuota - slots.starts < 2 {
+    "subagent limit"
+  } else {
+    "round limit"
+  }
+  println(
+    "rounds=\{completed} remaining=\{queue.length() - chosen} stop=\{stop}",
+  )
+  // Reviewers may build a change in a worktree inside their scratch lab;
+  // the lab is gone once they end, and this drops the records left behind.
+  ignore(run_output("git", ["worktree", "prune"], timeout_ms=30000)) catch {
+    _ => ()
+  }
+  report(packages, queue[:chosen], failures, tokens)
+}
+
+///|
+async fn run_round(
+  works : ArrayView[Work],
+  offset : Int32,
+  focus : String,
+  head : String,
+  target : Target?,
+  slots : Slots,
+  failures : Array[String],
+) -> Int32 {
+  let mut tokens = 0
+  // Each selected package occupies one slot, first as a worker and then,
+  // if its change passes the gate, as a reviewer.
+  let live : Map[String, Role] = Map([])
+  let pending : Array[Role] = [
+    for index in works.length()>..0 => Worker(index)
+  ]
+  while !pending.is_empty() || !live.is_empty() {
+    while pending.last() is Some(role) {
+      if !live.is_empty() &&
+        (slots.total <= 0 || (role is Worker(_) && slots.workers <= 0)) {
+        break
+      }
+      let index = match role {
+        Worker(i) | Reviewer(i) => i
+      }
+      let work = works[index]
+      let launch = match role {
+        Worker(_) => start_worker(work, focus, head)
+        Reviewer(_) =>
+          start(
+            "explore",
+            review_input(work, work.change.unwrap()),
+            "simplify:review-\{offset + index + 1}",
+            ReviewSteps,
+          )
+      }
+      match launch {
+        Running(id) => {
+          slots.starts += 1
+          live[id] = role
+          slots.total -= 1
+          if role is Worker(_) {
+            slots.workers -= 1
+          }
+        }
+        Busy(_) if !live.is_empty() =>
+          // Capacity changed between the last wait and this start.
+          break
+        Refused(why) | Busy(why) =>
+          match role {
+            Worker(_) => {
+              work.worker = "not started: \{why}"
+              failures.push(
+                "the worker for \{shown(work.pkg.dir)} was not started",
+              )
+            }
+            Reviewer(_) => {
+              work.review = Unreviewed("not started: \{why}")
+              failures.push(
+                "the review of \{shown(work.pkg.dir)} was not started",
+              )
+            }
+          }
+      }
+      ignore(pending.pop())
+    }
+    if live.is_empty() {
+      break
+    }
+    for id in wait_any(live.keys().collect(), slots) {
+      guard live.get(id) is Some(role) else { continue }
+      let end = finish(id)
+      live.remove(id)
+      tokens += end.tokens
+      match role {
+        Worker(index) => {
+          let work = works[index]
+          if end.report is Some(report) {
+            if report is { "post_edit_check_timeouts": Number(count, ..), .. } &&
+              count > 0 {
+              work.validation.push(
+                "worker: automatic post-edit moon check timed out on \{count.to_int()} edit(s)",
+              )
+            }
+            work.validation.push(
+              "worker: \{validation_summary(text_field(report, "verification"))}",
+            )
+          } else {
+            failures.push(
+              "the worker for \{shown(work.pkg.dir)} did not report",
+            )
+          }
+          match gate(end, head) {
+            Err(why) => work.worker = why
+            Ok(change) => {
+              work.worker = "committed \{short(change.commit)}"
+              work.change = Some(change)
+              pending.push(Reviewer(index))
+            }
+          }
+        }
+        Reviewer(index) => {
+          let work = works[index]
+          work.review = match end.report {
+            Some(report) => {
+              let answer = text_field(report, "answer").replace_all(
+                old="\\n",
+                new="\n",
+              )
+              work.validation.push("reviewer: \{validation_summary(answer)}")
+              if report is { "unresolved": String(detail), .. } &&
+                !detail.is_blank() {
+                work.validation.push("reviewer unresolved: \{detail}")
+              }
+              verdict(report, answer)
+            }
+            None => {
+              failures.push(
+                "the review of \{shown(work.pkg.dir)} did not report",
+              )
+              Unreviewed("no report: \{end.outcome}")
+            }
+          }
+        }
+      }
+    }
+  }
+  // Publish each accepted change, or list its branch.
+  for work in works {
+    guard work.change is Some(change) && work.review is Accepted(reasoning) else {
+      continue
+    }
+    work.pr = match target {
+      None => "branch \{change.branch}"
+      Some(target) =>
+        match open_pr(work, change, reasoning, target) {
+          Ok(url) => {
+            // The change lives on origin now; the worker's local branch is
+            // only clutter in the repository.
+            ignore(
+              run_output(
+                "git",
+                ["branch", "-D", change.branch],
+                timeout_ms=30000,
+              ),
+            ) catch {
+              _ => ()
+            }
+            url
+          }
+          Err(why) => {
+            failures.push("\{shown(work.pkg.dir)}: \{why}")
+            why
+          }
+        }
+    }
+  }
+  tokens
+}
+
+///|
+async fn run_output(
+  program : String,
+  args : Array[String],
+  timeout_ms~ : Int32 = 30000,
+) -> @process.ProcessResult {
+  @async.with_timeout(timeout_ms, () => {
+    @process.run(program, args, stdin=Empty, stdout=Collect, stderr=Collect)
+  })
+}
+
+///|
+/// Run `program` and return its standard output, failing with its standard
+/// error when it exits nonzero.
+async fn run(program : String, args : Array[String]) -> String {
+  let output = run_output(program, args, timeout_ms=300000)
+  guard output.exit_code == 0 else {
+    fail(
+      "\{program} \{args.join(" ")} failed (exit \{output.exit_code}): \{output.stderr_text().trim()}",
+    )
+  }
+  output.stdout_text()
+}
+
+///|
+/// Where pull requests go: the base branch's name (not its remote-tracking
+/// ref) and the repository every `gh` call names.
+priv struct Target {
+  base : String
+  repo : String
+}
+
+///|
+async fn sweep_base(publish : Bool) -> (String, String, Target?) {
+  if !publish &&
+    !run("git", ["remote"]).split("\n").any(name => name == "origin") {
+    return (
+      "HEAD",
+      run("git", ["rev-parse", "--verify", "HEAD^{commit}"]).trim().to_owned(),
+      None,
+    )
+  }
+  // Query the remote for publication, or the local tracking refs for an offline run.
+  let (prefix, head, refs) = if publish {
+    (
+      "refs/heads/",
+      "HEAD",
+      run("git", [
+        "ls-remote", "--symref", "origin", "HEAD", "refs/heads/main", "refs/heads/master",
+      ]),
+    )
+  } else {
+    // Emit the same symref and name columns using only the local ref database.
+    (
+      "refs/remotes/origin/",
+      "refs/remotes/origin/HEAD",
+      run("git", [
+        "for-each-ref", "--format=ref: %(symref)%09%(refname)", "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main", "refs/remotes/origin/master",
+      ]),
+    )
+  }
+  let mut default_branch = None
+  let branches : Array[String] = []
+  for line in refs.split("\n") {
+    guard line.split_once("\t") is Some((value, name)) else { continue }
+    if name == head {
+      if value.strip_prefix("ref: \{prefix}") is Some(branch) {
+        default_branch = Some(branch.to_owned())
+      }
+    } else if name.strip_prefix(prefix) is Some(branch) {
+      branches.push(branch.to_owned())
+    }
+  }
+  let branch = match default_branch {
+    Some("main" | "master" as name) if branches.contains(name) => name
+    _ if branches.contains("main") => "main"
+    _ if branches.contains("master") => "master"
+    Some(name) => name
+    None =>
+      fail(
+        "cannot find origin/main, origin/master or origin's default branch\{if publish { "" } else { " in the local refs; fetch origin first" }}",
+      )
+  }
+  let tracking = "refs/remotes/origin/\{branch}"
+  if publish {
+    ignore(
+      run("git", [
+        "fetch",
+        "--no-tags",
+        "--no-recurse-submodules",
+        "--no-write-fetch-head",
+        "origin",
+        "+refs/heads/\{branch}:\{tracking}",
+      ]),
+    )
+  }
+  (
+    "origin/\{branch}",
+    run("git", ["rev-parse", "--verify", "\{tracking}^{commit}"])
+    .trim()
+    .to_owned(),
+    if publish {
+      Some(pr_target(branch))
+    } else {
+      None
+    },
+  )
+}
+
+///|
+async fn pr_target(base : String) -> Target {
+  // The repository branches are pushed to, so every PR is opened where its
+  // head branch is, whatever gh would pick by default.
+  let origin = run("git", ["remote", "get-url", "origin"]).trim().to_owned()
+  let repo = run("gh", [
+    "repo", "view", origin, "--json", "nameWithOwner", "--jq", ".nameWithOwner",
+  ]).trim()
+  guard !repo.is_empty() else {
+    fail("gh repo view named no repository for origin (\{origin})")
+  }
+  ignore(run("gh", ["auth", "status"]))
+  { base, repo: repo.to_owned(), }
+}
+
+///|
+/// One MoonBit package: its directory ("" for the root) and its own tracked
+/// source files. Counting files for scout assignment requires only Git trees.
+priv struct Package {
+  dir : String
+  files : Array[String]
+}
+
+///|
+/// The tracked packages under `paths` (all when empty) that have source
+/// files of their own, sorted by directory. Generated files are left out,
+/// and so are files of nested packages.
+async fn inventory(paths : Array[String], head : String) -> Array[Package] {
+  let packages_by_dir : Map[String, Package] = Map([])
+  let sources : Array[(String, String)] = []
+  let tree = run("git", ["ls-tree", "-rz", head])
+  for entry in tree.split("\u{0}") {
+    guard entry.split_once("\t") is Some((metadata, path)) &&
+      metadata.contains(" blob ") else {
+      continue
+    }
+    let file = path.to_owned()
+    let (dir, name) = parts(file)
+    guard within(dir, paths) else { continue }
+    if name is ("moon.pkg" | "moon.pkg.json") {
+      packages_by_dir[dir] = { dir, files: [], }
+    } else if name.has_suffix(".mbt") && !name.has_prefix("generated_") {
+      sources.push((dir, file))
+    }
+  }
+  for (dir, file) in sources {
+    if packages_by_dir.get(dir) is Some(pkg) {
+      pkg.files.push(file)
+    }
+  }
+  let packages = [
+    for _, pkg in packages_by_dir if !pkg.files.is_empty() => pkg
+  ]
+  packages.sort_by((a, b) => a.dir.lexical_compare(b.dir))
+  packages
+}
+
+///|
+/// A path's directory ("" at the root) and file name.
+fn parts(path : String) -> (String, String) {
+  match path.rev_split_once("/") {
+    Some((dir, name)) => (dir.to_owned(), name.to_owned())
+    None => ("", path)
+  }
+}
+
+///|
+/// A `--path` argument as a directory prefix: no `./`, no trailing `/`, and
+/// "" for the root.
+fn directory(path : String) -> String {
+  let path = path.trim().trim_end(chars="/")
+  let path = path.strip_prefix("./").unwrap_or(path)
+  if path == "." {
+    ""
+  } else {
+    path.to_owned()
+  }
+}
+
+///|
+/// Whether `dir` is one of `paths` or below one; any directory when there are
+/// none.
+fn within(dir : String, paths : Array[String]) -> Bool {
+  paths.is_empty() ||
+  paths.any(path => path.is_empty() || dir == path || dir.has_prefix("\{path}/"))
+}
+
+///|
+/// A directory as shown to people and children: "." for the root.
+fn shown(dir : String) -> String {
+  if dir.is_empty() {
+    "."
+  } else {
+    dir
+  }
+}
+
+///|
+/// Give each requested scout a nonempty group when enough packages exist.
+/// Balance by source file count, preserving package boundaries and order.
+fn slices(packages : Array[Package], count : Int32) -> Array[Array[Package]] {
+  let count = if count < packages.length() { count } else { packages.length() }
+  let total = packages.fold(init=0, (sum, pkg) => sum + pkg.files.length())
+  let share = (total + count - 1) / count
+  let groups : Array[Array[Package]] = [[]]
+  let mut filled = 0
+  for index, pkg in packages {
+    let slots_left = count - groups.length()
+    if slots_left > 0 &&
+      index > 0 &&
+      (filled >= share || packages.length() - index == slots_left) {
+      groups.push([])
+      filled = 0
+    }
+    groups[groups.length() - 1].push(pkg)
+    filled += pkg.files.length()
+  }
+  groups
+}
+
+///|
+fn scout_input(group : Array[Package], focus : String, head : String) -> Json {
+  let dirs = group.map(pkg => "- \{shown(pkg.dir)}").join("\n")
+  let focus = if focus.is_empty() {
+    ""
+  } else {
+    "\nEmphasis from the user (never a reason to break the guidance): \{focus}\n"
+  }
+  let query =
+    $|Find simplification candidates in these MoonBit packages at commit \{head}. The session checkout may have different files or local edits. Read the pinned tree with git ls-tree, git show \{head}:<file> and git grep <pattern> \{head}. Cite paths relative to the repository root.
+    $|
+    $|Packages (each directory's own .mbt files; not nested packages, not generated_*.mbt):
+    $|\{dirs}
+    $|\{focus}
+    $|Search for the listed idioms with path-scoped git grep first, then read the matching lines and enough surrounding code to verify each citation. Skip candidates that need a scratch experiment to decide. Workers compile and test the selected changes.
+    $|Report at most 12 candidates, only obvious, behavior-preserving wins that the guidance in the hints allows. Submit each as one citation: the file (repository-relative), its line, and a note of at most 200 characters in the form `<idiom>: <the rewrite>`. In the answer, say how many candidates each package has. If nothing is clearly worth changing, submit no citations and say so: an empty sweep is a good result.
+  { "query": query, "hints": Guidance }
+}
+
+///|
+/// One place a scout found worth simplifying.
+priv struct Candidate {
+  file : String
+  line : Int32?
+  note : String
+}
+
+///|
+/// The scout's citations that name a file of one of its own packages.
+fn candidates(report : Json, group : Array[Package]) -> Array[Candidate] {
+  guard report is { "citations": Array(citations), .. } else { return [] }
+  let found : Array[Candidate] = []
+  for citation in citations {
+    guard citation is { "file": String(file), .. } else { continue }
+    let file = file.strip_prefix("./").unwrap_or(file).to_owned()
+    guard group.any(pkg => pkg.files.contains(file)) else { continue }
+    let line = match citation {
+      { "line": Number(line, ..), .. } => Some(line.to_int())
+      _ => None
+    }
+    if !found.any(seen => seen.file == file && seen.line == line) {
+      found.push({ file, line, note: text_field(citation, "note"), })
+    }
+  }
+  found
+}
+
+///|
+/// What a worker made, once it passed the gate.
+priv struct Change {
+  base : String
+  commit : String
+  branch : String
+  summary : String
+  verification : String
+}
+
+///|
+/// How a change fared in review.
+priv enum Review {
+  Pending
+  Accepted(String)
+  Rejected(String)
+  Unreviewed(String)
+}
+
+///|
+/// One chosen package and what became of it.
+priv struct Work {
+  pkg : Package
+  candidates : Array[Candidate]
+  name : String
+  validation : Array[String]
+  mut worker : String
+  mut change : Change?
+  mut review : Review
+  mut pr : String
+}
+
+///|
+/// Rank each candidate package once, breaking ties by directory.
+fn rank_packages(
+  packages : Array[Package],
+  found : Array[Candidate],
+) -> Array[Work] {
+  let ranked : Array[(Package, Array[Candidate])] = []
+  for pkg in packages {
+    let own = found.filter(candidate => pkg.files.contains(candidate.file))
+    if own is [_, ..] {
+      ranked.push((pkg, own))
+    }
+  }
+  ranked.sort_by((a, b) => {
+    match b.1.length().compare(a.1.length()) {
+      0 => a.0.dir.lexical_compare(b.0.dir)
+      order => order
+    }
+  })
+  [
+    for (pkg, candidates) in ranked => {
+      {
+        pkg,
+        candidates,
+        name: worktree_name(pkg.dir),
+        validation: [],
+        worker: "not started",
+        change: None,
+        review: Pending,
+        pr: "-",
+      }
+    }
+  ]
+}
+
+///|
+/// A worktree name the engine accepts: `simp-`, a hash of the directory that
+/// keeps long paths apart, and as much of the directory as fits.
+fn worktree_name(dir : String) -> String {
+  let slug = StringBuilder()
+  let mut gap = false
+  for char in dir.to_lower() {
+    if (char >= 'a' && char <= 'z') || (char >= '0' && char <= '9') {
+      if gap && !slug.is_empty() {
+        slug.write_char('-')
+      }
+      gap = false
+      slug.write_char(char)
+    } else {
+      gap = true
+    }
+  }
+  let hash = short_hash(dir)
+  let room = NameChars - "simp--".length() - hash.length()
+  let slug = String::from_iter(slug.to_string().iter().take(room)).trim_end(
+    chars="-",
+  )
+  let slug = if slug.is_empty() { "root" } else { slug.to_owned() }
+  "simp-\{hash}-\{slug}"
+}
+
+///|
+/// 32-bit FNV-1a over the text's characters, as 8 hex digits.
+fn short_hash(text : String) -> String {
+  let mut hash : UInt32 = 2166136261
+  for char in text {
+    hash = (hash ^ char.to_int().reinterpret_as_uint()) * 16777619
+  }
+  let digits = "0123456789abcdef".to_array()
+  String::from_array(
+    [
+      for shift in 0..<8 => {
+        digits[((hash >> (28 - shift * 4)) & 15).reinterpret_as_int()]
+      }
+    ],
+  )
+}
+
+///|
+/// Start the worker for `work`, in its own worktree, allowed to change only
+/// its package's files.
+async fn start_worker(work : Work, focus : String, head : String) -> Launch {
+  let dir = shown(work.pkg.dir)
+  let files = work.pkg.files.join("\n")
+  let hints = work.candidates
+    .map(candidate => {
+      let at = match candidate.line {
+        Some(line) => "\{candidate.file}:\{line}"
+        None => candidate.file
+      }
+      "- \{at}: \{candidate.note}"
+    })
+    .join("\n")
+  let focus = if focus.is_empty() {
+    ""
+  } else {
+    "\nEmphasis from the user (never a reason to break the guidance): \{focus}\n"
+  }
+  let task =
+    $|Simplify the MoonBit package `\{dir}` of this repository, following the guidance in your context. You work in your own git worktree, and your change becomes one pull request on its own, so keep it to this package.
+    $|
+    $|Files you may change (no other file, and add none: anything else makes the change unmergeable; pkg.generated.mbti is left out because the public interface must not change):
+    $|\{files}
+    $|
+    $|Candidates the scouts found (hints, not orders):
+    $|\{hints}
+    $|\{focus}
+    $|Rules:
+    $|- Apply only the candidates that are clearly safe and strictly simpler; you may fix the same idiom elsewhere in these files. Skip anything doubtful, and say in your report what you skipped and why.
+    $|- First read the AGENTS.md files on the path from the repository root to `\{dir}`, and the guidance they link, and run the validation they require for this package.
+    $|- At least run `moon check` and `moon test` for the package in its module or workspace, with the target it needs. Then run `moon fmt` with the package path only, never over the whole module (a newer toolchain can rewrite other packages' files), and confirm pkg.generated.mbti is unchanged.
+    $|- Before submitting, inspect `git status --short --untracked-files=all` from the worktree root. Clean up diagnostic files you created (for example, `moon --trace` writes `trace.json`) so only the intended package changes go to capture.
+    $|- Report status done only when every required check passed, and name each command and its result in verification. If you change nothing, say why.
+    $|- End verification with the validation summary described below, even for partial or unchanged work.
+    $|\{ValidationSummaryInstructions}
+  let started = @tools.call("subagent", {
+    "kind": "worker",
+    "input": { "task": task, "context": Guidance + "\n\n" + VerifyChange },
+    "label": "simplify:\{dir}",
+    "worktree": {
+      "name": work.name,
+      "base": head,
+      "allowed_paths": Json::array(work.pkg.files.map(Json::string)),
+    },
+  })
+  match started.data {
+    Some({ "job_id": String(id), .. }) => Running(id)
+    Some({ "reason": "capacity", .. }) => Busy(started.content)
+    _ => Refused(started.content)
+  }
+}
+
+///|
+/// Whether a worker's change may go on to review: committed, on the pinned
+/// base commit, by a worker that reported `done`. The engine commits a worker's
+/// change whatever its outcome, so a commit alone proves nothing.
+fn gate(end : End, head : String) -> Result[Change, String] {
+  guard end.subagent
+    is { "workspace": { "kind": "worktree", "worktree": worktree, .. }, .. } else {
+    return Err("no worktree (\{end.outcome})")
+  }
+  let commit = match worktree {
+    { "state": { "kind": "committed", "commit": String(commit), .. }, .. } =>
+      commit
+    { "state": { "kind": "no_changes", .. }, .. } =>
+      return Err("nothing changed")
+    { "state": { "kind": "unmergeable", "defects": defects, .. }, .. } =>
+      return Err("not mergeable: \{listed(defects)}")
+    { "state": { "kind": "capture_failed", "reasons": reasons, .. }, .. } =>
+      return Err("not captured: \{listed(reasons)}")
+    _ => return Err("not captured (\{end.outcome})")
+  }
+  guard worktree is { "base": String(base), "branch": String(branch), .. } else {
+    return Err("the worktree has no base or branch")
+  }
+  guard base == head else {
+    return Err(
+      "started from \{short(base)}, expected sweep base \{short(head)}",
+    )
+  }
+  guard end.report is Some(report) else {
+    return Err("no report (\{end.outcome})")
+  }
+  guard report is { "status": "done", .. } else {
+    return Err(
+      "reported \{text_field(report, "status")}: \{first_line(text_field(report, "summary"))}",
+    )
+  }
+  Ok({
+    base,
+    commit,
+    branch,
+    summary: text_field(report, "summary"),
+    verification: text_field(report, "verification"),
+  })
+}
+
+///|
+/// The reviewer's brief: the change by reference, the author's claim kept
+/// apart from the criteria, and how to answer.
+fn review_input(work : Work, change : Change) -> Json {
+  let query =
+    $|Review ONE change another agent made to simplify MoonBit code, and decide whether it should be published as a pull request. Review nothing else.
+    $|
+    $|## The change
+    $|Package: \{shown(work.pkg.dir)}
+    $|Base: \{change.base}
+    $|Commit: \{change.commit}
+    $|It is not checked out. Read it as git objects: `git diff \{change.base} \{change.commit}` for the patch, `git show \{change.commit}:<file>` for a file after it and `git show \{change.base}:<file>` before it. To build or test it, check it out with `git worktree add --detach <a directory in your scratch lab> \{change.commit}`; never create a branch.
+    $|
+    $|## The author's summary (a claim, not evidence)
+    $|\{change.summary}
+    $|Worker verification: \{change.verification}
+    $|
+    $|## The criteria
+    $|- Behavior is unchanged, including error paths, side-effect order and timing.
+    $|- Each rewrite is strictly simpler, not just different.
+    $|- No invariant is loosened: no added `mut`, no widened visibility, no merged builder and result types, no deleted check.
+    $|- No test is made stricter or order-sensitive as a side effect.
+    $|
+    $|## How to answer
+    $|Look for a reason to reject first; settle language questions with an experiment in your scratch lab. The first line of your answer must be exactly one of
+    $|VERDICT: ACCEPT
+    $|VERDICT: REJECT
+    $|followed by your reasoning. Cite each problem with its file, line and a short note.
+    $|End your answer with the validation summary described below. Include limitations even when accepting the change.
+    $|\{ValidationSummaryInstructions}
+  { "query": query, "hints": Guidance + "\n\n" + VerifyChange }
+}
+
+///|
+/// The reviewer's verdict, read strictly: the answer's first line must be
+/// the verdict token alone (trailing periods aside). A literal `\n` also ends
+/// the line, as live children sometimes write one instead of a newline.
+fn verdict(report : Json, answer : String) -> Review {
+  let (head, reasoning) = match answer.trim().split("\n").to_array() {
+    [] => ("", "")
+    [head, .. rest] =>
+      (
+        head.trim().trim_end(chars=".").to_owned(),
+        rest.join("\n").trim().to_owned(),
+      )
+  }
+  match head {
+    "VERDICT: ACCEPT" => Accepted(reasoning)
+    "VERDICT: REJECT" => {
+      let problems = match report {
+        { "citations": Array(citations), .. } =>
+          citations.map(citation => {
+            let at = match citation {
+              { "line": Number(line, ..), .. } =>
+                "\{text_field(citation, "file")}:\{line.to_int()}"
+              _ => text_field(citation, "file")
+            }
+            "\n  - \{at}: \{text_field(citation, "note")}"
+          })
+        _ => []
+      }
+      Rejected("\{reasoning}\{problems.join("")}")
+    }
+    _ => Unreviewed("no verdict line")
+  }
+}
+
+///|
+/// Push an accepted change and open its pull request; the URL on success.
+async fn open_pr(
+  work : Work,
+  change : Change,
+  reasoning : String,
+  target : Target,
+) -> Result[String, String] {
+  // The commit keeps a later sweep of the same package off this branch.
+  let branch = "simplify/\{work.name}-\{change.commit[:8]}"
+  let pushed = run_output(
+    "git",
+    ["push", "origin", "\{change.commit}:refs/heads/\{branch}"],
+    timeout_ms=300000,
+  ) catch {
+    error => return Err("push failed: \{error}")
+  }
+  guard pushed.exit_code == 0 else {
+    return Err("push failed: \{first_line(pushed.stderr_text())}")
+  }
+  let dir = shown(work.pkg.dir)
+  let title = if work.pkg.dir.is_empty() {
+    "refactor: simplify"
+  } else {
+    "refactor(\{dir}): simplify"
+  }
+  let hints = work.candidates
+    .map(candidate => {
+      let at = match candidate.line {
+        Some(line) => "\{candidate.file}:\{line}"
+        None => candidate.file
+      }
+      "- `\{at}`: \{candidate.note}"
+    })
+    .join("\n")
+  let body =
+    $|Simplifies `\{dir}`, with no behavior change intended.
+    $|
+    $|## Change
+    $|\{change.summary}
+    $|
+    $|## Verification (by the worker)
+    $|\{change.verification}
+    $|
+    $|## Review
+    $|\{reasoning}
+    $|
+    $|## Candidates the scouts listed
+    $|\{hints}
+    $|
+    $|Generated by `@builtin/simplify.mbtx`: one worker per package, reviewed by a separate agent. Not merged automatically.
+  let created = run_output(
+    "gh",
+    [
+      "pr",
+      "create",
+      "--repo",
+      target.repo,
+      "--base",
+      target.base,
+      "--head",
+      branch,
+      "--title",
+      title,
+      "--body",
+      body,
+    ],
+    timeout_ms=120000,
+  ) catch {
+    error =>
+      return Err("pushed to \{branch}, but gh pr create failed: \{error}")
+  }
+  guard created.exit_code == 0 else {
+    return Err(
+      "pushed to \{branch}, but gh pr create failed: \{first_line(created.stderr_text())}",
+    )
+  }
+  let lines = created.stdout_text().trim().split("\n").to_array()
+  match lines {
+    [.., last] => Ok(last.trim().to_owned())
+    [] => Ok(branch)
+  }
+}
+
+///|
+const ValidationSummaryInstructions : String =
+  #|On a separate line beginning "Validation: ", list checks that failed, timed out, could not run, or were skipped, including automatic checks after edits. Give the cause and the result of any retry or baseline comparison. Keep recovered issues in this line. If checks passed on the first try, name them briefly. If you ran no checks, say so.
+
+///|
+/// Older or free-form reports still carry evidence. Keep it when the child
+/// didn't supply the compact line instead of inferring that validation passed.
+fn validation_summary(text : String) -> String {
+  let summary = match text.strip_prefix("Validation:") {
+    Some(detail) => Some(detail)
+    None => text.split_once("\nValidation:").map(pair => pair.1)
+  }
+  match summary {
+    Some(detail) if !detail.is_blank() => detail.trim().to_owned()
+    _ => text
+  }
+}
+
+///|
+/// Print a finished package before the next round starts.
+fn report_package(work : Work) -> Unit {
+  let review = match work.review {
+    Pending => "-"
+    Accepted(_) => "accepted"
+    Rejected(_) => "rejected"
+    Unreviewed(why) => "unreviewed: \{why}"
+  }
+  println(
+    "\{shown(work.pkg.dir)}: candidates=\{work.candidates.length()} worker=\{work.worker} review=\{review} pr=\{work.pr}",
+  )
+  for detail in work.validation {
+    println("  validation (\{shown(work.pkg.dir)}): \{detail}")
+  }
+  if work.review is Rejected(why) {
+    println("  rejected: \{why}")
+  }
+  if work.change is Some(change) && !(work.review is Accepted(_)) {
+    println("  kept locally: \{change.branch} (git branch -D \{change.branch})")
+  }
+}
+
+///|
+/// Print the totals across all completed rounds.
+fn report(
+  packages : Array[Package],
+  works : ArrayView[Work],
+  failures : Array[String],
+  tokens : Int32,
+) -> Unit raise {
+  let mut prs = 0
+  let mut accepted = 0
+  let mut rejected = 0
+  let mut skipped = 0
+  for work in works {
+    match work.review {
+      Accepted(_) => accepted += 1
+      Rejected(_) => rejected += 1
+      _ => ()
+    }
+    if work.change is None {
+      skipped += 1
+    }
+    if work.pr.has_prefix("https://") {
+      prs += 1
+    }
+  }
+  println(
+    "packages=\{packages.length()} chosen=\{works.length()} prs=\{prs} accepted=\{accepted} rejected=\{rejected} skipped=\{skipped} tokens=\{tokens}",
+  )
+  guard failures is [] else {
+    fail("the sweep is incomplete: \{failures.join("; ")}")
+  }
+}
+
+///|
+/// One child's launch: running as a job, or refused with the reason.
+priv enum Launch {
+  Running(String)
+  Busy(String)
+  Refused(String)
+}
+
+///|
+/// What a running child is to the work loop.
+priv enum Role {
+  Worker(Int32)
+  Reviewer(Int32)
+}
+
+///|
+/// Start one child through the host.
+async fn start(
+  kind : String,
+  input : Json,
+  label : String,
+  max_steps : Int32,
+) -> Launch {
+  let started = @tools.call("subagent", {
+    "kind": kind,
+    "input": input,
+    "label": label,
+    "max_steps": max_steps,
+  })
+  match started.data {
+    Some({ "job_id": String(id), .. }) => Running(id)
+    Some({ "reason": "capacity", .. }) => Busy(started.content)
+    _ => Refused(started.content)
+  }
+}
+
+///|
+priv struct Slots {
+  mut starts : Int32
+  mut total : Int32
+  mut workers : Int32
+}
+
+///|
+/// Wait until at least one of `ids` has ended, or a minute has passed, and
+/// return the ones that ended.
+async fn wait_any(ids : Array[String], slots : Slots) -> Array[String] {
+  let waited = @tools.call("job_wait", {
+    "job_ids": Json::array(ids.map(Json::string)),
+  })
+  guard waited.data
+    is Some(
+      {
+        "jobs": Array(jobs),
+        "free_slots": Number(total, ..),
+        "free_workers": Number(workers, ..),
+        ..
+      },
+    ) else {
+    fail(waited.content)
+  }
+  slots.total = total.to_int()
+  slots.workers = workers.to_int()
+  [
+    for job in jobs if !(job is { "state": "running", .. }) &&
+    job is { "job_id": String(id), .. } => id
+  ]
+}
+
+///|
+/// What an ended child left: its report if it made one, its subagent record
+/// (where a worker's change is), how it ended, and what it spent.
+priv struct End {
+  report : Json?
+  subagent : Json
+  outcome : String
+  tokens : Int32
+}
+
+///|
+/// Read an ended child, its report in chunks that each fit one reply.
+async fn finish(id : String) -> End {
+  let text = StringBuilder()
+  for ;; {
+    let read = @tools.call("job_output", {
+      "job_id": id,
+      "offset": text.to_string().char_length(),
+    })
+    guard read.data is Some(data) else {
+      return {
+        report: None,
+        subagent: Json::null(),
+        outcome: read.content,
+        tokens: 0,
+      }
+    }
+    let subagent = match data {
+      { "subagent": subagent, .. } => subagent
+      _ => Json::null()
+    }
+    let tokens = match subagent {
+      {
+        "usage": {
+          "prompt_tokens": Number(prompt, ..),
+          "completion_tokens": Number(completion, ..),
+          ..
+        },
+        ..
+      } => prompt.to_int() + completion.to_int()
+      _ => 0
+    }
+    let outcome = match data {
+      { "state": { "outcome": String(outcome), .. }, .. } => outcome
+      _ => "ended"
+    }
+    match data {
+      { "report": { "chunk": String(chunk), "complete": complete, .. }, .. } => {
+        text.write_string(chunk)
+        if complete is True {
+          let report = @json.parse(text.to_string())
+          return { report: Some(report), subagent, outcome, tokens, }
+        }
+      }
+      _ => return { report: None, subagent, outcome, tokens, }
+    }
+  }
+}
+
+///|
+/// A count argument from 1 to `maximum`.
+fn count(flag : String, value : String, maximum : Int32) -> Int32 raise {
+  let mut result = 0
+  guard !value.is_empty() && value.length() <= 2 else {
+    fail("\{flag} takes a number from 1 to \{maximum}\n\{Usage}")
+  }
+  for char in value {
+    guard char >= '0' && char <= '9' else {
+      fail("\{flag} takes a number from 1 to \{maximum}\n\{Usage}")
+    }
+    result = result * 10 + char.to_int() - '0'.to_int()
+  }
+  guard result >= 1 && result <= maximum else {
+    fail("\{flag} takes a number from 1 to \{maximum}\n\{Usage}")
+  }
+  result
+}
+
+///|
+fn text_field(json : Json, name : String) -> String {
+  match json {
+    Object(fields) =>
+      match fields.get(name) {
+        Some(String(text)) => text
+        _ => ""
+      }
+    _ => ""
+  }
+}
+
+///|
+fn first_line(text : String) -> String {
+  match text.trim().split("\n").next() {
+    Some(line) => line.trim().to_owned()
+    None => ""
+  }
+}
+
+///|
+/// A JSON array of strings as one line.
+fn listed(json : Json) -> String {
+  match json {
+    Array(items) =>
+      items.map(item => text_field({ "text": item }, "text")).join("; ")
+    _ => ""
+  }
+}
+
+///|
+fn short(commit : String) -> String {
+  String::from_iter(commit.iter().take(10))
+}

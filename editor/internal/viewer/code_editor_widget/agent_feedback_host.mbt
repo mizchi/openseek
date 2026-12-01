@@ -26,7 +26,7 @@
 ///|
 /// `_RESERVED_GUTTER_WIDTH` (`agentFeedbackEditorInputContribution.ts:252`):
 /// extra lane width reserved so the add glyph renders fully.
-let agent_feedback_reserved_gutter_px : Int = 18
+let agent_feedback_reserved_gutter_px : Int32 = 18
 
 ///|
 /// The overlay-widget id of the singleton input widget
@@ -255,7 +255,7 @@ fn CodeEditorWidget::on_agent_feedback_mouse_move(
 /// resource whose line has no existing feedback.
 fn CodeEditorWidget::update_agent_feedback_hover_glyph(
   self : CodeEditorWidget,
-  line : Int,
+  line : Int32,
 ) -> Unit {
   guard self.agent_feedback_input_contribution() is Some(ic) else { return }
   guard self.get_model() is Some(model) else {
@@ -310,7 +310,7 @@ fn CodeEditorWidget::update_agent_feedback_hover_glyph(
 /// resolved item is invisible, so its line offers the add affordance again).
 fn agent_feedback_line_has_feedback(
   items : Array[@agent_feedback_api.AgentFeedback],
-  line : Int,
+  line : Int32,
 ) -> Bool {
   items.search_by(item => {
     item.state != Resolved &&
@@ -417,7 +417,7 @@ fn CodeEditorWidget::on_agent_feedback_mouse_up(
 /// into the input so typing can start immediately.
 fn CodeEditorWidget::select_agent_feedback_line(
   self : CodeEditorWidget,
-  line : Int,
+  line : Int32,
 ) -> Unit {
   if self.agent_feedback_input_visible() && self.agent_feedback_has_draft() {
     self.focus_agent_feedback_input()
@@ -429,6 +429,12 @@ fn CodeEditorWidget::select_agent_feedback_line(
   }
   if model.snapshot.get_line_first_non_whitespace_column(line) == 0 {
     return
+  }
+  // A fresh glyph press explicitly reopens the composer. Escape may have
+  // left the same selection and an unconsumed refocus suppression behind.
+  match self.agent_feedback_input_contribution() {
+    Some(ic) => ic.suppress_selection_change_once = false
+    None => ()
   }
   let max_column = model.snapshot.line_text(line - 1).length() + 1
   self.set_selection(
@@ -499,7 +505,7 @@ fn CodeEditorWidget::show_agent_feedback_input(
   ic.pinned_range = Some(range)
   ic.anchor_position = Some(anchor)
   ic.prefer_below = prefer_below
-  widget.set_placeholder("Add feedback")
+  widget.set_placeholder(self.services.localization.text(AddFeedback))
   widget.clear_input()
   widget.show()
   self.update_agent_feedback_input_position()
@@ -519,17 +525,22 @@ fn CodeEditorWidget::ensure_agent_feedback_input(
   match existing {
     Some(widget) => widget
     None => {
-      let widget = @agent_feedback_browser.AgentFeedbackInputWidget({
-        on_add: () => self.add_agent_feedback_from_input(submit=false),
-        on_add_and_submit: () => self.add_agent_feedback_from_input(submit=true),
-        on_cancel: () => self.hide_agent_feedback_input(refocus_editor=true),
-        on_layout: () => self.update_agent_feedback_input_position(),
-        on_blur_empty: () => self.auto_hide_agent_feedback_input(),
-        content_width: () => {
-          let layout = self.get_layout_info()
-          (layout.width - layout.content_left).max(0.0)
+      let widget = @agent_feedback_browser.AgentFeedbackInputWidget(
+        localization=self.services.localization,
+        {
+          on_add: () => self.add_agent_feedback_from_input(submit=false),
+          on_add_and_submit: () => {
+            self.add_agent_feedback_from_input(submit=true)
+          },
+          on_cancel: () => self.hide_agent_feedback_input(refocus_editor=true),
+          on_layout: () => self.update_agent_feedback_input_position(),
+          on_blur_empty: () => self.auto_hide_agent_feedback_input(),
+          content_width: () => {
+            let layout = self.get_layout_info()
+            (layout.width - layout.content_left).max(0.0)
+          },
         },
-      })
+      )
       match ic {
         Some(ic) => ic.widget = Some(widget)
         None => ()

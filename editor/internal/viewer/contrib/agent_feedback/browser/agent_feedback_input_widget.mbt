@@ -1,16 +1,8 @@
-// The inline "Add Feedback" input, porting `AgentFeedbackInputWidget`
-// (`vscode/src/vs/sessions/contrib/agentFeedback/browser/
-// agentFeedbackEditorInputContribution.ts:44-242`): a floating overlay node
-// with an auto-growing textarea and explicit Cancel/Add/Apply actions. Add
-// keeps the feedback in the host's main-window batch; Apply submits that
-// batch through the host's ordinary message queue. The widget is a
-// null-position overlay widget: the glue positions it by writing
-// `top`/`left` (`setPosition` → `layoutOverlayWidget` upstream). Keyboard is
-// handled on the textarea directly (Shift+Enter inserts a newline, Enter adds,
-// Alt+Enter adds and submits, Escape cancels). The editor-keydown steal and
-// `Ctrl+I` focus routing of the upstream contribution go through the viewer's
-// keybinding registry instead. Dropped: the ActionBar/keybinding-label chrome
-// and the readonly-editor typing capture.
+// The compact inline feedback composer. Batch keeps a note in the host's
+// accepted-feedback collection; otherwise submission applies all feedback.
+// The native checkbox retains this choice while the widget lives. Enter
+// follows that choice, Alt+Enter always applies, Shift+Enter inserts a line,
+// and Escape cancels. The glue positions the overlay beside its pinned range.
 
 ///|
 /// `_MIN_WIDTH` / `_MAX_WIDTH` / `_MAX_WIDTH_EDITOR_FRACTION`.
@@ -26,26 +18,20 @@ let input_max_width_px : Double = 400.0
 let input_max_width_editor_fraction : Double = 0.9
 
 ///|
-let input_min_height_px : Double = 64.0
-
-///|
-let input_max_height_px : Double = 180.0
-
-///|
 /// The glue-facing seam: submit/cancel routing plus the geometry reads the
 /// widget needs while sizing (the upstream widget reached back into
 /// `ICodeEditor.getLayoutInfo` for these).
 pub(all) struct AgentFeedbackInputWidgetHost {
-  /// Enter — `onDidTriggerAdd`.
+  /// Submit with Batch checked — `onDidTriggerAdd`.
   on_add : () -> Unit
-  /// Alt+Enter or Apply all feedback — `onDidTriggerAddAndSubmit`.
+  /// Submit without Batch, or Alt+Enter — `onDidTriggerAddAndSubmit`.
   on_add_and_submit : () -> Unit
-  /// Escape inside the textarea — the contribution hides and refocuses.
+  /// Escape inside the composer — the contribution hides and refocuses.
   on_cancel : () -> Unit
   /// The textarea grew/shrank; the glue repositions the widget
   /// (`this._updatePosition()` on `input`).
   on_layout : () -> Unit
-  /// Focus left the textarea with no draft text; the glue auto-hides.
+  /// Focus left the composer with no draft text; the glue auto-hides.
   on_blur_empty : () -> Unit
   /// `_computeMaxWidth`'s editor content width (layout width − content left).
   content_width : () -> Double
@@ -53,69 +39,73 @@ pub(all) struct AgentFeedbackInputWidgetHost {
 
 ///|
 struct AgentFeedbackInputWidget {
+  localization : @localization.Localization
   host : AgentFeedbackInputWidgetHost
   root : @rdom.Element
   textarea : @rdom.Element
-  cancel : @rdom.Element
-  add : @rdom.Element
-  apply : @rdom.Element
+  batch_label : @rdom.Element
+  batch_text : @rdom.Element
+  batch : @rdom.Element
+  submit : @rdom.Element
+  allow_empty_submit : Bool
 }
 
 ///|
 pub fn AgentFeedbackInputWidget::AgentFeedbackInputWidget(
+  localization~ : @localization.Localization = Localization(),
   host : AgentFeedbackInputWidgetHost,
+  on_change~ : (String) -> Unit = _ => (),
+  allow_empty_submit~ : Bool = false,
+  on_batch_change~ : (Bool) -> Unit = _ => (),
 ) -> AgentFeedbackInputWidget {
   let document = @rdom.document()
   let root = document.create_element("div")
   root.set_attribute("class", "agent-feedback-input-widget")
   root.set_attribute("style", "display:none")
+  root.set_attribute("role", "dialog")
+  root.set_attribute("aria-label", localization.text(AddFeedback))
   let textarea = document.create_element("textarea")
-  textarea.set_attribute("rows", "3")
-  textarea.set_attribute("placeholder", "Add feedback")
-  textarea.set_attribute("aria-label", "Feedback")
+  textarea.set_attribute("rows", "1")
+  textarea.set_attribute("placeholder", localization.text(AddFeedback))
+  textarea.set_attribute("aria-label", localization.text(FeedbackLabel))
   textarea.set_attribute("data-agent-feedback-input", "true")
   root.append_child(textarea.as_node())
   let actions = document.create_element("div")
   actions.set_attribute("class", "agent-feedback-input-actions")
-  let cancel = document.create_element("button")
-  cancel.set_attribute("type", "button")
-  cancel.set_attribute(
-    "class", "agent-feedback-input-action agent-feedback-input-action-cancel",
+  let batch_label = document.create_element("label")
+  batch_label.set_attribute("class", "agent-feedback-input-batch")
+  let batch = document.create_element("input")
+  batch.set_attribute("type", "checkbox")
+  let batch_text = document.create_element("span")
+  batch_label.append_child(batch.as_node())
+  batch_label.append_child(batch_text.as_node())
+  let submit = document.create_element("button")
+  submit.set_attribute("type", "button")
+  submit.set_attribute("class", "agent-feedback-input-action")
+  submit.set_inner_html(
+    "<span class=\"agent-feedback-input-icon\" aria-hidden=\"true\"></span>",
   )
-  cancel.set_attribute("title", "Cancel feedback (Escape)")
-  cancel.set_inner_html("Cancel")
-  let add = document.create_element("button")
-  add.set_attribute("type", "button")
-  add.set_attribute(
-    "class", "agent-feedback-input-action agent-feedback-input-action-secondary agent-feedback-input-action-add",
-  )
-  add.set_attribute("data-agent-feedback-action", "add")
-  add.set_attribute("title", "Add feedback to the batch (Enter)")
-  add.set_attribute("aria-label", "Add feedback")
-  add.set_inner_html("Add feedback")
-  let apply = document.create_element("button")
-  apply.set_attribute("type", "button")
-  apply.set_attribute(
-    "class", "agent-feedback-input-action agent-feedback-input-action-primary agent-feedback-input-action-apply",
-  )
-  apply.set_attribute("data-agent-feedback-action", "apply")
-  apply.set_attribute("title", "Apply all feedback (Alt+Enter)")
-  apply.set_attribute("aria-label", "Apply all feedback")
-  apply.set_inner_html("Apply all feedback")
-  actions.append_child(cancel.as_node())
-  actions.append_child(add.as_node())
-  actions.append_child(apply.as_node())
+  actions.append_child(batch_label.as_node())
+  actions.append_child(submit.as_node())
   root.append_child(actions.as_node())
   let widget : AgentFeedbackInputWidget = {
+    localization,
     host,
     root,
     textarea,
-    cancel,
-    add,
-    apply,
+    batch_label,
+    batch_text,
+    batch,
+    submit,
+    allow_empty_submit,
   }
+  widget.refresh_labels()
   widget.update_actions_enabled()
   widget.hook_events()
+  textarea.add_event_listener("input", _ => on_change(widget.value()))
+  batch.add_event_listener("change", _ => {
+    on_batch_change(input_checkbox_checked(batch))
+  })
   widget
 }
 
@@ -135,36 +125,37 @@ fn AgentFeedbackInputWidget::hook_events(
   self.root.add_event_listener("mouseup", event => event.stop_propagation())
   self.root.add_event_listener("click", event => event.stop_propagation())
   self.root.add_event_listener("contextmenu", event => event.stop_propagation())
-  // Mousedown anywhere on the widget that isn't the textarea itself focuses
-  // the textarea (upstream's padding-click handler).
+  // Preserve textarea focus on padding and the non-focusable Batch label.
+  // Otherwise label mousedown blurs an empty draft before its native click
+  // can toggle the checkbox. The checkbox and submit retain native focus.
   self.root.add_event_listener("mousedown", event => {
     event.stop_propagation()
     if !input_event_targets(event, self.textarea) &&
-      !input_event_targets(event, self.add) &&
-      !input_event_targets(event, self.apply) &&
-      !input_event_targets(event, self.cancel) {
+      !input_event_targets(event, self.batch) &&
+      !input_event_targets(event, self.submit) {
       event.prevent_default()
       @base_browser.focus_prevent_scroll(self.textarea)
     }
   })
-  self.cancel.add_event_listener("click", event => {
-    event.prevent_default()
-    event.stop_propagation()
-    (self.host.on_cancel)()
+  self.batch.add_event_listener("change", _ => {
+    self.refresh_labels()
+    self.auto_size()
+    (self.host.on_layout)()
+    @base_browser.focus_prevent_scroll(self.textarea)
   })
-  self.add.add_event_listener("click", event => {
+  self.submit.add_event_listener("click", event => {
     event.prevent_default()
     event.stop_propagation()
-    if self.has_text() {
-      (self.host.on_add)()
-    }
+    self.submit_feedback(force_apply=false)
   })
-  self.apply.add_event_listener("click", event => {
-    event.prevent_default()
-    event.stop_propagation()
-    if self.has_text() {
-      (self.host.on_add_and_submit)()
+  self.root.add_event_listener("keydown", event => {
+    if event.to_keyboard_event() is Some(keyboard) &&
+      keyboard.key() == "Escape" &&
+      !keyboard.is_composing() {
+      event.prevent_default()
+      (self.host.on_cancel)()
     }
+    event.stop_propagation()
   })
   self.textarea.add_event_listener("keydown", event => {
     match event.to_keyboard_event() {
@@ -178,11 +169,34 @@ fn AgentFeedbackInputWidget::hook_events(
     self.update_actions_enabled()
     (self.host.on_layout)()
   })
-  self.textarea.add_event_listener("blur", _ => {
-    if !self.has_text() {
+  self.root.add_event_listener("focusout", event => {
+    // Tabbing or clicking into Batch is still inside the composer. In
+    // particular, an empty draft must survive toggling the checkbox.
+    let next = event
+      .to_focus_event()
+      .bind(focus => focus.related_target())
+      .bind(target => target.to_element())
+    if next is Some(element) &&
+      @base_browser.element_contains(self.root, element) {
+      return
+    }
+    if !self.allow_empty_submit && !self.has_text() {
       (self.host.on_blur_empty)()
     }
   })
+}
+
+///|
+fn AgentFeedbackInputWidget::submit_feedback(
+  self : AgentFeedbackInputWidget,
+  force_apply~ : Bool,
+) -> Unit {
+  guard self.allow_empty_submit || self.has_text() else { return }
+  if force_apply || !input_checkbox_checked(self.batch) {
+    (self.host.on_add_and_submit)()
+  } else {
+    (self.host.on_add)()
+  }
 }
 
 ///|
@@ -191,6 +205,7 @@ fn AgentFeedbackInputWidget::handle_keydown(
   event : @rdom.Event,
   keyboard : @rdom.KeyboardEvent,
 ) -> Unit {
+  guard !keyboard.is_composing() else { return }
   match keyboard.key() {
     "Escape" => {
       event.prevent_default()
@@ -201,14 +216,7 @@ fn AgentFeedbackInputWidget::handle_keydown(
         return
       }
       event.prevent_default()
-      if !self.has_text() {
-        return
-      }
-      if keyboard.alt_key() {
-        (self.host.on_add_and_submit)()
-      } else {
-        (self.host.on_add)()
-      }
+      self.submit_feedback(force_apply=keyboard.alt_key())
     }
     _ => ()
   }
@@ -218,7 +226,51 @@ fn AgentFeedbackInputWidget::handle_keydown(
 
 ///|
 pub fn AgentFeedbackInputWidget::show(self : AgentFeedbackInputWidget) -> Unit {
+  self.refresh_labels()
   @base_browser.set_style_property(self.root, "display", "")
+}
+
+///|
+pub fn AgentFeedbackInputWidget::refresh_labels(
+  self : AgentFeedbackInputWidget,
+) -> Unit {
+  self.textarea.set_attribute(
+    "placeholder",
+    self.localization.text(AddFeedback),
+  )
+  self.textarea.set_attribute(
+    "aria-label",
+    self.localization.text(FeedbackLabel),
+  )
+  self.root.set_attribute("aria-label", self.localization.text(AddFeedback))
+  self.batch_text.set_inner_html(self.localization.text(BatchLabel))
+  self.batch_label.set_attribute(
+    "title",
+    self.localization.text(BatchFeedbackHint),
+  )
+  let batched = input_checkbox_checked(self.batch)
+  self.submit.set_attribute(
+    "data-agent-feedback-action",
+    if batched {
+      "add"
+    } else {
+      "apply"
+    },
+  )
+  self.submit.set_attribute(
+    "title",
+    self.localization.text(
+      if batched {
+        AddFeedbackBatch
+      } else {
+        ApplyFeedbackShortcut
+      },
+    ),
+  )
+  self.submit.set_attribute(
+    "aria-label",
+    self.localization.text(if batched { AddFeedback } else { ApplyFeedback }),
+  )
 }
 
 ///|
@@ -289,7 +341,7 @@ pub fn AgentFeedbackInputWidget::measured_height(
   if height > 0.0 {
     height
   } else {
-    112.0
+    52.0
   }
 }
 
@@ -309,12 +361,10 @@ pub fn AgentFeedbackInputWidget::measured_width(
 fn AgentFeedbackInputWidget::update_actions_enabled(
   self : AgentFeedbackInputWidget,
 ) -> Unit {
-  if self.has_text() {
-    self.add.remove_attribute("disabled")
-    self.apply.remove_attribute("disabled")
+  if self.allow_empty_submit || self.has_text() {
+    self.submit.remove_attribute("disabled")
   } else {
-    self.add.set_attribute("disabled", "true")
-    self.apply.set_attribute("disabled", "true")
+    self.submit.set_attribute("disabled", "true")
   }
 }
 
@@ -329,11 +379,12 @@ fn AgentFeedbackInputWidget::auto_size(self : AgentFeedbackInputWidget) -> Unit 
   let width = input_default_width_px.min(max_width).max(min_width)
   @base_browser.set_style_property(self.root, "width", "\{width.to_string()}px")
   let height = input_textarea_grown_height(self.textarea)
-  let clamped_height = height.max(input_min_height_px).min(input_max_height_px)
+  // CSS owns the font-relative minimum and cap. The measured draft height
+  // supplies the preferred size without duplicating those constraints here.
   @base_browser.set_style_property(
     self.textarea,
     "height",
-    "\{clamped_height.to_string()}px",
+    "\{height.to_string()}px",
   )
 }
 
@@ -372,3 +423,30 @@ extern "js" fn input_event_targets(
   element : @rdom.Element,
 ) -> Bool =
   #| (ev, el) => el === ev.target || (el.contains?.(ev.target) ?? false)
+
+///|
+extern "js" fn input_checkbox_checked(element : @rdom.Element) -> Bool = "(el) => el.checked"
+
+///|
+/// Recompute intrinsic size when a non-editor host viewport changes.
+pub fn AgentFeedbackInputWidget::resize(
+  self : AgentFeedbackInputWidget,
+) -> Unit {
+  self.auto_size()
+}
+
+///|
+/// Restore host-owned draft state without emitting user-change callbacks.
+pub fn AgentFeedbackInputWidget::restore_input(
+  self : AgentFeedbackInputWidget,
+  text : String,
+  batch? : Bool,
+) -> Unit {
+  input_set_textarea_value(self.textarea, text)
+  if batch is Some(batch) {
+    @js.Value::cast_from(self.batch).set_with_string("checked", batch)
+  }
+  self.refresh_labels()
+  self.update_actions_enabled()
+  self.auto_size()
+}

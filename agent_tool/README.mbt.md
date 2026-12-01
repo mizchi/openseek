@@ -4,9 +4,9 @@ This package defines OpenSeek's local tool boundary: parsed tool calls, tool
 definitions, executor wrappers, registries, typed output, and explicit
 agent-loop control actions.
 
-Concrete built-in tools live in subpackages:
+Read files through `mbtx` using `filename="@builtin/read.mbtx"` and
+`args=["path:start:end", "other/path"]`. Concrete built-in tools live in subpackages:
 
-- `agent_tool/read`
 - `agent_tool/edit`
 - `agent_tool/multi_edit`
 - `agent_tool/write`
@@ -24,7 +24,9 @@ Concrete built-in tools live in subpackages:
 - `AgentToolDefinition(name~, description~, schema~, execute~)`: define one local
   tool and its executor.
 - `ToolExecutor`: wrap synchronous or asynchronous executors.
-- `ToolOutput(content, is_error?)`: normal tool output sent back to the model.
+- `ToolOutput`: `content: String` and `images: Array[Image]`, plus error/display metadata.
+- `respond(content, images=[], ...)`: text with optional automatically attached images.
+  The agent converts these to text and image ContentParts when recording the tool message.
 - `ToolAction`: either `Respond(ToolOutput)` or `Control(AgentControl)`.
 - `AgentControl`: loop-level control such as `Finish(answer)` or
   `Abort(reason)`.

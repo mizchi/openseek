@@ -6,13 +6,14 @@ let manifest_file_name : String = "run_manifest.json"
 /// executes from the trial workspace. Optional `stdin` is supplied through a
 /// temporary file, optional `write_file`/`write_content` creates an input file
 /// before the command runs, and expectations are checked after process exit.
+#derive(ToJson)
 struct ValidationProbeSpec {
   name : String
   command : Array[String]
   stdin : String
   write_file : String
   write_content : String
-  expect_exit : Int
+  expect_exit : Int32
   output_contains : String
   stdout_contains : String
   stderr_contains : String
@@ -20,18 +21,21 @@ struct ValidationProbeSpec {
 }
 
 ///|
+pub extend ValidationProbeSpec with ToJson::{to_json}
+
+///|
 /// Build a validation probe spec. Empty strings disable optional checks.
 fn ValidationProbeSpec::ValidationProbeSpec(
   name~ : String,
   command~ : Array[String],
-  stdin? : String = "",
-  write_file? : String = "",
-  write_content? : String = "",
-  expect_exit? : Int = 0,
-  output_contains? : String = "",
-  stdout_contains? : String = "",
-  stderr_contains? : String = "",
-  stdout_json? : Bool = false,
+  stdin~ : String = "",
+  write_file~ : String = "",
+  write_content~ : String = "",
+  expect_exit~ : Int32 = 0,
+  output_contains~ : String = "",
+  stdout_contains~ : String = "",
+  stderr_contains~ : String = "",
+  stdout_json~ : Bool = false,
 ) -> ValidationProbeSpec {
   {
     name,
@@ -51,43 +55,48 @@ fn ValidationProbeSpec::ValidationProbeSpec(
 /// Durable artifact record for one prompt-task trial. The runner writes these
 /// fields once; analyzers can replay report generation from them without
 /// rerunning the agent.
+#derive(ToJson)
 priv struct TrialArtifact {
-  index : Int
+  index : Int32
   workspace : String
   log_path : String
   session_id : String
   events_path : String
-  exit_code : Int
+  exit_code : Int32
 }
 
 ///|
 /// Build a trial artifact entry for a completed prompt-task experiment trial.
 fn TrialArtifact::TrialArtifact(
-  index~ : Int,
+  index~ : Int32,
   workspace~ : String,
   log_path~ : String,
   session_id~ : String,
   events_path~ : String,
-  exit_code~ : Int,
+  exit_code~ : Int32,
 ) -> TrialArtifact {
   { index, workspace, log_path, session_id, events_path, exit_code, }
 }
 
 ///|
 /// Manifest for one prompt-task experiment run.
+#derive(ToJson)
 pub struct RunManifest {
   priv model : String
   priv problem_id : String
   priv prompt_label : String
   priv task_file : String
-  priv runs : Int
-  priv concurrency : Int
-  priv min_successes : Int
-  priv max_steps : Int
+  priv runs : Int32
+  priv concurrency : Int32
+  priv min_successes : Int32
+  priv max_steps : Int32
   out_dir : String
   priv validation_probes : Array[ValidationProbeSpec]
   priv trials : Array[TrialArtifact]
 }
+
+///|
+pub extend RunManifest with ToJson::{to_json}
 
 ///|
 /// Build a manifest for a completed prompt-task experiment run.
@@ -96,10 +105,10 @@ fn RunManifest::RunManifest(
   problem_id~ : String,
   prompt_label~ : String,
   task_file~ : String,
-  runs~ : Int,
-  concurrency~ : Int,
-  min_successes~ : Int,
-  max_steps~ : Int,
+  runs~ : Int32,
+  concurrency~ : Int32,
+  min_successes~ : Int32,
+  max_steps~ : Int32,
   out_dir~ : String,
   validation_probes~ : Array[ValidationProbeSpec],
   trials~ : Array[TrialArtifact],
@@ -128,9 +137,9 @@ pub fn manifest_path(out_dir : String) -> String {
 ///|
 /// Write the run manifest to `run_manifest.json`.
 async fn write_manifest(manifest : RunManifest) -> Unit {
-  @fs.write_file(
+  @fs.write_text(
     manifest_path(manifest.out_dir),
-    manifest.to_json().stringify(),
+    ToJson::to_json(manifest).stringify(),
     create_mode=CreateOrTruncate,
   )
 }
@@ -138,78 +147,25 @@ async fn write_manifest(manifest : RunManifest) -> Unit {
 ///|
 /// Read a run manifest from `run_manifest.json` under `out_dir`.
 async fn read_manifest(out_dir : String) -> RunManifest {
-  let text = @fs.read_file(manifest_path(out_dir)).text()
+  let text = @fs.read_text(manifest_path(out_dir))
   RunManifest::from_json(@json.parse(text))
-}
-
-///|
-fn RunManifest::to_json(self : RunManifest) -> Json {
-  {
-    "model": self.model,
-    "problem_id": self.problem_id,
-    "prompt_label": self.prompt_label,
-    "task_file": self.task_file,
-    "runs": self.runs,
-    "concurrency": self.concurrency,
-    "min_successes": self.min_successes,
-    "max_steps": self.max_steps,
-    "out_dir": self.out_dir,
-    "validation_probes": (
-      [
-        for probe in self.validation_probes => probe.to_json()
-      ] : Json),
-    "trials": ([ for trial in self.trials => trial.to_json() ] : Json),
-  }
-}
-
-///|
-fn ValidationProbeSpec::to_json(self : ValidationProbeSpec) -> Json {
-  {
-    "name": self.name,
-    "command": self.command,
-    "stdin": self.stdin,
-    "write_file": self.write_file,
-    "write_content": self.write_content,
-    "expect_exit": self.expect_exit,
-    "output_contains": self.output_contains,
-    "stdout_contains": self.stdout_contains,
-    "stderr_contains": self.stderr_contains,
-    "stdout_json": self.stdout_json,
-  }
-}
-
-///|
-fn TrialArtifact::to_json(self : TrialArtifact) -> Json {
-  {
-    "index": self.index,
-    "workspace": self.workspace,
-    "log_path": self.log_path,
-    "session_id": self.session_id,
-    "events_path": self.events_path,
-    "exit_code": self.exit_code,
-  }
 }
 
 ///|
 fn RunManifest::from_json(json : Json) -> RunManifest raise {
   let fields = object_fields(json, "manifest")
-  let validation_probes : Array[ValidationProbeSpec] = match
-    fields.get("validation_probes") {
-    Some(Array(items)) =>
-      [
-        for item in items => ValidationProbeSpec::from_json(item)
-      ]
-    Some(_) => fail("manifest.validation_probes must be an array")
-    None => fail("manifest.validation_probes is missing")
-  }
-  let trials : Array[TrialArtifact] = match fields.get("trials") {
-    Some(Array(items)) =>
-      [
-        for item in items => TrialArtifact::from_json(item)
-      ]
-    Some(_) => fail("manifest.trials must be an array")
-    None => fail("manifest.trials is missing")
-  }
+  let validation_probes = array_field(
+    fields,
+    "validation_probes",
+    label="manifest.validation_probes",
+    ValidationProbeSpec::from_json,
+  )
+  let trials = array_field(
+    fields,
+    "trials",
+    label="manifest.trials",
+    TrialArtifact::from_json,
+  )
   {
     model: string_field(fields, "model"),
     problem_id: string_field(fields, "problem_id"),
@@ -228,19 +184,17 @@ fn RunManifest::from_json(json : Json) -> RunManifest raise {
 ///|
 fn ValidationProbeSpec::from_json(json : Json) -> ValidationProbeSpec raise {
   let fields = object_fields(json, "validation probe")
-  let command : Array[String] = match fields.get("command") {
-    Some(Array(items)) =>
-      [
-        for item in items => {
-          match item {
-            String(value) => value
-            _ => fail("validation probe command entries must be strings")
-          }
-        }
-      ]
-    Some(_) => fail("validation probe command must be an array")
-    None => fail("validation probe command is missing")
-  }
+  let command = array_field(
+    fields,
+    "command",
+    label="validation probe command",
+    item => {
+      match item {
+        String(value) => value
+        _ => fail("validation probe command entries must be strings")
+      }
+    },
+  )
   guard command.length() > 0 else {
     fail("validation probe command must not be empty")
   }
@@ -289,7 +243,23 @@ fn string_field(fields : Map[String, Json], key : String) -> String raise {
 }
 
 ///|
-fn int_field(fields : Map[String, Json], key : String) -> Int raise {
+/// Parse the array at `key` item by item. `label` names the field in the
+/// "must be an array" and "is missing" errors.
+fn[T] array_field(
+  fields : Map[String, Json],
+  key : String,
+  label~ : String,
+  parse : (Json) -> T raise,
+) -> Array[T] raise {
+  match fields.get(key) {
+    Some(Array(items)) => [ for item in items => parse(item) ]
+    Some(_) => fail("\{label} must be an array")
+    None => fail("\{label} is missing")
+  }
+}
+
+///|
+fn int_field(fields : Map[String, Json], key : String) -> Int32 raise {
   match fields.get(key) {
     Some(Number(value, ..)) => value.to_int()
     Some(_) => fail("\{key} must be an int")
@@ -314,8 +284,8 @@ fn string_field_default(
 fn int_field_default(
   fields : Map[String, Json],
   key : String,
-  default : Int,
-) -> Int raise {
+  default : Int32,
+) -> Int32 raise {
   match fields.get(key) {
     Some(Number(value, ..)) => value.to_int()
     Some(_) => fail("\{key} must be an int")

@@ -8,7 +8,7 @@
 fn or_null(value : String?) -> Json {
   match value {
     Some(value) => Json(value)
-    None => Json::null()
+    None => null
   }
 }
 
@@ -26,6 +26,24 @@ fn or_null(value : String?) -> Json {
 /// own fields as one line; `parse` reads them from the top level.
 pub fn Event::to_json(self : Event) -> Json {
   match self {
+    JobChanged(kind~, job~) =>
+      { "event": "job_changed", "kind": kind.to_json(), "job": job.to_json() }
+    PredictionResult(source_sequence~, outcome~) =>
+      {
+        "event": "prediction_result",
+        "source_sequence": source_sequence,
+        "outcome": outcome.to_json(),
+      }
+    JobsSnapshot(request_id~, jobs~) =>
+      { "event": "jobs_snapshot", "request_id": request_id, "jobs": Json(jobs) }
+    JobStopResult(request_id~, generation~, job_id~, outcome~) =>
+      {
+        "event": "job_stop_result",
+        "request_id": request_id,
+        "generation": generation,
+        "job_id": job_id,
+        "outcome": outcome.to_json(),
+      }
     AgentSetupFailed(error~) =>
       { "event": "agent_setup_failed", "error": error }
     AgentStep(step~) => { "event": "agent_step", "step": step }
@@ -75,9 +93,27 @@ pub fn Event::to_json(self : Event) -> Json {
       }
     ApprovalResolved(id~, outcome~) =>
       { "event": "approval_resolved", "id": id, "outcome": outcome }
-    SteerApplied(kind~, content~) =>
-      { "event": "steer_applied", "kind": kind, "content": content }
-    SteerDropped(content~) => { "event": "steer_dropped", "content": content }
+    SteerApplied(kind~, content~, submission_id~) => {
+      let fields : Map[String, Json] = {
+        "event": "steer_applied",
+        "kind": kind,
+        "content": content,
+      }
+      if submission_id is Some(id) {
+        fields["submission_id"] = Json(id)
+      }
+      Json(fields)
+    }
+    SteerDropped(content~, submission_id~) => {
+      let fields : Map[String, Json] = {
+        "event": "steer_dropped",
+        "content": content,
+      }
+      if submission_id is Some(id) {
+        fields["submission_id"] = Json(id)
+      }
+      Json(fields)
+    }
     BackgroundNotice(content~) =>
       { "event": "background_notice", "content": content }
     GoalUpdated(goal~) => { "event": "goal_updated", "goal": or_null(goal) }
@@ -106,7 +142,31 @@ pub fn Event::to_json(self : Event) -> Json {
     CompactionFailed(error~) => { "event": "compaction_failed", "error": error }
     SubrunStarted(id~, kind~, label~) =>
       { "event": "subrun_started", "id": id, "kind": kind, "label": label }
-    SubrunFinished(id~, status~, steps~, prompt_tokens~, completion_tokens~) =>
+    SubrunFinished(
+      id~,
+      status~,
+      steps~,
+      prompt_tokens~,
+      completion_tokens~,
+      unaccounted=Some(unaccounted),
+    ) =>
+      {
+        "event": "subrun_finished",
+        "id": id,
+        "status": status,
+        "steps": steps,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "unaccounted": unaccounted,
+      }
+    SubrunFinished(
+      id~,
+      status~,
+      steps~,
+      prompt_tokens~,
+      completion_tokens~,
+      unaccounted=None,
+    ) =>
       {
         "event": "subrun_finished",
         "id": id,
@@ -152,8 +212,7 @@ pub fn Event::to_json(self : Event) -> Json {
     SessionError(error~) => { "event": "session_error", "error": error }
     WorkspaceCreated(dir~) => { "event": "workspace_created", "dir": dir }
     CommandError(error~) => { "event": "command_error", "error": error }
-    FleetStarted(runs~, task~) =>
-      { "event": "fleet_started", "runs": runs, "task": task }
+    McpStatus(status~) => { "event": "mcp_status", "status": Json(status) }
     McpConfigIgnored(reason~) =>
       { "event": "mcp_config_ignored", "reason": reason }
     McpConfigUnreadable(path~, error~) =>
@@ -165,7 +224,7 @@ pub fn Event::to_json(self : Event) -> Json {
         "event": "mcp_tools_registered",
         "servers": servers,
         "tools": tools,
-        "names": names.to_json(),
+        "names": Json(names),
       }
     McpToolDuplicate(server~, tool~) =>
       { "event": "mcp_tool_duplicate", "server": server, "tool": tool }

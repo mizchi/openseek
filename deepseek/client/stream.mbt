@@ -40,7 +40,7 @@ fn StreamAccumulator::StreamAccumulator() -> StreamAccumulator {
 ///|
 fn StreamAccumulator::ensure_tool_call(
   self : StreamAccumulator,
-  index : Int,
+  index : Int32,
 ) -> StreamToolCall {
   while self.tool_calls.length() <= index {
     self.tool_calls.push(StreamToolCall())
@@ -88,7 +88,7 @@ fn StreamAccumulator::response(
 fn apply_tool_call_delta(
   acc : StreamAccumulator,
   json : Json,
-  fallback_index : Int,
+  fallback_index : Int32,
 ) -> Unit {
   guard json is Object(_) else { return }
   let index = match json {
@@ -118,7 +118,10 @@ async fn apply_stream_delta(
 ) -> Unit {
   // Compatible providers may put both fields in one SSE object. Reasoning
   // logically precedes the answer, so preserve that order for live clients.
-  if delta is { "reasoning_content": String(reasoning), .. } && reasoning != "" {
+  if delta
+    is ({ "reasoning_content": String(reasoning), .. }
+    | { "reasoning": String(reasoning), .. }) &&
+    !reasoning.is_empty() {
     acc.reasoning_content <+ "\{reasoning}"
     on_reasoning_delta(reasoning)
   }
@@ -205,7 +208,7 @@ async fn flush_sse_event(
 /// buffered event before raising. `read`'s own errors propagate unchanged; a
 /// non-positive budget disables the bound.
 async fn[T] with_idle_timeout(
-  idle_timeout_ms : Int,
+  idle_timeout_ms : Int32,
   what : String,
   read : async () -> T,
 ) -> T {
@@ -227,7 +230,7 @@ async fn[T] with_idle_timeout(
 /// the bound.
 async fn read_stream_line(
   reader : @http.Client,
-  idle_timeout_ms : Int,
+  idle_timeout_ms : Int32,
 ) -> String?? {
   try {
     if idle_timeout_ms <= 0 {
@@ -236,7 +239,6 @@ async fn read_stream_line(
       @async.with_timeout_opt(idle_timeout_ms, () => reader.read_until("\n"))
     }
   } catch {
-    error if @async.is_being_cancelled() => raise error
     // A socket reset/close while reading is the same retry class as EOF and an
     // idle timeout. Only those are re-tagged: HTTP framing errors and anything
     // else the reader raises are deterministic and stay non-replayable.
@@ -250,7 +252,7 @@ async fn read_stream_line(
 async fn read_chat_stream(
   reader : @http.Client,
   progress : RequestProgress,
-  idle_timeout_ms~ : Int,
+  idle_timeout_ms~ : Int32,
   on_content_delta~ : async (String) -> Unit,
   on_reasoning_delta~ : async (String) -> Unit,
 ) -> @deepseek.ChatResponse {
@@ -266,6 +268,16 @@ async fn read_chat_stream(
   }
   let acc = StreamAccumulator::StreamAccumulator()
   let data_lines : Array[String] = []
+  async fn flush() -> Bool {
+    sse.buffered_data = false
+    flush_sse_event(
+      acc,
+      data_lines,
+      on_stream_event~,
+      on_content_delta~,
+      on_reasoning_delta~,
+    )
+  }
   for ;; {
     // An interrupted read — EOF or idle timeout — must flush any buffered event
     // before raising: a `data:` line received without its blank-line terminator
@@ -277,14 +289,7 @@ async fn read_chat_stream(
       Some(Some(raw)) => {
         let trimmed = raw.trim()
         if trimmed.is_empty() {
-          sse.buffered_data = false
-          if flush_sse_event(
-              acc,
-              data_lines,
-              on_stream_event~,
-              on_content_delta~,
-              on_reasoning_delta~,
-            ) {
+          if flush() {
             break
           }
         } else if sse_data_fragment(raw) is Some(data) {
@@ -298,14 +303,7 @@ async fn read_chat_stream(
       Some(None) => StreamEnded
       None => IdleTimeout("DeepSeek stream", idle_timeout_ms)
     }
-    sse.buffered_data = false
-    if flush_sse_event(
-        acc,
-        data_lines,
-        on_stream_event~,
-        on_content_delta~,
-        on_reasoning_delta~,
-      ) {
+    if flush() {
       break
     }
     raise error

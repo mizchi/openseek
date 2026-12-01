@@ -6,9 +6,9 @@ struct SymbolNavigationAnchor {
   model : @model.TextModel
   position : @base_common.Position
   range : @base_common.Range
-  model_identity : Int
-  model_version_id : Int
-  surface_generation : Int
+  model_identity : Int32
+  model_version_id : Int32
+  surface_generation : Int32
 }
 
 ///|
@@ -16,7 +16,7 @@ pub fn SymbolNavigationAnchor::from_model(
   model : @model.TextModel,
   position : @base_common.Position,
   range : @base_common.Range,
-  surface_generation : Int,
+  surface_generation : Int32,
 ) -> SymbolNavigationAnchor {
   let position = model.validate_position(position)
   {
@@ -53,7 +53,7 @@ pub fn SymbolNavigationAnchor::range(
 ///|
 pub fn SymbolNavigationAnchor::surface_generation(
   self : SymbolNavigationAnchor,
-) -> Int {
+) -> Int32 {
   self.surface_generation
 }
 
@@ -84,12 +84,13 @@ pub fn SymbolNavigationAnchor::same_snapshot(
 /// Shared command identity and presentation. Surface adapters render these
 /// descriptors in their native command/menu infrastructure; command ids,
 /// labels, keybinding labels, and provider enablement stay centralized here.
+#derive(Eq, Debug)
 pub(all) enum SymbolNavigationCommand {
   RevealDefinition
   PeekDefinition
   GoToReferences
   PeekReferences
-} derive(Eq, Debug)
+}
 
 ///|
 pub fn SymbolNavigationCommand::id(self : SymbolNavigationCommand) -> String {
@@ -102,12 +103,15 @@ pub fn SymbolNavigationCommand::id(self : SymbolNavigationCommand) -> String {
 }
 
 ///|
-pub fn SymbolNavigationCommand::title(self : SymbolNavigationCommand) -> String {
+pub fn SymbolNavigationCommand::title(
+  self : SymbolNavigationCommand,
+  localization~ : @localization.Localization = Localization(),
+) -> String {
   match self {
-    RevealDefinition => "Go to Definition"
-    PeekDefinition => "Peek Definition"
-    GoToReferences => "Go to References"
-    PeekReferences => "Peek References"
+    RevealDefinition => localization.text(GoDefinition)
+    PeekDefinition => localization.text(PeekDefinition)
+    GoToReferences => localization.text(GoReferences)
+    PeekReferences => localization.text(PeekReferences)
   }
 }
 
@@ -218,21 +222,24 @@ priv enum SymbolNavigationQueryKind {
 /// owner. DefinitionAction and ReferencesAction are typed views over this one
 /// mutually-cancelling request stream.
 struct SymbolNavigationAction {
+  localization : @localization.Localization
   languages : @languages.LanguageHandle
   host : SymbolNavigationActionHost
   run_provider_tasks : async (Array[async () -> Unit]) -> Unit
-  mut generation : Int
+  mut generation : Int32
   mut source : @language.CancellationTokenSource?
   mut disposed : Bool
 }
 
 ///|
 pub fn SymbolNavigationAction::SymbolNavigationAction(
+  localization~ : @localization.Localization = Localization(),
   languages : @languages.LanguageHandle,
   host : SymbolNavigationActionHost,
   run_provider_tasks : async (Array[async () -> Unit]) -> Unit,
 ) -> SymbolNavigationAction {
   {
+    localization,
     languages,
     host,
     run_provider_tasks,
@@ -265,7 +272,7 @@ pub fn SymbolNavigationAction::dispose(self : SymbolNavigationAction) -> Unit {
 ///|
 fn SymbolNavigationAction::request_is_current(
   self : SymbolNavigationAction,
-  generation : Int,
+  generation : Int32,
   source : @language.CancellationTokenSource,
   anchor : SymbolNavigationAnchor,
 ) -> Bool {
@@ -281,7 +288,7 @@ fn SymbolNavigationAction::request_is_current(
 ///|
 fn SymbolNavigationAction::result_is_current(
   self : SymbolNavigationAction,
-  generation : Int,
+  generation : Int32,
   anchor : SymbolNavigationAnchor,
 ) -> Bool {
   !self.disposed &&
@@ -355,7 +362,7 @@ struct DefinitionLinkResolver {
   languages : @languages.LanguageHandle
   is_anchor_current : (SymbolNavigationAnchor) -> Bool
   run_provider_tasks : async (Array[async () -> Unit]) -> Unit
-  mut generation : Int
+  mut generation : Int32
   mut source : @language.CancellationTokenSource?
   mut disposed : Bool
 }
@@ -391,7 +398,7 @@ pub fn DefinitionLinkResolver::cancel(self : DefinitionLinkResolver) -> Unit {
 pub fn DefinitionLinkResolver::begin(
   self : DefinitionLinkResolver,
   anchor : SymbolNavigationAnchor,
-) -> Int? {
+) -> Int32? {
   guard !self.disposed &&
     anchor.model_is_current() &&
     (self.is_anchor_current)(anchor) else {
@@ -406,7 +413,7 @@ pub fn DefinitionLinkResolver::begin(
 pub async fn DefinitionLinkResolver::resolve_reserved(
   self : DefinitionLinkResolver,
   anchor : SymbolNavigationAnchor,
-  generation : Int,
+  generation : Int32,
 ) -> Array[@language.Location] noraise {
   guard !self.disposed &&
     self.generation == generation &&
@@ -455,27 +462,41 @@ pub fn DefinitionLinkResolver::dispose(self : DefinitionLinkResolver) -> Unit {
 
 ///|
 fn symbol_navigation_no_result_message(
+  localization~ : @localization.Localization = Localization(),
   kind : SymbolNavigationQueryKind,
   anchor : SymbolNavigationAnchor,
 ) -> String {
   let word = anchor.model().get_word_at_position(anchor.position())
   match (kind, word) {
     (DefinitionQuery, Some(word)) if !word.word.is_empty() =>
-      "No definition found for '\{word.word}'"
+      match localization.language() {
+        SimplifiedChinese => "未找到“\{word.word}”的定义"
+        TraditionalChinese => "未找到“\{word.word}”的定義"
+        Japanese => "「\{word.word}」の定義が見つかりません"
+        English => "No definition found for '\{word.word}'"
+        Spanish => "No se encontró ninguna definición de «\{word.word}»"
+      }
     (ReferencesQuery, Some(word)) if !word.word.is_empty() =>
-      "No references found for '\{word.word}'"
-    (DefinitionQuery, _) => "No definition found"
-    (ReferencesQuery, _) => "No references found"
+      match localization.language() {
+        SimplifiedChinese => "未找到“\{word.word}”的引用"
+        TraditionalChinese => "未找到“\{word.word}”的引用"
+        Japanese => "「\{word.word}」の参照が見つかりません"
+        English => "No references found for '\{word.word}'"
+        Spanish => "No se encontraron referencias de «\{word.word}»"
+      }
+    (DefinitionQuery, _) => localization.text(NoDefinition)
+    (ReferencesQuery, _) => localization.text(NoReferences)
   }
 }
 
 ///|
 fn symbol_navigation_open_failure_message(
+  localization~ : @localization.Localization = Localization(),
   kind : SymbolNavigationQueryKind,
 ) -> String {
   match kind {
-    DefinitionQuery => "Unable to open definition"
-    ReferencesQuery => "Unable to open reference"
+    DefinitionQuery => localization.text(CannotOpenDefinition)
+    ReferencesQuery => localization.text(CannotOpenReference)
   }
 }
 
@@ -501,7 +522,7 @@ fn symbol_navigation_peek_mode(
 fn SymbolNavigationAction::begin(
   self : SymbolNavigationAction,
   anchor : SymbolNavigationAnchor,
-) -> Int? {
+) -> Int32? {
   guard !self.disposed && anchor.model_is_current() else { return None }
   self.cancel()
   self.generation += 1
@@ -520,7 +541,7 @@ async fn SymbolNavigationAction::run_reserved(
   kind : SymbolNavigationQueryKind,
   anchor : SymbolNavigationAnchor,
   config : SymbolNavigationActionConfig,
-  generation : Int,
+  generation : Int32,
 ) -> Unit noraise {
   guard self.result_is_current(generation, anchor) else { return }
   let source = @language.CancellationTokenSource()
@@ -537,7 +558,11 @@ async fn SymbolNavigationAction::run_reserved(
     if !config.mute_message && self.result_is_current(generation, anchor) {
       (self.host.show_message)(
         anchor,
-        symbol_navigation_no_result_message(kind, anchor),
+        symbol_navigation_no_result_message(
+          localization=self.localization,
+          kind,
+          anchor,
+        ),
       )
     }
     return
@@ -554,7 +579,7 @@ async fn SymbolNavigationAction::run_reserved(
     }
     if config.open_in_peek {
       if !config.mute_message && self.result_is_current(generation, anchor) {
-        (self.host.show_message)(anchor, "No preview available")
+        (self.host.show_message)(anchor, self.localization.text(NoPreview))
       }
       return
     }
@@ -575,7 +600,10 @@ async fn SymbolNavigationAction::run_reserved(
     self.result_is_current(generation, anchor) {
     (self.host.show_message)(
       anchor,
-      symbol_navigation_open_failure_message(kind),
+      symbol_navigation_open_failure_message(
+        localization=self.localization,
+        kind,
+      ),
     )
   }
 }
@@ -596,7 +624,7 @@ pub fn DefinitionAction::DefinitionAction(
 pub fn DefinitionAction::begin(
   self : DefinitionAction,
   anchor : SymbolNavigationAnchor,
-) -> Int? {
+) -> Int32? {
   self.action.begin(anchor)
 }
 
@@ -605,7 +633,7 @@ pub async fn DefinitionAction::run_reserved(
   self : DefinitionAction,
   anchor : SymbolNavigationAnchor,
   config : SymbolNavigationActionConfig,
-  generation : Int,
+  generation : Int32,
 ) -> Unit noraise {
   self.action.run_reserved(DefinitionQuery, anchor, config, generation)
 }
@@ -636,7 +664,7 @@ pub fn ReferencesAction::ReferencesAction(
 pub fn ReferencesAction::begin(
   self : ReferencesAction,
   anchor : SymbolNavigationAnchor,
-) -> Int? {
+) -> Int32? {
   self.action.begin(anchor)
 }
 
@@ -645,7 +673,7 @@ pub async fn ReferencesAction::run_reserved(
   self : ReferencesAction,
   anchor : SymbolNavigationAnchor,
   config : SymbolNavigationActionConfig,
-  generation : Int,
+  generation : Int32,
 ) -> Unit noraise {
   self.action.run_reserved(ReferencesQuery, anchor, config, generation)
 }

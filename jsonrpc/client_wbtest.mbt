@@ -20,7 +20,6 @@ impl Transport for FakeTransport with fn send(self, message) {
 ///|
 impl Transport for FakeTransport with fn recv(self) {
   Some(self.inbound.get()) catch {
-    error if @async.is_being_cancelled() => raise error
     _ => None
   }
 }
@@ -52,7 +51,6 @@ impl Transport for SendFailTransport with fn send(self, _message) {
 ///|
 impl Transport for SendFailTransport with fn recv(self) {
   Some(self.inbound.get()) catch {
-    error if @async.is_being_cancelled() => raise error
     _ => None
   }
 }
@@ -64,7 +62,7 @@ impl Transport for SendFailTransport with fn close(self) {
 
 ///|
 /// Spawn the two standing tasks the client needs: reader and writer.
-fn[X] spawn_client(group : @async.TaskGroup[X], client : Client) -> Unit {
+fn spawn_client(group : @async.TaskGroup, client : Client) -> Unit {
   group.spawn_bg(no_wait=true, allow_failure=true, () => {
     client.run_message_pump()
   })
@@ -76,7 +74,7 @@ fn[X] spawn_client(group : @async.TaskGroup[X], client : Client) -> Unit {
 /// standing tasks (reader and writer) the client requires, spawned on `group`.
 /// Tests that must install a handler before the reader starts, or that own the
 /// pump handle themselves, build their client inline instead.
-fn[X] new_client(group : @async.TaskGroup[X]) -> (FakeTransport, Client) {
+fn new_client(group : @async.TaskGroup) -> (FakeTransport, Client) {
   let transport = new_transport()
   let client = Client::Client(transport)
   spawn_client(group, client)
@@ -88,7 +86,7 @@ fn[X] new_client(group : @async.TaskGroup[X]) -> (FakeTransport, Client) {
 fn id_of(request : Json) -> Json {
   match request {
     { "id": id, .. } => id
-    _ => Json::null()
+    _ => null
   }
 }
 
@@ -105,7 +103,7 @@ fn reply_for(request : Json) -> Json {
 
 ///|
 /// Build a JSON-RPC error reply echoing a request's id.
-fn error_for(request : Json, code : Int, message : String) -> Json {
+fn error_for(request : Json, code : Int32, message : String) -> Json {
   {
     "jsonrpc": "2.0",
     "id": id_of(request),
@@ -116,8 +114,7 @@ fn error_for(request : Json, code : Int, message : String) -> Json {
 ///|
 /// Issue a request expected to fail, rendering the outcome as a comparable
 /// string — so an unexpected success is a readable assertion rather than a
-/// hang. The cancellation guard is the easy thing to forget when adding the
-/// next one of these; it lives here now, once.
+/// hang. Cancellation signals propagate past these ordinary error handlers.
 async fn request_outcome(client : Client, method_ : String) -> String {
   try {
     client.request(method_~, params=Json::empty_object()) |> ignore
@@ -125,7 +122,6 @@ async fn request_outcome(client : Client, method_ : String) -> String {
   } catch {
     Failed(code~, message~, data=_) => "failed \{code} \{message}"
     Closed => "closed"
-    error if @async.is_being_cancelled() => raise error
     _ => "other error"
   }
 }
@@ -159,15 +155,13 @@ async test "a delivered reply never waits behind other outstanding requests" {
   @async.with_task_group(group => {
     let (transport, client) = new_client(group)
     group.spawn_bg(no_wait=true, allow_failure=true, () => {
-      client.request(method_="first", params=Json::null()) |> ignore
+      client.request(method_="first", params=null) |> ignore
     })
     group.spawn_bg(no_wait=true, allow_failure=true, () => {
-      client.request(method_="second", params=Json::null()) |> ignore
+      client.request(method_="second", params=null) |> ignore
     })
-    let third = group.spawn(() => {
-      client.request(method_="third", params=Json::null())
-    })
-    let mut third_request = Json::null()
+    let third = group.spawn(() => client.request(method_="third", params=null))
+    let mut third_request = null
     for _ in 0..<3 {
       let sent = transport.outbound.get()
       if sent is { "method": "third", .. } {
@@ -222,7 +216,7 @@ async test "a reply with a null error alongside a result succeeds" {
         "jsonrpc": "2.0",
         "id": id_of(request),
         "result": { "value": 7 },
-        "error": Json::null(),
+        "error": null,
       })
     })
     let result = client.request(method_="probe", params=Json::empty_object())
@@ -257,8 +251,8 @@ async test "peer notifications reach the installed handler" {
   @async.with_task_group(group => {
     let transport = new_transport()
     let client = Client::Client(transport)
-    let seen : Ref[String] = { val: "", }
-    client.set_notification_handler((method_, _params) => seen.val = method_)
+    let mut seen : String = ""
+    client.set_notification_handler((method_, _params) => seen = method_)
     spawn_client(group, client)
     group.spawn_bg(no_wait=true, allow_failure=true, () => {
       let request = transport.outbound.get()
@@ -270,7 +264,7 @@ async test "peer notifications reach the installed handler" {
       transport.inbound.put(reply_for(request))
     })
     client.request(method_="ping", params=Json::empty_object()) |> ignore
-    assert_eq(seen.val, "notifications/message")
+    assert_eq(seen, "notifications/message")
   })
 }
 
@@ -465,16 +459,7 @@ async test "cancelling the reader closes the client and fails in-flight requests
     // Reader with nothing to read (peer never answers); writer drains sends.
     let pump = group.spawn(() => client.run_message_pump())
     group.spawn_bg(no_wait=true, allow_failure=true, () => client.run_writer())
-    let request = group.spawn(() => {
-      try {
-        client.request(method_="ping", params=Json::empty_object()) |> ignore
-        "returned"
-      } catch {
-        Closed => "closed"
-        error if @async.is_being_cancelled() => raise error
-        _ => "other error"
-      }
-    })
+    let request = group.spawn(() => request_outcome(client, "ping"))
     pump.cancel()
     assert_eq(request.wait(), "closed")
     assert_true(client.is_closed())
@@ -483,20 +468,17 @@ async test "cancelling the reader closes the client and fails in-flight requests
 
 ///|
 async test "a request after close raises Closed and notify is a no-op" {
-  @async.with_task_group(group => {
-    let transport = new_transport()
-    let client = Client::Client(transport)
-    client.close()
-    assert_true(client.is_closed())
-    let outcome = request_outcome(client, "ping")
-    assert_eq(outcome, "closed")
-    // notify after close must not raise.
-    client.notify(
-      method_="notifications/initialized",
-      params=Json::empty_object(),
-    )
-    ignore(group)
-  })
+  let transport = new_transport()
+  let client = Client::Client(transport)
+  client.close()
+  assert_true(client.is_closed())
+  let outcome = request_outcome(client, "ping")
+  assert_eq(outcome, "closed")
+  // notify after close must not raise.
+  client.notify(
+    method_="notifications/initialized",
+    params=Json::empty_object(),
+  )
 }
 
 ///|
@@ -511,4 +493,18 @@ async test "notify enqueues an id-less message the writer sends" {
     assert_true(sent is { "method": "notifications/initialized", .. })
     assert_true(!(sent is { "id": _, .. }))
   })
+}
+
+///|
+/// The peer ending the stream closes the client, and the close handler runs
+/// exactly once even when the owner closes it again afterwards.
+async test "the close handler runs once when the peer ends the stream" {
+  let transport = new_transport()
+  let client = Client::Client(transport)
+  let mut closes = 0
+  client.set_close_handler(() => closes += 1)
+  transport.inbound.close()
+  client.run_message_pump()
+  client.close()
+  assert_eq(closes, 1)
 }

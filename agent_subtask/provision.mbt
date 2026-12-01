@@ -28,6 +28,7 @@ pub async fn provision(
   allowed_paths~ : Array[String],
   nonce~ : String,
   parent_session? : String,
+  base? : String,
 ) -> Result[Provisioned, String] {
   guard is_valid_name(name) else {
     return Err(
@@ -48,7 +49,14 @@ pub async fn provision(
   // releases; a cached locked mutex would wedge the repository for the
   // rest of the process.
   defer mutex.release()
-  provision_locked(geometry, name~, allowed_paths~, nonce~, parent_session?)
+  provision_locked(
+    geometry,
+    name~,
+    allowed_paths~,
+    nonce~,
+    parent_session?,
+    base=base.unwrap_or("HEAD"),
+  )
 }
 
 ///|
@@ -58,28 +66,33 @@ async fn provision_locked(
   allowed_paths~ : Array[String],
   nonce~ : String,
   parent_session? : String,
+  base~ : String,
 ) -> Result[Provisioned, String] {
   let origin = geometry.origin_root
   // 1. Reservation check against every non-terminal registry entry.
   let (entries, _) = load_entries(geometry.common_git_dir)
   for existing in entries {
-    if existing.state.is_terminal() {
+    if existing.is_released() {
       continue
     }
     if existing.name == name {
       return Err(
-        "a subtask named \{name} is already active (state \{Repr(existing.state)}); pick another name or integrate/discard it first",
+        "a subtask named \{name} is already active (state \{Repr(existing.state)}); pick another name or wait for it to end",
       )
     }
     if paths_overlap(existing.allowed_paths, allowed_paths) {
       return Err(
-        "allowed_paths overlap active subtask \{existing.name} (\{existing.allowed_paths.join(", ")}); partitions must be disjoint — integrate or discard it first",
+        "allowed_paths overlap active subtask \{existing.name} (\{existing.allowed_paths.join(", ")}); partitions must be disjoint — wait for it to end",
       )
     }
   }
   // 2. Base is pinned BEFORE the worktree exists and passed to git
   //    explicitly, so a HEAD move between steps cannot skew evidence.
-  let base_oid = match git_require(["rev-parse", "HEAD"], cwd=origin) {
+  let base_oid = match
+    git_require(
+      ["rev-parse", "--verify", "--end-of-options", "\{base}^{commit}"],
+      cwd=origin,
+    ) {
     Ok(output) => output.trim().to_owned()
     Err(reason) => return Err(reason)
   }
@@ -87,7 +100,6 @@ async fn provision_locked(
   match git_require(["ls-tree", "-r", "-z", base_oid], cwd=origin) {
     Ok(listing) =>
       for record in listing.split("\u{0}") {
-        let record = record.to_owned()
         guard record.contains(" 160000 ") || record.has_prefix("160000 ") else {
           continue
         }
@@ -106,24 +118,26 @@ async fn provision_locked(
   }
   // 4. Keep .worktrees/ out of status noise, idempotently.
   let exclude = "\{geometry.common_git_dir}/info/exclude"
-  let existing_exclude = @fs.read_file(exclude).text() catch {
-    error if @async.is_being_cancelled() => raise error
-    _ => ""
-  }
+  let existing_exclude = @fs.read_text(exclude) catch { _ => "" }
   if !existing_exclude.split("\n").any(line => line == ".worktrees/") {
-    @fs.write_file(
+    @fs.write_text(
       exclude,
       "\{existing_exclude}\{if existing_exclude == "" || existing_exclude.has_suffix("\n") { "" } else { "\n" }}.worktrees/\n",
       create_mode=CreateOrTruncate,
     ) catch {
-      error if @async.is_being_cancelled() => raise error
       _ => ()
     }
   }
   // 5. Reservation becomes visible BEFORE the worktree exists: a crash
   //    between the two leaves a Provisioning entry naming what to clean.
   let branch = "openseek/\{name}--\{nonce}"
-  let worker_root_spelled = "\{origin}/.worktrees/\{name}"
+  // Its own directory, like its branch: a released slice of the same name
+  // may still hold its worktree there.
+  let directory = ".worktrees/\{name}--\{nonce}"
+  let worker_root_spelled = "\{origin}/\{directory}"
+  guard !(@fs.exists(worker_root_spelled) catch { _ => false }) else {
+    return Err("\{worker_root_spelled} already exists")
+  }
   let mut entry : SubtaskEntry = {
     schema_version: 1,
     name,
@@ -138,6 +152,8 @@ async fn provision_locked(
     commit_oid: None,
     origin_head_before: None,
     conflict_paths: [],
+    defects: [],
+    handed_off: false,
   }
   match save_entry(geometry.common_git_dir, entry) {
     Ok(_) => ()
@@ -146,7 +162,7 @@ async fn provision_locked(
   // 6. The worktree itself, pinned to the recorded base.
   match
     git_require(
-      ["worktree", "add", ".worktrees/\{name}", "-b", branch, base_oid],
+      ["worktree", "add", directory, "-b", branch, base_oid],
       cwd=origin,
       timeout_ms=60_000,
     ) {
@@ -161,7 +177,7 @@ async fn provision_locked(
   let worker_root = canonical(worker_root_spelled)
   let admin = match
     git_require(["rev-parse", "--absolute-git-dir"], cwd=worker_root) {
-    Ok(output) => canonical(output.trim().to_owned())
+    Ok(output) => canonical(output.trim())
     Err(reason) => {
       let _ = rollback_provision(geometry, entry)
       return Err(reason)
@@ -194,8 +210,7 @@ async fn remove_worktree_and_branch(
   entry : SubtaskEntry,
   force~ : Bool,
 ) -> Unit {
-  @fs.rmdir(entry.worker_root, recursive=true) catch {
-    error if @async.is_being_cancelled() => raise error
+  @fs.remove(entry.worker_root, recursive=true) catch {
     _ => ()
   }
   let _ = git_run(["worktree", "prune"], cwd=origin)
@@ -210,9 +225,7 @@ async fn remove_worktree_and_branch(
 /// registry entry, in that order, each best-effort.
 async fn rollback_provision(geometry : Geometry, entry : SubtaskEntry) -> Unit {
   remove_worktree_and_branch(geometry.origin_root, entry, force=true)
-  let dir = registry_dir(geometry.common_git_dir)
-  @fs.remove("\{dir}/\{entry.name}--\{entry.nonce}.json") catch {
-    error if @async.is_being_cancelled() => raise error
+  @fs.remove(entry_path(geometry.common_git_dir, entry)) catch {
     _ => ()
   }
 }
@@ -220,8 +233,8 @@ async fn rollback_provision(geometry : Geometry, entry : SubtaskEntry) -> Unit {
 ///|
 fn is_valid_name(name : String) -> Bool {
   name.length() <= 40 &&
-  name is ['a'..='z' | '0'..='9', .. rest] &&
-  rest.iter().all(ch => ch is ('a'..='z' | '0'..='9' | '-'))
+  name is ['a'..<='z' | '0'..<='9', .. rest] &&
+  rest.all(ch => ch is ('a'..<='z' | '0'..<='9' | '-'))
 }
 
 ///|
@@ -229,19 +242,13 @@ fn is_valid_name(name : String) -> Bool {
 /// snapshots). Failure is fine — the worker just pays the download.
 async fn copy_mooncakes(origin : String, worker_root : String) -> Unit {
   let source = "\{origin}/.mooncakes"
-  guard (@fs.exists(source) catch {
-    error if @async.is_being_cancelled() => raise error
-    _ => false
-  }) else {
-    return
-  }
+  guard (@fs.exists(source) catch { _ => false }) else { return }
   let _ = @process.run(
     "cp",
     ["-R", source, "\{worker_root}/.mooncakes"],
     inherit_env=true,
   ) catch {
-    error if @async.is_being_cancelled() => raise error
-    _ => 1
+    _ => return
   }
 }
 
@@ -275,12 +282,10 @@ fn normalize_allowed_paths(
     guard !cleaned.contains("\\") else {
       return Err("allowed_paths entries must use forward slashes: \{prefix}")
     }
-    for part in cleaned.split("/") {
-      guard !(part.to_owned() is ("" | "." | "..")) else {
-        return Err(
-          "allowed_paths entries must not contain empty, `.`, or `..` components: \{prefix}",
-        )
-      }
+    guard !cleaned.split("/").any(part => part is ("" | "." | "..")) else {
+      return Err(
+        "allowed_paths entries must not contain empty, `.`, or `..` components: \{prefix}",
+      )
     }
     if !normalized.contains(cleaned) {
       normalized.push(cleaned)

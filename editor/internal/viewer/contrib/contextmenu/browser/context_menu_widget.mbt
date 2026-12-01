@@ -25,14 +25,15 @@ priv struct ContextMenuSubmenuView {
   entries : Array[ContextMenuEntry]
   item_nodes : Array[ContextMenuItemNode?]
   listeners : Array[@base_common.Disposable]
-  parent_entry_index : Int
-  mut focused_entry_index : Int
+  parent_entry_index : Int32
+  mut focused_entry_index : Int32
 }
 
 ///|
 /// One reusable browser menu owned for a Viewer's entire contribution
 /// lifetime. Each `show` replaces the transient entry DOM and listeners.
 struct ContextMenuWidget {
+  localization : @localization.Localization
   container : @rdom.Element
   mut menu : @rdom.Element
   callbacks : ContextMenuWidgetCallbacks
@@ -43,7 +44,7 @@ struct ContextMenuWidget {
   mut submenu_show_timer : @base_common.Disposable?
   mut submenu_hide_timer : @base_common.Disposable?
   mut focus_to_return : @rdom.Element?
-  mut focused_entry_index : Int
+  mut focused_entry_index : Int32
   mut theme : String
   mut visible : Bool
   mut disposed : Bool
@@ -51,6 +52,7 @@ struct ContextMenuWidget {
 
 ///|
 pub fn ContextMenuWidget::ContextMenuWidget(
+  localization~ : @localization.Localization = Localization(),
   callbacks : ContextMenuWidgetCallbacks,
 ) -> ContextMenuWidget {
   let document = @rdom.document()
@@ -66,7 +68,7 @@ pub fn ContextMenuWidget::ContextMenuWidget(
   let action_bar = document.create_element("div")
   action_bar.set_attribute("class", "monaco-action-bar vertical")
   action_bar.set_attribute("role", "menu")
-  action_bar.set_attribute("aria-label", "Editor Context Menu")
+  action_bar.set_attribute("aria-label", localization.text(EditorContextMenu))
   action_bar.set_attribute("tabindex", "-1")
   let actions = document.create_element("div")
   actions.set_attribute("class", "actions-container")
@@ -74,6 +76,7 @@ pub fn ContextMenuWidget::ContextMenuWidget(
   menu.append_child(action_bar.as_node())
   container.append_child(menu.as_node())
   {
+    localization,
     container,
     menu,
     callbacks,
@@ -106,7 +109,7 @@ pub fn ContextMenuWidget::show(
   client_y : Double,
   theme : String,
   theme_source? : @rdom.Element,
-  auto_select_first? : Bool = false,
+  auto_select_first~ : Bool = false,
 ) -> Bool {
   if self.disposed {
     return false
@@ -162,7 +165,7 @@ pub fn ContextMenuWidget::show(
 /// execution; all dismissal paths report cancellation.
 pub fn ContextMenuWidget::hide(
   self : ContextMenuWidget,
-  was_cancelled? : Bool = true,
+  was_cancelled~ : Bool = true,
 ) -> Unit {
   if !self.visible {
     return
@@ -211,7 +214,10 @@ fn ContextMenuWidget::rebuild_menu_shell(self : ContextMenuWidget) -> Unit {
   let action_bar = document.create_element("div")
   action_bar.set_attribute("class", "monaco-action-bar vertical")
   action_bar.set_attribute("role", "menu")
-  action_bar.set_attribute("aria-label", "Editor Context Menu")
+  action_bar.set_attribute(
+    "aria-label",
+    self.localization.text(EditorContextMenu),
+  )
   action_bar.set_attribute("tabindex", "-1")
   let actions = document.create_element("div")
   actions.set_attribute("class", "actions-container")
@@ -225,11 +231,16 @@ fn ContextMenuWidget::rebuild_menu_shell(self : ContextMenuWidget) -> Unit {
 fn ContextMenuWidget::root_actions_node(
   self : ContextMenuWidget,
 ) -> @rdom.Element {
-  self.menu.get_children()[0].get_children()[0]
+  self.menu.get_children().item(0).unwrap().get_children().item(0).unwrap()
 }
 
 ///|
 fn ContextMenuWidget::rebuild_root_menu(self : ContextMenuWidget) -> Unit {
+  self.menu
+  .get_children()
+  .item(0)
+  .unwrap()
+  .set_attribute("aria-label", self.localization.text(EditorContextMenu))
   self.root_actions_node().set_inner_html("")
   self.item_nodes = []
   for index, entry in self.entries {
@@ -253,7 +264,7 @@ fn ContextMenuWidget::rebuild_root_menu(self : ContextMenuWidget) -> Unit {
 ///|
 fn ContextMenuWidget::install_root_item_listeners(
   self : ContextMenuWidget,
-  index : Int,
+  index : Int32,
   entry : ContextMenuEntry,
   node : ContextMenuItemNode,
 ) -> Unit {
@@ -361,7 +372,7 @@ fn ContextMenuWidget::run_action(
 ///|
 fn ContextMenuWidget::focus_root_entry(
   self : ContextMenuWidget,
-  index : Int,
+  index : Int32,
   pointer_driven~ : Bool,
 ) -> Unit {
   guard index >= 0 && index < self.item_nodes.length() else { return }
@@ -377,7 +388,7 @@ fn ContextMenuWidget::focus_root_entry(
 ///|
 fn ContextMenuWidget::focus_relative_root(
   self : ContextMenuWidget,
-  direction : Int,
+  direction : Int32,
 ) -> Unit {
   let next = next_context_menu_item_index(
     self.item_nodes,
@@ -403,7 +414,7 @@ fn ContextMenuWidget::focus_root_boundary(
 ///|
 fn ContextMenuWidget::root_entry_is_submenu(
   self : ContextMenuWidget,
-  index : Int,
+  index : Int32,
 ) -> Bool {
   index >= 0 &&
   index < self.entries.length() &&
@@ -413,7 +424,7 @@ fn ContextMenuWidget::root_entry_is_submenu(
 ///|
 fn ContextMenuWidget::schedule_open_submenu(
   self : ContextMenuWidget,
-  index : Int,
+  index : Int32,
 ) -> Unit {
   self.cancel_submenu_show_timer()
   self.cancel_submenu_hide_timer()
@@ -451,7 +462,7 @@ fn ContextMenuWidget::schedule_close_submenu(self : ContextMenuWidget) -> Unit {
 ///|
 fn ContextMenuWidget::open_submenu(
   self : ContextMenuWidget,
-  index : Int,
+  index : Int32,
   focus_first~ : Bool,
 ) -> Unit {
   guard self.visible && index >= 0 && index < self.entries.length() else {
@@ -472,7 +483,11 @@ fn ContextMenuWidget::open_submenu(
   }
   guard self.item_nodes[index] is Some(parent_node) else { return }
   parent_node.action.set_attribute("aria-expanded", "true")
-  let submenu = build_context_submenu(entries, index)
+  let submenu = build_context_submenu(
+    localization=self.localization,
+    entries,
+    index,
+  )
   submenu.container.set_attribute("data-theme", self.theme)
   copy_context_menu_theme(submenu.container, self.container)
   self.submenu = Some(submenu)
@@ -608,7 +623,7 @@ fn ContextMenuWidget::handle_keydown(
 ///|
 fn ContextMenuWidget::focus_submenu_entry(
   self : ContextMenuWidget,
-  index : Int,
+  index : Int32,
   pointer_driven~ : Bool,
 ) -> Unit {
   guard self.submenu is Some(submenu) else { return }
@@ -622,7 +637,7 @@ fn ContextMenuWidget::focus_submenu_entry(
 ///|
 fn ContextMenuWidget::focus_relative_submenu(
   self : ContextMenuWidget,
-  direction : Int,
+  direction : Int32,
 ) -> Unit {
   guard self.submenu is Some(submenu) else { return }
   let next = next_context_menu_item_index(
@@ -755,8 +770,9 @@ fn ContextMenuWidget::clear_show_state(self : ContextMenuWidget) -> Unit {
 
 ///|
 fn build_context_submenu(
+  localization~ : @localization.Localization = Localization(),
   entries : Array[ContextMenuEntry],
-  parent_entry_index : Int,
+  parent_entry_index : Int32,
 ) -> ContextMenuSubmenuView {
   let document = @rdom.document()
   let container = document.create_element("div")
@@ -769,7 +785,7 @@ fn build_context_submenu(
   let action_bar = document.create_element("div")
   action_bar.set_attribute("class", "monaco-action-bar vertical")
   action_bar.set_attribute("role", "menu")
-  action_bar.set_attribute("aria-label", "Peek")
+  action_bar.set_attribute("aria-label", localization.text(PeekLabel))
   action_bar.set_attribute("tabindex", "-1")
   let actions = document.create_element("div")
   actions.set_attribute("class", "actions-container")
@@ -883,7 +899,7 @@ fn build_context_menu_separator() -> @rdom.Element {
 ///|
 fn update_context_menu_focus(
   nodes : Array[ContextMenuItemNode?],
-  focused_index : Int,
+  focused_index : Int32,
   pointer_driven : Bool,
 ) -> Unit {
   for index, maybe_node in nodes {
@@ -908,9 +924,9 @@ fn update_context_menu_focus(
 ///|
 fn next_context_menu_item_index(
   nodes : Array[ContextMenuItemNode?],
-  current : Int,
-  direction : Int,
-) -> Int {
+  current : Int32,
+  direction : Int32,
+) -> Int32 {
   guard nodes.length() > 0 else { return -1 }
   let step = if direction < 0 { -1 } else { 1 }
   for _ in 0..<nodes.length(); index = current {
@@ -934,7 +950,7 @@ fn next_context_menu_item_index(
 fn context_menu_boundary_index(
   nodes : Array[ContextMenuItemNode?],
   first : Bool,
-) -> Int {
+) -> Int32 {
   if first {
     for index, node in nodes {
       if node is Some(_) {
@@ -977,105 +993,31 @@ fn context_menu_viewport_size(element : @rdom.Element) -> ContextMenuSize {
 }
 
 ///|
-extern "js" fn append_context_menu_to_body(element : @rdom.Element) -> Bool =
-  #| (element) => {
-  #|   const body = element?.ownerDocument?.body ?? globalThis.document?.body;
-  #|   if (!body) return false;
-  #|   body.appendChild(element);
-  #|   return true;
-  #| }
-
-///|
-extern "js" fn context_menu_active_element(
-  element : @rdom.Element,
-) -> @rdom.Element =
-  #| (element) => element?.ownerDocument?.activeElement ?? element
-
-///|
-extern "js" fn context_menu_has_active_element(element : @rdom.Element) -> Bool =
-  #| (element) => Boolean(element?.ownerDocument?.activeElement)
-
-///|
-extern "js" fn context_menu_event_inside(
-  event : @rdom.Event,
-  element : @rdom.Element,
-) -> Bool =
-  #| (event, element) => {
-  #|   const target = event?.target;
-  #|   return Boolean(target && element?.contains?.(target));
-  #| }
-
-///|
-extern "js" fn context_menu_viewport_width(element : @rdom.Element) -> Double =
-  #| (element) => {
-  #|   const doc = element?.ownerDocument;
-  #|   const win = doc?.defaultView ?? globalThis.window;
-  #|   return win?.visualViewport?.width
-  #|     ?? win?.innerWidth
-  #|     ?? doc?.documentElement?.clientWidth
-  #|     ?? doc?.body?.clientWidth
-  #|     ?? 0;
-  #| }
-
-///|
-extern "js" fn context_menu_viewport_height(element : @rdom.Element) -> Double =
-  #| (element) => {
-  #|   const doc = element?.ownerDocument;
-  #|   const win = doc?.defaultView ?? globalThis.window;
-  #|   return win?.visualViewport?.height
-  #|     ?? win?.innerHeight
-  #|     ?? doc?.documentElement?.clientHeight
-  #|     ?? doc?.body?.clientHeight
-  #|     ?? 0;
-  #| }
-
-///|
-extern "js" fn context_menu_add_window_blur_listener(
-  element : @rdom.Element,
-  listener : () -> Unit,
-) -> Unit =
-  #| (element, listener) => {
-  #|   (element?.ownerDocument?.defaultView ?? globalThis.window)
-  #|     ?.addEventListener?.('blur', listener);
-  #| }
-
-///|
-extern "js" fn context_menu_remove_window_blur_listener(
-  element : @rdom.Element,
-  listener : () -> Unit,
-) -> Unit =
-  #| (element, listener) => {
-  #|   (element?.ownerDocument?.defaultView ?? globalThis.window)
-  #|     ?.removeEventListener?.('blur', listener);
-  #| }
-
-///|
-/// Copies only the inherited theme tokens consumed by this detached body-level
-/// overlay. `getComputedStyle` is the missing browser primitive; the token
-/// list is presentation data, not command policy.
-extern "js" fn copy_context_menu_theme(
+/// Copy inherited tokens to the detached body-level menu, using its source realm.
+fn copy_context_menu_theme(
   target : @rdom.Element,
   source : @rdom.Element,
-) -> Unit =
-  #| (target, source) => {
-  #|   const win = source?.ownerDocument?.defaultView ?? globalThis.window;
-  #|   if (!win?.getComputedStyle || !target?.style) return;
-  #|   const style = win.getComputedStyle(source);
-  #|   for (const name of [
-  #|     '--vscode-menu-background',
-  #|     '--vscode-menu-foreground',
-  #|     '--vscode-menu-selectionBackground',
-  #|     '--vscode-menu-selectionForeground',
-  #|     '--vscode-menu-selectionBorder',
-  #|     '--vscode-menu-separatorBackground',
-  #|     '--vscode-menu-border',
-  #|     '--vscode-shadow-lg',
-  #|     '--vscode-widget-shadow',
-  #|     '--vscode-cornerRadius-medium',
-  #|     '--vscode-cornerRadius-large',
-  #|     '--ui-font-family'
-  #|   ]) {
-  #|     const value = style.getPropertyValue(name);
-  #|     if (value) target.style.setProperty(name, value);
-  #|   }
-  #| }
+) -> Unit {
+  let document : @js.Value = @js.Value::cast_from(source).get_with_string(
+    "ownerDocument",
+  )
+  let window : @js.Nullable[@rdom.Window] = document.get_with_string(
+    "defaultView",
+  )
+  let style = window
+    .to_option()
+    .unwrap_or(@rdom.window())
+    .get_computed_style(source)
+  for
+    name in [
+      "--vscode-menu-background", "--vscode-menu-foreground", "--vscode-menu-selectionBackground",
+      "--vscode-menu-selectionForeground", "--vscode-menu-selectionBorder", "--vscode-menu-separatorBackground",
+      "--vscode-menu-border", "--vscode-shadow-lg", "--vscode-widget-shadow", "--vscode-cornerRadius-medium",
+      "--vscode-cornerRadius-large", "--ui-font-family", "--ui-font-size",
+    ] {
+    let value = style.get_property_value(name)
+    if !value.is_empty() {
+      @base_browser.set_style_property(target, name, value)
+    }
+  }
+}

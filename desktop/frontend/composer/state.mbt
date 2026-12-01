@@ -1,39 +1,44 @@
 ///|
 /// Which provider owns the visible completion token.
+#derive(Eq)
 priv enum CompletionKind {
   SlashCommands
   SkillMentions
   Symbols
   Files
-} derive(Eq)
+}
 
 ///|
 /// One completion row and the payload applied when it is accepted.
+#derive(Eq)
 priv struct CompletionItem {
   label : String
   detail : String
   command : String
   insert : String
+  prompt : String?
   path : String?
   range : @common.Range?
-} derive(Eq)
+}
 
 ///|
 /// The open completion menu for one local composer entry.
+#derive(Eq)
 priv struct Completion {
   kind : CompletionKind
   menu : Menu[CompletionItem]
-} derive(Eq)
+}
 
 ///|
 /// Results from the last workspace-symbol request. Owner, root, and query are
 /// all part of the cache identity so navigation cannot reuse stale rows.
+#derive(Eq)
 priv struct SymbolCache {
-  owner : @interop.ConversationKey?
+  owner : @interop.ConversationIdentity?
   root : @common.Uri?
   query : String
   items : Array[CompletionItem]
-} derive(Eq)
+}
 
 ///|
 fn SymbolCache::SymbolCache() -> SymbolCache {
@@ -49,6 +54,7 @@ fn CompletionItem::slash_commands(
     detail: command.detail,
     command: command.command,
     insert: "",
+    prompt: command.prompt,
     path: None,
     range: None,
   })
@@ -90,6 +96,7 @@ fn CompletionItem::from_symbol(symbol : @symbols.Symbol) -> CompletionItem {
     } else {
       "`\{symbol.name}` — \{location} "
     },
+    prompt: None,
     path: if symbol.path.is_empty() {
       None
     } else {
@@ -118,13 +125,69 @@ pub fn Draft::with_mention(self : Draft, mention : Mention) -> Draft {
 }
 
 ///|
+/// The shell command a draft holds, or `None` when it is an ordinary prompt.
+///
+/// Shell mode is a property of the draft itself rather than separate composer
+/// state: in a conversation that offers it, a draft whose text begins with `!`
+/// and carries no chips or images is a command — the TUI's `!` mode. The mode
+/// therefore survives navigation and draft recovery with the text, and
+/// deleting the `!` leaves it. Goal editing never is.
+fn Input::shell_command(self : Input, draft : Draft) -> String? {
+  guard self.shell_available &&
+    self.goal.draft is None &&
+    draft.mentions.is_empty() &&
+    draft.images.is_empty() &&
+    draft.task is [.. "!", .. command] else {
+    return None
+  }
+  Some(command.to_owned())
+}
+
+///|
+/// Consume one separator, preserving every character of the user's message.
+fn Input::feedback_message(self : Input, draft : Draft) -> String? {
+  guard self.goal.draft is None &&
+    self.slash_commands.any(command => command.command == "feedback") else {
+    return None
+  }
+  feedback_body(draft.task)
+}
+
+///|
+fn feedback_body(task : String) -> String? {
+  guard task.strip_prefix("/feedback") is Some(rest) else { return None }
+  match rest {
+    "" => Some("")
+    [' ' | '\t' | '\n' | '\r', .. message] => Some(message.to_owned())
+    _ => None
+  }
+}
+
+///|
+/// The draft as sent: one that is a prompt command's label, optionally
+/// followed by text, becomes that command's prompt followed by the text.
+fn Input::expanded(self : Input, draft : Draft) -> Draft {
+  for command in self.slash_commands {
+    guard command.prompt is Some(prompt) &&
+      draft.task.strip_prefix(command.label) is Some(rest) &&
+      rest is ("" | [' ' | '\n', ..]) else {
+      continue
+    }
+    let rest = rest.trim()
+    let task = if rest.is_empty() { prompt } else { "\{prompt} \{rest}" }
+    return { ..draft, task, }
+  }
+  draft
+}
+
+///|
 /// Encode the typed text and chips into the durable prompt sent to the engine.
 pub fn Draft::prompt(self : Draft) -> String {
   @mention_context.encode(self.mentions.map(mention => mention.ref_), self.task)
 }
 
 ///|
-fn Draft::without_mention(self : Draft, index : Int) -> Draft {
+pub fn Draft::without_mention(self : Draft, index : Int32) -> Draft {
   guard self.mentions.get(index) is Some(_) else { return self }
   let mentions = self.mentions.copy()
   ignore(mentions.remove(index))
@@ -141,29 +204,69 @@ fn Draft::reconciled(self : Draft, source~ : Draft, incoming~ : Draft) -> Draft 
   } else if incoming.task.is_empty() || incoming.task == self.task {
     self.task
   } else {
-    incoming.task + "\n\n" + self.task
+    "\{incoming.task}\n\n\{self.task}"
   }
   let mentions = if incoming.mentions == source.mentions {
     self.mentions
   } else if self.mentions == source.mentions {
     incoming.mentions
   } else {
-    let mut merged = { ..self, task, }
+    let mut merged : Draft = {
+      ..self,
+      task,
+      mentions: self.mentions.filter(mention => {
+        !(mention.ref_ is @mention_context.ReviewChanges(_)) &&
+        (
+          !source.mentions.contains(mention) ||
+          incoming.mentions.contains(mention)
+        )
+      }),
+    }
     for mention in incoming.mentions {
-      let externally_added = source.mentions
-        .iter()
-        .all(existing => existing.ref_ != mention.ref_)
+      if mention.ref_ is @mention_context.ReviewChanges(_) {
+        merged = merged.with_mention(mention)
+      }
+    }
+    for mention in incoming.mentions {
+      let externally_added = source.mentions.all(existing => {
+        existing.ref_ != mention.ref_
+      })
       if externally_added {
         merged = merged.with_mention(mention)
       }
     }
     merged.mentions
   }
-  { task, mentions, }
+  let images = if incoming.images == source.images {
+    self.images
+  } else if self.images == source.images {
+    incoming.images
+  } else {
+    let images = self.images.copy()
+    let retained = incoming.images.copy()
+    for image in source.images {
+      // Remove each acknowledged occurrence once: adding the same image
+      // again while its first copy is sending still creates a new draft.
+      match retained.search_by(existing => existing == image) {
+        Some(index) => ignore(retained.remove(index))
+        None =>
+          if images.search_by(existing => existing == image) is Some(index) {
+            ignore(images.remove(index))
+          }
+      }
+    }
+    [
+      ..images,
+      ..incoming.images.filter(image => {
+        !source.images.contains(image) && !self.images.contains(image)
+      }),
+    ]
+  }
+  { task, mentions, images, }
 }
 
 ///|
-fn FileIndex::epoch(self : FileIndex) -> Int {
+fn FileIndex::epoch(self : FileIndex) -> Int32 {
   match self {
     FileIndexEmpty(epoch~)
     | FileIndexLoading(epoch~)
@@ -209,9 +312,9 @@ fn Input::completion(
   self : Input,
   text : String,
   symbols : SymbolCache,
-  owner : @interop.ConversationKey,
-  files? : Array[@files.Match] = [],
-  files_loading? : Bool = false,
+  owner : @interop.ConversationIdentity,
+  files~ : Array[@files.Match] = [],
+  files_loading~ : Bool = false,
 ) -> Completion? {
   guard Trigger::parse(text, inline_markers="$#@") is Some(trigger) &&
     CompletionKind::of_trigger(trigger) is Some(kind) else {
@@ -224,16 +327,20 @@ fn Input::completion(
           trigger.matches([item.label])
         })
       } else {
-        self.installed_skills
-        .filter(skill => trigger.matches([skill.name, skill.description]))
-        .map(skill => CompletionItem::{
-          label: "$\{skill.name}",
-          detail: skill.description,
-          command: "",
-          insert: "\{skill.name} ",
-          path: None,
-          range: None,
-        })
+        [
+          for skill in self.installed_skills if skill.enabled &&
+          trigger.matches([skill.name, skill.description]) => {
+            CompletionItem::{
+              label: "$\{skill.name}",
+              detail: skill.description,
+              command: "",
+              insert: "\{skill.name} ",
+              prompt: None,
+              path: None,
+              range: None,
+            }
+          }
+        ]
       }
       if items.is_empty() {
         None
@@ -249,6 +356,10 @@ fn Input::completion(
       }
     }
     Symbols => {
+      guard self.root is Some(_) &&
+        (owner is Host(_) || self.cloud_access is Some(_)) else {
+        return None
+      }
       let items = symbols.items.filter(item => {
         trigger.matches([item.label, item.detail])
       })
@@ -264,11 +375,13 @@ fn Input::completion(
       })
     }
     Files => {
+      guard self.root is Some(_) else { return None }
       let items = files.map(file => CompletionItem::{
         label: file.name,
         detail: file.path.0,
         command: "",
         insert: file.path.0,
+        prompt: None,
         path: Some(file.path.0),
         range: None,
       })
@@ -281,5 +394,76 @@ fn Input::completion(
         ),
       })
     }
+  }
+}
+
+///|
+/// Replace the live search selection while retaining unrelated mentions.
+/// The draft holds at most one semantic mention: the selection currently
+/// shown in the Search explorer.
+pub fn Draft::with_semantic_selection(
+  self : Draft,
+  reference : @mention_context.SemanticSearchReference?,
+) -> Draft {
+  let mentions = self.mentions.filter(mention => {
+    !(mention.ref_
+    is (@mention_context.SemanticSearch(_)
+    | @mention_context.SemanticSearchArtifact(_)))
+  })
+  if reference is Some(reference) {
+    mentions.push({
+      ref_: @mention_context.SemanticSearch(reference),
+      range: None,
+    })
+  }
+  { ..self, mentions, }
+}
+
+///|
+/// Keep each explicitly accepted Office quotation. Accepting the same payload
+/// again is idempotent; None clears Office quotations without changing others.
+pub fn Draft::with_office_selection(
+  self : Draft,
+  materialized : String?,
+) -> Draft {
+  let mentions = match materialized {
+    None =>
+      self.mentions.filter(mention => {
+        !(mention.ref_ is @mention_context.OfficeSelection(_))
+      })
+    Some(materialized) => {
+      let ref_ = @mention_context.OfficeSelection(materialized~)
+      if self.mentions.any(mention => mention.ref_ == ref_) {
+        return self
+      }
+      let mentions = self.mentions.copy()
+      mentions.push({ ref_, range: None, })
+      mentions
+    }
+  }
+  { ..self, mentions, }
+}
+
+///|
+/// Review selections are root-authored, just like editor feedback. Ordinary
+/// local chips keep their exact selection ranges while these are reconciled.
+pub fn Draft::with_review_changes(
+  self : Draft,
+  selection : @mention_context.ReviewChanges,
+  adding~ : Bool,
+) -> Draft {
+  let refs = @mention_context.with_review_changes(
+    self.mentions.map(mention => mention.ref_),
+    selection,
+    adding~,
+  )
+  {
+    ..self,
+    mentions: refs.map(ref_ => {
+      match self.mentions.search_by(mention => mention.ref_ == ref_) {
+        Some(index) => self.mentions[index]
+        None => { ref_, range: None, }
+      }
+    }),
   }
 }

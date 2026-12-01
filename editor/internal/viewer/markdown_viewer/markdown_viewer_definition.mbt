@@ -19,7 +19,7 @@ priv struct MarkdownViewerWidgetDefinitionBridge {
   viewer : MarkdownViewerWidget
   view : @markdown_document.MarkdownDocumentView
   model : @model.TextModel
-  attach_generation : Int
+  attach_generation : Int32
   listeners : Array[@base_common.Disposable]
   navigation_action : @goto_symbol.SymbolNavigationAction
   definition_action : @goto_symbol.DefinitionAction
@@ -32,7 +32,7 @@ priv struct MarkdownViewerWidgetDefinitionBridge {
   mut mouse_down_target : MarkdownViewerWidgetDefinitionTarget?
   mut last_client_x : Double
   mut last_client_y : Double
-  mut surface_generation : Int
+  mut surface_generation : Int32
   mut active : Bool
   mut disposed : Bool
 }
@@ -51,17 +51,18 @@ fn MarkdownViewerWidgetDefinitionBridge::MarkdownViewerWidgetDefinitionBridge(
   viewer : MarkdownViewerWidget,
   view : @markdown_document.MarkdownDocumentView,
   model : @model.TextModel,
-  attach_generation : Int,
+  attach_generation : Int32,
 ) -> MarkdownViewerWidgetDefinitionBridge {
-  let bridge_slot : Ref[MarkdownViewerWidgetDefinitionBridge?] = Ref(None)
+  let mut bridge_slot : MarkdownViewerWidgetDefinitionBridge? = None
   let anchor_is_current = anchor => {
-    bridge_slot.val.map_or(false, bridge => bridge.anchor_is_current(anchor))
+    bridge_slot.map_or(false, bridge => bridge.anchor_is_current(anchor))
   }
   let navigation_action = @goto_symbol.SymbolNavigationAction(
+    localization=viewer.services.localization,
     viewer.services.languages(),
     {
       prepare_navigation: () => {
-        if bridge_slot.val is Some(bridge) {
+        if bridge_slot is Some(bridge) {
           bridge.prepare_navigation()
         }
       },
@@ -69,18 +70,18 @@ fn MarkdownViewerWidgetDefinitionBridge::MarkdownViewerWidgetDefinitionBridge(
       // `open_location` is async, so its body stays a match rather than moving
       // into a non-async `map_or` closure.
       open_location: (_anchor, location, mode, _source) => {
-        match bridge_slot.val {
+        match bridge_slot {
           Some(bridge) => bridge.open_location(location, mode)
           None => false
         }
       },
       open_in_peek: (anchor, mode, locations) => {
-        bridge_slot.val.map_or(false, bridge => {
+        bridge_slot.map_or(false, bridge => {
           bridge.open_in_peek(anchor, mode, locations)
         })
       },
       show_message: (_anchor, message) => {
-        if bridge_slot.val is Some(bridge) {
+        if bridge_slot is Some(bridge) {
           bridge.show_message(message)
         }
       },
@@ -96,33 +97,39 @@ fn MarkdownViewerWidgetDefinitionBridge::MarkdownViewerWidgetDefinitionBridge(
     .preview_factory()
     .map(preview_factory => {
       @references_browser.ReferencesController(
+        localization=viewer.services.localization,
         {
           is_anchor_current: anchor_is_current,
           mount: (root, anchor) => {
-            bridge_slot.val.bind(bridge => bridge.mount_peek(root, anchor))
+            bridge_slot.bind(bridge => bridge.mount_peek(root, anchor))
           },
           reveal_anchor: anchor => {
-            if bridge_slot.val is Some(bridge) {
+            if bridge_slot is Some(bridge) {
               bridge.reveal_anchor(anchor)
             }
           },
-          restore_source_focus: () => viewer.focus(),
+          restore_source_focus: anchor => {
+            if anchor_is_current(anchor) {
+              viewer.focus()
+            }
+          },
           // `open_location` is async, so its body stays a match rather than
           // moving into a non-async `map_or` closure.
           open_location: (location, mode, _source) => {
-            match bridge_slot.val {
+            match bridge_slot {
               Some(bridge) => bridge.open_location(location, mode)
               None => false
             }
           },
           show_message: (_anchor, message) => {
-            if bridge_slot.val is Some(bridge) {
+            if bridge_slot is Some(bridge) {
               bridge.show_message(message)
             }
           },
         },
         preview_factory,
         resolver?=viewer.services.text_model_resolver(),
+        resource_path_label=viewer.services.resource_path_label,
         task => viewer.services.launch_async_task(task),
       )
     })
@@ -147,7 +154,7 @@ fn MarkdownViewerWidgetDefinitionBridge::MarkdownViewerWidgetDefinitionBridge(
     active: false,
     disposed: false,
   }
-  bridge_slot.val = Some(bridge)
+  bridge_slot = Some(bridge)
   bridge
 }
 
@@ -399,7 +406,7 @@ fn MarkdownViewerWidgetDefinitionBridge::context_menu_entries(
   ).map(command => {
     ContextMenuAction(
       id=command.id(),
-      label=command.title(),
+      label=command.title(localization=self.viewer.services.localization),
       keybinding_label=command.keybinding_label(),
     )
   })
@@ -415,10 +422,13 @@ fn MarkdownViewerWidgetDefinitionBridge::get_or_create_context_menu(
   match self.context_menu {
     Some(widget) => Some(widget)
     None => {
-      let widget = @contextmenu_browser.ContextMenuWidget({
-        on_action: command_id => self.run_command(command_id),
-        on_hide: _cancelled => (),
-      })
+      let widget = @contextmenu_browser.ContextMenuWidget(
+        localization=self.viewer.services.localization,
+        {
+          on_action: command_id => self.run_command(command_id),
+          on_hide: _cancelled => (),
+        },
+      )
       self.context_menu = Some(widget)
       Some(widget)
     }
@@ -440,7 +450,7 @@ fn MarkdownViewerWidgetDefinitionBridge::show_context_menu(
   target : MarkdownViewerWidgetDefinitionTarget,
   client_x : Double,
   client_y : Double,
-  auto_select_first? : Bool = false,
+  auto_select_first~ : Bool = false,
 ) -> Bool {
   guard self.target_is_current(target) else { return false }
   let entries = self.context_menu_entries()
@@ -492,8 +502,8 @@ fn MarkdownViewerWidgetDefinitionBridge::bind_semantic_dom(
       self.cancel_link_preview()
       return
     }
-    self.last_client_x = mouse.get_client_x().to_double()
-    self.last_client_y = mouse.get_client_y().to_double()
+    self.last_client_x = mouse.get_client_x()
+    self.last_client_y = mouse.get_client_y()
     let target = self.target_at(self.last_client_x, self.last_client_y)
     self.last_target = target
     if mouse.get_buttons() == 0 &&
@@ -514,17 +524,13 @@ fn MarkdownViewerWidgetDefinitionBridge::bind_semantic_dom(
   self.view.listen_semantic_dom("contextmenu", event => {
     guard self.is_current() &&
       event.to_mouse_event() is Some(mouse) &&
-      self.target_at(
-        mouse.get_client_x().to_double(),
-        mouse.get_client_y().to_double(),
-      )
-      is Some(target) else {
+      self.target_at(mouse.get_client_x(), mouse.get_client_y()) is Some(target) else {
       return
     }
     if self.show_context_menu(
         target,
-        mouse.get_client_x().to_double(),
-        mouse.get_client_y().to_double(),
+        mouse.get_client_x(),
+        mouse.get_client_y(),
       ) {
       event.prevent_default()
       event.stop_propagation()
@@ -538,8 +544,8 @@ fn MarkdownViewerWidgetDefinitionBridge::bind_semantic_dom(
     guard standard.left_button && standard.detail <= 1 else { return }
     self.viewer.focus()
     self.mouse_down_target = self.target_at(
-      mouse.get_client_x().to_double(),
-      mouse.get_client_y().to_double(),
+      mouse.get_client_x(),
+      mouse.get_client_y(),
     )
     self.last_target = self.mouse_down_target
   })
@@ -548,10 +554,7 @@ fn MarkdownViewerWidgetDefinitionBridge::bind_semantic_dom(
       return
     }
     let standard = @base_browser.StandardMouseEvent(mouse)
-    let target = self.target_at(
-      mouse.get_client_x().to_double(),
-      mouse.get_client_y().to_double(),
-    )
+    let target = self.target_at(mouse.get_client_x(), mouse.get_client_y())
     let down = self.mouse_down_target
     self.mouse_down_target = None
     guard standard.left_button &&

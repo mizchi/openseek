@@ -11,10 +11,11 @@
 let source_write_denial_feedback : String =
   #|mbtx sandbox: the "Operation not permitted" failure above is this tool's
   #|sandbox denying a write to a protected MoonBit source file (`*.mbt`, `*.mbti`,
-  #|`*.mbt.md`, `moon.mod`/`moon.pkg`/`moon.work`) — not a filesystem or permissions
-  #|problem to debug. Snippets run source-write-readonly by design; writing non-source
-  #|files (data, logs, reports) stays allowed, and source-writing moon commands
-  #|(`moon fmt`, `moon info`, `moon add`, `moon test --update`) are denied here by the
+  #|`*.mbt.md`, `moon.mod`/`moon.pkg`/`moon.work`) or creating, renaming, or removing
+  #|a directory in the workspace — not a filesystem or permissions problem to debug.
+  #|Snippets run source-write-readonly by design; writing non-source files (data, logs,
+  #|reports) into existing directories stays allowed, and source-writing moon commands
+  #|(`moon fmt`, `moon add`, `moon test --update`) are denied here by the
   #|same rule. Make source changes with the line-anchored `edit` tool, and keep
   #|mbtx for commands, compute, probing, and non-source IO.
 
@@ -50,8 +51,8 @@ let protected_source_subjects : ReadOnlyArray[String] = [
 /// Matching is line-oriented. A line must contain a recognized
 /// "Operation not permitted" or "Permission denied" form and name either a
 /// protected source suffix or one of `denial_subjects` (the directories the
-/// profile denies literally — a denied directory carries no protected
-/// suffix, so only its subject can recognize it). Unrelated permission
+/// profile denies — a denied directory carries no protected suffix, so only
+/// its subject can recognize it). Unrelated permission
 /// errors and mentions of source files without a denial are ignored.
 fn source_write_denied_in_text(
   output_text : String,
@@ -65,10 +66,7 @@ fn source_write_denied_in_text(
   fn names_component_bounded(line : StringView, subject : String) -> Bool {
     let needle = "\{subject}/"
     let mut from = 0
-    while true {
-      guard line.view(start_offset=from).find(needle) is Some(offset) else {
-        break
-      }
+    while line.exact_view(start=from).find(needle) is Some(offset) {
       let at = from + offset
       if at == 0 {
         return true
@@ -77,7 +75,7 @@ fn source_write_denied_in_text(
       // (`./repo/`, `/x/repo/`); any word character means the match sits
       // inside a longer component (`notrepo/`, `not.repo/`).
       let before = line[at - 1]
-      if !(before is ('a'..='z' | 'A'..='Z' | '0'..='9' | '_' | '-' | '.')) {
+      if !(before is ('a'..<='z' | 'A'..<='Z' | '0'..<='9' | '_' | '-' | '.')) {
         return true
       }
       from = at + needle.length()

@@ -33,7 +33,7 @@
 /// absence means the line is not what it claims to be. Guessing there would
 /// hide a real wire break behind a fabricated value.
 ///
-/// Three fields qualify today, all under (1), each verified against `git log -S`
+/// Four fields qualify today, all under (1), each verified against `git log -S`
 /// for the field versus its event's introducing commit — the check to run
 /// before adding a fourth, and the one that catches a field wrongly made
 /// required, as `workspace_root` was:
@@ -43,10 +43,55 @@
 /// - `session_started`'s `workspace_root` — added d5d0b208 (2026-06-13, with
 ///   `--dir`) to an event from d11e04c2 (2026-06-12).
 /// - `tool_result`'s `brief` — added 4eacdc95 to an event from 1f761102.
+/// - `subrun_finished`'s `unaccounted` — added with the result-file transport
+///   (openseek#1767) to an event from the process-based sub-runs; absent
+///   means the counts are the child's own account.
 pub fn parse(line : Json) -> Event? {
   guard line is Object(fields) else { return None }
   guard text(fields, "event") is Some(name) else { return None }
   match name {
+    "job_changed" => {
+      let kind : JobEventKind = match fields.get("kind") {
+        Some(value) => @json.from_json(value) catch { _ => return None }
+        None => return None
+      }
+      let job : JobRecord = match fields.get("job") {
+        Some(value) => @json.from_json(value) catch { _ => return None }
+        None => return None
+      }
+      Some(JobChanged(kind~, job~))
+    }
+    "prediction_result" => {
+      guard int(fields, "source_sequence") is Some(source_sequence) &&
+        source_sequence > 0 &&
+        fields.get("outcome") is Some(value) else {
+        return None
+      }
+      let outcome : PredictionOutcome = @json.from_json(value) catch {
+        _ => return None
+      }
+      Some(PredictionResult(source_sequence~, outcome~))
+    }
+    "jobs_snapshot" => {
+      guard text(fields, "request_id") is Some(request_id) else { return None }
+      let jobs : Array[JobRecord] = match fields.get("jobs") {
+        Some(value) => @json.from_json(value) catch { _ => return None }
+        None => return None
+      }
+      Some(JobsSnapshot(request_id~, jobs~))
+    }
+    "job_stop_result" => {
+      guard text(fields, "request_id") is Some(request_id) &&
+        text(fields, "generation") is Some(generation) &&
+        text(fields, "job_id") is Some(job_id) else {
+        return None
+      }
+      let outcome : JobStopOutcome = match fields.get("outcome") {
+        Some(value) => @json.from_json(value) catch { _ => return None }
+        None => return None
+      }
+      Some(JobStopResult(request_id~, generation~, job_id~, outcome~))
+    }
     "agent_setup_failed" =>
       text(fields, "error").map(error => AgentSetupFailed(error~))
     "agent_step" => int(fields, "step").map(step => AgentStep(step~))
@@ -72,28 +117,9 @@ pub fn parse(line : Json) -> Event? {
       text(fields, "content").map(content => AssistantMessage(content~))
     "reasoning_message" =>
       text(fields, "content").map(content => ReasoningMessage(content~))
-    // Decoded field by field rather than through `Usage`'s derived `FromJson`,
-    // which reads a fractional number as an `Int` by truncating it: a counter
-    // of `1.5` is not a token count, and every other integer on the wire is
-    // rejected for exactly that. `int` is the same check used at the top level.
     "usage" => {
-      guard fields.get("usage") is Some(Object(usage)) &&
-        int(usage, "prompt_tokens") is Some(prompt_tokens) &&
-        int(usage, "completion_tokens") is Some(completion_tokens) &&
-        int(usage, "total_tokens") is Some(total_tokens) &&
-        int(usage, "prompt_cache_hit_tokens") is Some(prompt_cache_hit_tokens) &&
-        int(usage, "prompt_cache_miss_tokens") is Some(prompt_cache_miss_tokens) else {
-        return None
-      }
-      Some(
-        Usage(usage={
-          prompt_tokens,
-          completion_tokens,
-          total_tokens,
-          prompt_cache_hit_tokens,
-          prompt_cache_miss_tokens,
-        }),
-      )
+      guard fields.get("usage") is Some(Object(usage)) else { return None }
+      usage_of(usage).map(usage => Usage(usage~))
     }
     "tool_result" => {
       guard text(fields, "tool_call_id") is Some(tool_call_id) &&
@@ -146,12 +172,22 @@ pub fn parse(line : Json) -> Event? {
     // the TUI launches whichever `openseek` is on PATH — so a new reader against
     // an old engine is a real pairing. "prompt" reproduces what those engines
     // meant, and is what every client defaulted to before this package existed.
-    "steer_applied" =>
-      text(fields, "content").map(content => {
-        SteerApplied(kind=text(fields, "kind").unwrap_or("prompt"), content~)
-      })
-    "steer_dropped" =>
-      text(fields, "content").map(content => SteerDropped(content~))
+    "steer_applied" => {
+      guard fields.get("content") is Some(value) else { return None }
+      let content : Content = @json.from_json(value) catch { _ => return None }
+      Some(
+        SteerApplied(
+          kind=text(fields, "kind").unwrap_or("prompt"),
+          content~,
+          submission_id=text(fields, "submission_id"),
+        ),
+      )
+    }
+    "steer_dropped" => {
+      guard fields.get("content") is Some(value) else { return None }
+      let content : Content = @json.from_json(value) catch { _ => return None }
+      Some(SteerDropped(content~, submission_id=text(fields, "submission_id")))
+    }
     "background_notice" =>
       text(fields, "content").map(content => BackgroundNotice(content~))
     // `goal` is null when the goal was cleared: absent and null are the same
@@ -200,7 +236,14 @@ pub fn parse(line : Json) -> Event? {
         return None
       }
       Some(
-        SubrunFinished(id~, status~, steps~, prompt_tokens~, completion_tokens~),
+        SubrunFinished(
+          id~,
+          status~,
+          steps~,
+          prompt_tokens~,
+          completion_tokens~,
+          unaccounted=text(fields, "unaccounted"),
+        ),
       )
     }
     "workflow_started" => {
@@ -256,12 +299,12 @@ pub fn parse(line : Json) -> Event? {
     "workspace_created" =>
       text(fields, "dir").map(dir => WorkspaceCreated(dir~))
     "command_error" => text(fields, "error").map(error => CommandError(error~))
-    "fleet_started" => {
-      guard int(fields, "runs") is Some(runs) &&
-        text(fields, "task") is Some(task) else {
-        return None
+    "mcp_status" => {
+      let status : McpStatus = match fields.get("status") {
+        Some(value) => @json.from_json(value) catch { _ => return None }
+        None => return None
       }
-      Some(FleetStarted(runs~, task~))
+      Some(McpStatus(status~))
     }
     "mcp_config_ignored" =>
       text(fields, "reason").map(reason => McpConfigIgnored(reason~))
@@ -339,6 +382,34 @@ pub fn parse(line : Json) -> Event? {
 }
 
 ///|
+/// A `Usage` object's five counters, decoded field by field rather than
+/// through a derived `FromJson`, which reads a fractional number as an `Int` by
+/// truncating it: a counter of `1.5` is not a token count, and every other
+/// integer on the wire is rejected for exactly that. `int` is the same check
+/// used at the top level. Nor is a negative counter a token count.
+fn usage_of(usage : Map[String, Json]) -> Usage? {
+  guard int(usage, "prompt_tokens") is Some(prompt_tokens) &&
+    int(usage, "completion_tokens") is Some(completion_tokens) &&
+    int(usage, "total_tokens") is Some(total_tokens) &&
+    int(usage, "prompt_cache_hit_tokens") is Some(prompt_cache_hit_tokens) &&
+    int(usage, "prompt_cache_miss_tokens") is Some(prompt_cache_miss_tokens) &&
+    prompt_tokens >= 0 &&
+    completion_tokens >= 0 &&
+    total_tokens >= 0 &&
+    prompt_cache_hit_tokens >= 0 &&
+    prompt_cache_miss_tokens >= 0 else {
+    return None
+  }
+  Some({
+    prompt_tokens,
+    completion_tokens,
+    total_tokens,
+    prompt_cache_hit_tokens,
+    prompt_cache_miss_tokens,
+  })
+}
+
+///|
 fn text(fields : Map[String, Json], key : String) -> String? {
   guard fields.get(key) is Some(String(value)) else { return None }
   Some(value)
@@ -347,7 +418,7 @@ fn text(fields : Map[String, Json], key : String) -> String? {
 ///|
 /// JSON has one number type, so an `Int` field arrives as a `Number`; reject a
 /// fractional value rather than silently truncating it.
-fn int(fields : Map[String, Json], key : String) -> Int? {
+fn int(fields : Map[String, Json], key : String) -> Int32? {
   guard fields.get(key) is Some(Number(value, ..)) else { return None }
   let rounded = value.to_int()
   guard rounded.to_double() == value else { return None }
@@ -365,7 +436,7 @@ fn bool(fields : Map[String, Json], key : String) -> Bool? {
 
 ///|
 /// The `from_sequence`/`to_sequence` pair every compaction event carries.
-fn sequences(fields : Map[String, Json]) -> (Int, Int)? {
+fn sequences(fields : Map[String, Json]) -> (Int32, Int32)? {
   guard int(fields, "from_sequence") is Some(from_sequence) &&
     int(fields, "to_sequence") is Some(to_sequence) else {
     return None

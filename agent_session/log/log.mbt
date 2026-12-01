@@ -1,16 +1,17 @@
 ///|
 /// The version of the session-file header record this package understands.
-let session_file_version : Int = 1
+let session_file_version : Int32 = 1
 
 ///|
 /// The header record on the first line of a session file: the session identity
 /// and system prompt for the event lines that follow. The system prompt lives
 /// only here — it is a `Session` field, not an event — so a session file is
 /// self-contained.
+#derive(Eq, Debug)
 pub(all) struct SessionFileHeader {
   id : String
   system_prompt : String
-} derive(Eq, Debug)
+}
 
 ///|
 /// Encode a header record as the JSON stored on a session file's first line.
@@ -31,11 +32,12 @@ pub impl ToJson for SessionFileHeader with fn to_json(
 /// distinct from `NotHeader` so a reader confronted with a file written by a
 /// newer format can say so, instead of misreporting it as a file that has no
 /// header at all.
+#derive(Debug)
 pub enum HeaderParse {
   Header(SessionFileHeader)
-  UnsupportedVersion(Int)
+  UnsupportedVersion(Int32)
   NotHeader
-} derive(Debug)
+}
 
 ///|
 /// Classify `json` as a session-file header record.
@@ -60,25 +62,15 @@ pub fn classify_header(json : Json) -> HeaderParse {
 }
 
 ///|
-/// Decode a session-file header record, or `None` when `json` is not a
-/// header this build can read. Use `classify_header` to distinguish an
-/// unsupported version from a non-header.
-fn parse_header(json : Json) -> SessionFileHeader? {
-  match classify_header(json) {
-    Header(header) => Some(header)
-    UnsupportedVersion(_) | NotHeader => None
-  }
-}
-
-///|
 /// One JSONL line that could not be decoded into a `SessionEvent`. Kept so
 /// downstream tools can surface the offending line instead of silently
 /// dropping it or aborting the whole load.
+#derive(Eq, Debug)
 pub struct LineError {
-  line_number : Int
+  line_number : Int32
   content : String
   message : String
-} derive(Eq, Debug)
+}
 
 ///|
 /// Build an immutable `Session` from parsed events plus the header values the
@@ -89,24 +81,9 @@ pub fn session_from_parse(
   id~ : String,
   system_prompt~ : String,
 ) -> @agent_session.Session {
-  let session_id : @agent_session.SessionId = SessionId(id)
-  Session(session_id, system_prompt~, events=@vector.from_array(parsed.events))
+  Session(
+    SessionId(id),
+    system_prompt~,
+    events=@vector.from_array(parsed.events),
+  )
 }
-
-///|
-pub extend HeaderParse with Debug::{to_repr}
-
-///|
-pub extend LineError with Debug::{to_repr}
-
-///|
-pub extend LineError with Eq::{equal, not_equal}
-
-///|
-pub extend SessionFileHeader with Debug::{to_repr}
-
-///|
-pub extend SessionFileHeader with Eq::{equal, not_equal}
-
-///|
-pub extend SessionFileHeader with ToJson::{to_json}

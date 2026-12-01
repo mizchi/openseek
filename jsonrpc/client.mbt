@@ -44,18 +44,31 @@ pub(open) trait Transport {
 /// Cap on the outbox so a peer flooding requests (each answered by the reader)
 /// cannot grow it without bound while the writer is backpressured. Generous
 /// enough that ordinary request/notify traffic never approaches it.
-const OutboxCapacity : Int = 1024
+const OutboxCapacity : Int32 = 1024
 
 ///|
 /// JSON-RPC server error used when an installed peer-request handler cannot
 /// accept more work without blocking the reader.
-const ServerBusy : Int = -32000
+const ServerBusy : Int32 = -32000
 
 ///|
 /// JSON-RPC standard error used when an installed peer-request handler fails.
 /// The handler runs on the reader task, so its error must become a reply rather
 /// than escape and close the client with every unrelated request still pending.
-const InternalError : Int = -32603
+const InternalError : Int32 = -32603
+
+///|
+priv struct RequestDelivery {
+  mut started : Bool
+  mut cancelled : Bool
+}
+
+///|
+priv enum Outgoing {
+  Message(Json)
+  Request(Json, RequestDelivery)
+  Wake
+}
 
 ///|
 /// A JSON-RPC client. Build it with `Client::new`, spawn `run_message_pump` and
@@ -67,14 +80,17 @@ struct Client {
   // each reply's outcome here; the owning request wakes and takes it. Because
   // the reader is the sole reader and MoonBit's async is cooperative, the plain
   // map and counter mutation below never race.
-  pending : Map[Int, @async.Queue[Result[Json, ResponseError]]]
+  pending : Map[Int32, @async.Queue[Result[Json, ResponseError]]]
   // Outgoing messages awaiting the writer, bounded (see OutboxCapacity) so a
   // flooding peer cannot grow it without bound. request/notify block when it is
   // full (natural backpressure); the reader's peer-request auto-replies are
   // dropped when full (see try_enqueue) so routing never blocks. The writer is
   // the only task that touches the wire.
-  outbox : @async.Queue[Json]
-  mut next_id : Int
+  outbox : @async.Queue[Outgoing]
+  // One cancellation per abandoned request that reached the transport. Kept
+  // outside the bounded data queue so backpressure cannot drop cancellations.
+  cancellations : Map[Int32, Unit]
+  mut next_id : Int32
   // Set once the client is closing (EOF, a failed send, or a cancelled task);
   // later requests fail fast with `Closed`, and both tasks return.
   mut closed : Bool
@@ -92,6 +108,9 @@ struct Client {
   // Distinguishes the default receiver from an installed receiver rejecting
   // work because its bounded queue is full.
   mut accepts_requests : Bool
+  // Called once, synchronously, when the client closes for any reason. It must
+  // not block or abort, for the same reasons as `on_notification`.
+  mut on_close : () -> Unit
 }
 
 ///|
@@ -104,11 +123,13 @@ pub fn[T : Transport] Client::Client(transport : T) -> Client {
     transport: transport as &Transport,
     pending: Map([]),
     outbox: Queue(kind=Blocking(OutboxCapacity)),
+    cancellations: Map([]),
     next_id: 1,
     closed: false,
     on_notification: (_, _) => (),
     on_request: _ => false,
     accepts_requests: false,
+    on_close: () => (),
   }
 }
 
@@ -118,10 +139,13 @@ pub fn[T : Transport] Client::Client(transport : T) -> Client {
 /// request by id by the reader. Requires running `run_message_pump` and
 /// `run_writer`. Raises `ResponseError::Failed` on a JSON-RPC error reply, or
 /// `ResponseError::Closed` if the client closes before the reply arrives.
+/// With `cancel_on_exit`, abandoning an outstanding request queues an MCP-style
+/// cancellation notification. Transports may translate it into stream closure.
 pub async fn Client::request(
   self : Client,
   method_~ : String,
   params~ : Json,
+  cancel_on_exit~ : Bool = false,
 ) -> Json {
   guard !self.closed else { raise Closed }
   let id = self.next_id
@@ -129,13 +153,25 @@ pub async fn Client::request(
   let inbox : @async.Queue[Result[Json, ResponseError]] = Queue(kind=Unbounded)
   self.pending.set(id, inbox)
   defer self.pending.remove(id)
+  let mut completed = false
+  let delivery : RequestDelivery = { started: false, cancelled: false, }
+  defer (if cancel_on_exit && !completed && !self.closed {
+    delivery.cancelled = true
+    if delivery.started {
+      self.cancellations[id] = ()
+      // A full outbox already guarantees that the writer will wake. The token
+      // carries no cancellation data, so failure to enqueue it loses nothing.
+      (self.outbox.try_put(Wake) catch { _ => false }) |> ignore
+    }
+  })
   // Register the inbox before enqueuing so a concurrent close still delivers
   // `Closed` here rather than leaving us to block forever.
-  self.enqueue(build_request(id, method_, params))
-  match inbox.get() {
-    Ok(json) => json
-    Err(error) => raise error
+  self.outbox.put(Request(build_request(id, method_, params), delivery)) catch {
+    _ => ()
   }
+  let result = inbox.get()
+  completed = true
+  result.unwrap_or_error()
 }
 
 ///|
@@ -168,7 +204,7 @@ pub async fn Client::respond(
 pub async fn Client::respond_error(
   self : Client,
   request : PeerRequest,
-  code~ : Int,
+  code~ : Int32,
   message~ : String,
 ) -> Unit {
   guard !self.closed else { return }
@@ -181,8 +217,7 @@ pub async fn Client::respond_error(
 /// shutting down) drops the message, since the owning request already fails via
 /// its inbox.
 async fn Client::enqueue(self : Client, message : Json) -> Unit {
-  self.outbox.put(message) catch {
-    error if @async.is_being_cancelled() => raise error
+  self.outbox.put(Message(message)) catch {
     _ => ()
   }
 }
@@ -192,7 +227,7 @@ async fn Client::enqueue(self : Client, message : Json) -> Unit {
 /// blocking the reader: if the outbox is full (a flooding peer) or closed, drop
 /// it. This keeps routing live and the outbox bounded.
 fn Client::try_enqueue(self : Client, message : Json) -> Unit {
-  (self.outbox.try_put(message) catch { _ => false }) |> ignore
+  (self.outbox.try_put(Message(message)) catch { _ => false }) |> ignore
 }
 
 ///|
@@ -200,24 +235,43 @@ fn Client::try_enqueue(self : Client, message : Json) -> Unit {
 /// until the client closes. A failed send closes the client (so a request never
 /// waits on a reply to a message that could not be sent). Spawn exactly one.
 pub async fn Client::run_writer(self : Client) -> Unit {
+  defer self.close()
   while !self.closed {
-    let message = self.outbox.get() catch {
-      error if @async.is_being_cancelled() => {
-        self.close()
-        raise error
+    // Snapshot before suspending: another request can cancel during send.
+    let cancelled = self.cancellations.keys().to_array()
+    for id in cancelled {
+      self.cancellations.remove(id)
+      self.transport.send(
+        build_notification("notifications/cancelled", { "requestId": Json(id) }),
+      ) catch {
+        _ => return
       }
+    }
+    // A cancellation may have arrived while sending the preceding batch.
+    if !self.cancellations.is_empty() {
+      continue
+    }
+    let outgoing = self.outbox.get() catch {
       // Outbox closed: the client is shutting down.
       _ => break
     }
-    self.transport.send(message) catch {
-      error if @async.is_being_cancelled() => {
-        self.close()
-        raise error
+    let message = match outgoing {
+      Wake => continue
+      Message(message) => message
+      Request(message, delivery) => {
+        // An abandoned request which has not reached the wire needs neither
+        // execution nor a cancellation. Never cancel before sending its ID.
+        if delivery.cancelled {
+          continue
+        }
+        delivery.started = true
+        message
       }
+    }
+    self.transport.send(message) catch {
       _ => break
     }
   }
-  self.close()
 }
 
 ///|
@@ -243,10 +297,7 @@ pub async fn Client::run_message_pump(self : Client) -> Unit {
 /// Read and route one inbound message (or, for a batch, each element). Returns
 /// `true` once the transport has ended. Cancellation propagates.
 async fn Client::route_next(self : Client) -> Bool {
-  let message = self.transport.recv() catch {
-    error if @async.is_being_cancelled() => raise error
-    _ => return true
-  }
+  let message = self.transport.recv() catch { _ => return true }
   guard message is Some(message) else { return true }
   // A non-conformant peer may batch replies in a top-level array; route each so
   // the correlated requests are not left hanging.
@@ -278,24 +329,16 @@ async fn Client::dispatch(self : Client, message : Json) -> Unit {
       } else if !self.accepts_requests {
         Some(build_error_reply(request.id, MethodNotFound, "Method not found"))
       } else {
-        let accepted : Result[Bool, Error] = try
-          (self.on_request)(request)
-        catch {
-          error if @async.is_being_cancelled() => raise error
-          error => Err(error)
-        } noraise {
-          value => Ok(value)
-        }
-        match accepted {
-          Ok(true) => None
-          // A rejected request means the installed bounded receiver is full.
-          Ok(false) =>
-            Some(build_error_reply(request.id, ServerBusy, "Server busy"))
-          // A handler owns application decoding and queue admission. Contain
-          // either failure here so malformed peer input cannot tear down the
-          // JSON-RPC connection and fail unrelated requests with `Closed`.
-          Err(_) =>
+        try (self.on_request)(request) catch {
+          // Contain handler decoding/admission failures so malformed peer input
+          // cannot tear down the connection and fail unrelated requests.
+          _ =>
             Some(build_error_reply(request.id, InternalError, "Internal error"))
+        } noraise {
+          true => None
+          // A rejected request means the installed bounded receiver is full.
+          false =>
+            Some(build_error_reply(request.id, ServerBusy, "Server busy"))
         }
       }
       // Non-blocking: never let answering a peer stall the read loop or grow the
@@ -321,7 +364,9 @@ pub fn Client::close(self : Client) -> Unit {
   self.closed = true
   self.transport.close()
   self.outbox.close()
+  self.cancellations.clear()
   for _, inbox in self.pending {
     inbox.close(error=Closed)
   }
+  (self.on_close)()
 }

@@ -1,46 +1,56 @@
 # OpenSeek CLI
 
-This package is the native-only automation entry point for OpenSeek — the
-`openseek` binary. It is a subcommand tree for the headless engine (the
-interactive terminal UI is the separate `openseek_tui` binary, maintained in
-[moonbitlang/openseek_tui](https://github.com/moonbitlang/openseek_tui)). It parses arguments with
+This package is the deprecated compatibility entry point for OpenSeek.
+Use `moonx moonbitlang/openseek` or `moon run .` from the repository root.
+The old coordinate remains supported and prints one warning to stderr.
+
+The `openseek` binary is a subcommand tree for the headless engine (the
+interactive terminal UI is the separate `openseek_tui` binary, in
+[`openseek_tui/`](../../openseek_tui/README.md)). It parses arguments with
 `moonbitlang/core/argparse`, reads defaults from environment variables, and
-drives turns through `bobzhang/openseek/agent.run_turn_in_scope` (both one-shot
-`run` and durable sessions; fleet mode's independent attempts use
-`agent.run_turn_with_append`).
+drives turns through `moonbitlang/openseek/agent.run_turn_in_scope` (both one-shot
+`run` and durable sessions).
+
+Both executable packages call the same application entry point and share
+process-level error handling. Command parsing, handlers, and shared setup live under
+[`internal/openseek`](../../internal/openseek/README.md).
 
 ```
-openseek run [options] TASK    run one task headlessly; JSONL events on stdout
+openseek run [options] TASK    run one task headlessly; answer on stdout, progress on stderr
 openseek serve                 JSONL command server (stdin: prompt/steer/cancel/compact)
-openseek review [--base REF]   read-only code review of REF...HEAD → one JSON report
 openseek mcp                   list configured MCP servers and their tools
 openseek sessions list|show <id>|compact <id> …   manage durable sessions
 ```
 
 The whole CLI is **one `moonbitlang/core/argparse` command tree**:
-`run`/`serve`/`review`/`subrun`/`mcp`/`sessions` are subcommands (argparse owns
+`run`/`serve`/`mcp`/`sessions` are subcommands (argparse owns
 parsing, `--help`, and rejecting unknown or missing subcommands). There is **no
 free-form top-level prompt** and **no default action** — a bare `openseek` is
 rejected; launch the UI with `openseek_tui`. The options shared with the engine
 (`--api-key`, `--model`, …) sit on the root as globals; the UI's own options
-(`--prompt`, `--engine`, `--continue`) live on the `openseek_tui` binary.
+(`--prompt`, `--engine`, `--continue`) live on the `openseek_tui` binary, along
+with the prompt-file flags it forwards to `serve`.
 
 ## `openseek run`
 
 ```bash
-moon run cmd/openseek -- run [--api-key sk-...] [--model deepseek-v4-flash] [--api-url https://api.deepseek.com/chat/completions] [--dir .] [--max-steps N] [--system-prompt-file prompt.md] [--system-prompt-addendum-file addendum.md] [--session session-id] [--session-root .openseek] "task text"
+moon run . -- run [--api-key sk-...] [--model deepseek-flash] [--api-url https://api.deepseek.com/chat/completions] [--dir .] [--max-steps N] [--system-prompt-file prompt.md] [--system-prompt-addendum-file addendum.md] [--session session-id] [--session-root .openseek] "task text"
 ```
 
 Runs require `--api-key` or the provider-specific environment variable:
 `DEEPSEEK` for DeepSeek models, `KIMI` for Kimi models, and `GLM` for Z.AI GLM
 models. `--model` can also be supplied with `OPENSEEK_MODEL`; it accepts
-`deepseek-v4-flash`, `deepseek-v4-pro`, `kimi-k2.7-code`,
-`kimi-k2.7-code-highspeed`, `glm-5.3`, and `glm-5.3-flash`, and defaults to
-`deepseek-v4-flash`. `--max-steps` can also be supplied with
+`deepseek-flash`, the retired `deepseek-v4-flash` alias, `deepseek-v4-pro`,
+`kimi-k2.7-code`, `kimi-k2.7-code-highspeed`, `glm-5.3`, and
+`glm-5.3-flash`, and defaults to `deepseek-flash`. `--max-steps` can also
+be supplied with
 `OPENSEEK_MAX_STEPS`; when omitted, turns are bounded by the model's context
 window instead of a step count. `--api-url` can also be supplied
 with `OPENSEEK_API_URL`; when omitted, OpenSeek uses the official endpoint for
 the model's provider.
+The run exits non-zero unless its turn completes: running out of steps,
+stopping at the model's context window, an agent abort, and a failure each end
+with `error: run did not complete: …` on stderr, after the last JSONL event.
 `--dir` defaults to `.` and becomes the workspace root for relative prompt
 files, sessions, workspace skills, and agent tools. If the directory itself is
 missing but its parent exists, OpenSeek creates that final component and logs a
@@ -48,47 +58,97 @@ missing but its parent exists, OpenSeek creates that final component and logs a
 creates only `c` when `a/b` already exists.
 `--system-prompt-file` and `--system-prompt-addendum-file` can also be supplied
 with `OPENSEEK_SYSTEM_PROMPT_FILE` and
-`OPENSEEK_SYSTEM_PROMPT_ADDENDUM_FILE`. `--session` explicitly creates or
-resumes that session under `--session-root` (default `.openseek`). Relative
+`OPENSEEK_SYSTEM_PROMPT_ADDENDUM_FILE`. The base file is read literally, without
+template expansion. Both built-in and custom bases receive the same runtime
+context, including the bundled resource path and directory layout when present,
+workspace environment, project instructions, and skills.
+`--session` explicitly creates or resumes that session under `--session-root`
+(default `.openseek`). Relative
 session roots are resolved under `--dir`.
-`--review-deadline` bounds one review audit (the model-callable `review` tool or
-the `--review-gate` audit) to that many milliseconds; the default is 900000
-(15 minutes).
+`--review-deadline` bounds one automatic `--review-gate` audit to that many
+milliseconds; the default is 900000 (15 minutes). Model-initiated reviews run
+the bundled `@builtin/review.mbtx` workflow through `mbtx`, auditing the live
+standing goal (handed over by the engine) and/or the criteria in `args`; its
+child has the hosted default deadline of 600000 (10 minutes), independent of
+this flag. See the
+[hosted review notes](../../agent_tool/mbtx/README.mbt.md#independent-review).
+Hosted delegation requires a durable session; `--no-session` cannot delegate.
+A read-only code review of `REF...HEAD` runs as the `review` preset, with
+the report as the result file's `output`:
+
+```bash
+printf '{"version":1,"input":{"base":"origin/main"}}' | openseek run --kind review --input-format json --result-file review.json
+```
 
 Every run records a durable session: without `--session`, a generated
-`cli-YYYYMMDD-HHMMSS-mmm` id is used and announced by a `session_started` event
-on stdout, so the conversation is reviewable afterwards with `openseek sessions
+`cli-YYYYMMDD-HHMMSS-mmm` id is used and announced on a `session` line on
+stderr, so the conversation is reviewable afterwards with `openseek sessions
 list` / `openseek sessions show <id>` (or the viz server) and resumable with
 `--session <id>`. Pass `--no-session` to run ephemerally; combining it with
 `--session` is rejected.
 
-Without an explicit prompt file, the CLI uses the default built-in prompt
-(`prompt/default_prompt.mbt.md`) for the supported DeepSeek, Kimi, and GLM model
-names. The older base prompt remains in `prompt/base_prompt.mbt.md` for
-comparison and experiments, but it is not selected by default.
+A durable session records the model and thinking mode it runs on in
+`model.json` beside its transcript. Resuming it runs on that model again,
+unless `--model` / `--thinking` (or `OPENSEEK_MODEL` / `OPENSEEK_THINKING`)
+configure another, which then becomes the session's model.
+
+Without an explicit prompt file, the CLI uses the built-in prompt
+(`prompt/default_prompt.mbt.md`) for every supported DeepSeek, Kimi, and GLM
+model name.
 
 ## `openseek sessions`
 
 The session-management subcommands are offline and do not require `--api-key`:
 
 ```bash
-moon run cmd/openseek -- sessions list --session-root .openseek
-moon run cmd/openseek -- sessions list --format=json --session-root .openseek
-moon run cmd/openseek -- sessions show parser-fix --session-root .openseek
-moon run cmd/openseek -- sessions compact parser-fix --file summary.txt --from 1 --to 120
+moon run . -- sessions list --session-root .openseek
+moon run . -- sessions list --format=json --session-root .openseek
+moon run . -- sessions show parser-fix --session-root .openseek
+moon run . -- sessions compact parser-fix --file summary.txt --from 1 --to 120
+moon run . -- sessions fork parser-fix --as parser-fix-retry
 ```
 
 `sessions list --format=json` is the machine-readable form of the listing,
 consumed by clients such as the desktop app's sidebar: one JSON array of
-`{id, title, updated_at_ms}` objects, most recently active first. `title` is the
-first line of the session's first user prompt; `updated_at_ms` is `null` for a
-directory whose session files cannot be stat-ed (such husks sort last, like the
-human-readable listing).
+`{id, title, updated_at_ms, model_settings}` objects, most recently active
+first. `title` is the first line of the session's first user prompt;
+`updated_at_ms` is `null` for a directory whose session files cannot be stat-ed
+(such husks sort last, like the human-readable listing). `model_settings` is
+the session's recorded `{model, thinking}`, or `null` when it has none.
 
 `sessions compact <id> --file <f> --from <n> --to <n>` appends a typed summary
 event. It does not delete raw events from the session file;
 `agent_session.Session::chat_messages` uses the summary to compact model context
 on replay.
+
+`sessions fork <id> [--as <new-id>] [--through <n>]` copies a session into a new
+one and prints the new id, so the conversation can be continued another way
+with `--session <new-id>` while the original stays as it is. The copy carries
+every finished turn and whatever was recorded between turns since; a turn still
+in flight is left out, so forking a session that is running is safe. Sub-run
+sessions are not copied, and the fork does not record which session it came
+from: a viewer's link from a copied `review` result to its `sr-N` transcript is
+dead in the fork, and leads to the fork's own `sr-N` once it has run one.
+`--through <n>` stops at the turn whose terminal event has sequence `n`
+(`sessions show` lists the sequences). Without `--as` the new session gets a
+generated `cli-…` id; an id that already exists is refused.
+
+The fork's system prompt is not the source's: it is the prompt a new session
+started by this command line would get — from `--dir`, `--model`,
+`--system-prompt-file`, `--system-prompt-addendum-file`, and
+`--global-skills-dir`, with the fork's own scratch directory. A session does
+not record which of these it was created with, so pass the ones the source was
+started with, and the ones the fork will be resumed with. The fork's first
+request does not reuse the source's cached prefix past the point where the two
+prompts differ.
+
+The copied history ends with a `[session forked]` runtime notice, which the
+model reads before the fork's first prompt: the files were not copied with the
+history, so earlier tool results may not describe what is in `--dir` now. A
+caller that knows more about the fork's environment — the desktop app, which
+makes a new git worktree for a fork and knows what the source left
+uncommitted — passes it with `--notice <text>`, which the notice carries after
+its standard part as given.
 
 ## `openseek serve`
 
@@ -113,55 +173,62 @@ protocol for other integrations.
 
 ```bash
 export DEEPSEEK=sk-...
-moon run cmd/openseek -- run "run moon test and summarize the result"
+moon run . -- run "run moon test and summarize the result"
 ```
 
 ```bash
-OPENSEEK_MODEL=deepseek-v4-flash moon run cmd/openseek -- run "inspect the package docs"
+OPENSEEK_MODEL=deepseek-flash moon run . -- run "inspect the package docs"
 ```
 
 ```bash
-moon run cmd/openseek -- run --max-steps 200 "write tests, fix failures, and summarize"
+moon run . -- run --max-steps 200 "write tests, fix failures, and summarize"
 ```
 
 ```bash
-moon run cmd/openseek -- run --dir ../another-workspace "run moon test"
+moon run . -- run --dir ../another-workspace "run moon test"
 ```
 
 ```bash
-moon run cmd/openseek -- run --session parser-fix "continue from the last run"
+moon run . -- run --session parser-fix "continue from the last run"
 ```
 
-Best-of-N: run the same task in N sibling copies of `--dir` concurrently, each
-recording its own session, then print a summary. The original `--dir` is never
-written to (a present `--dir` is copied — keeping `.git` and `.openseek/skills`,
-skipping `_build`/`node_modules` and the session store; an absent one yields
-empty workspaces to build from scratch).
-
-The copy is a plain filesystem copy: in-workspace file symlinks are dereferenced
-(content copied), and a **linked git worktree/submodule** copy is *not* itself a
-git checkout — its `.git` pointer is dropped so the copy can never write the
-original repo. Each run's session lives under its run directory.
+`run` performs one run. For best-of-N, run the same task in separate checkouts
+of the workspace from a script, then compare how each ended:
 
 ```bash
-# 3 attempts at the same fix in dir_run_1 / dir_run_2 / dir_run_3
-moon run cmd/openseek -- run --concurrency 3 --dir myproject "fix the failing test"
+for i in 1 2 3; do
+  git -C myproject worktree add --detach "$PWD/attempt_$i"
+  moon run . -- run --dir "attempt_$i" "fix the failing test" \
+    > "answer_$i.md" 2> "progress_$i.log" &
+done
+wait
 ```
 
-`run --concurrency` cannot be combined with `--session` or `--no-session`.
+Each attempt gets its own worktree, index and `HEAD`. A plain `cp -R` of a
+checkout that is itself a linked worktree keeps its `.git` pointer, so the
+copies would share the original's index and interfere with each other.
+
+[`share/examples/best-of-n.mbtx`](../../share/examples/best-of-n.mbtx) is the
+same as a MoonBit script (`moon run best-of-n.mbtx`): it creates the worktrees,
+runs the attempts concurrently, and reports which ones completed, from `run`'s
+exit status.
 
 ## Package Boundary
 
-This package should stay thin: subcommand dispatch, argument parsing,
-environment-backed defaults, model parsing, prompt override file loading,
-session-store setup, and delegation to the agent package. The interactive UI is
-the separate `openseek_tui` binary ([moonbitlang/openseek_tui](https://github.com/moonbitlang/openseek_tui)),
-which consumes this module from mooncakes; the prompt package owns built-in
+This package should stay minimal: `main.mbt` hands control to
+`internal/openseek` and turns a failure into an exit status. Subcommand
+dispatch, argument parsing, environment-backed defaults, model parsing, prompt
+override file loading, session-store setup, and the command handlers live under
+[`internal/openseek`](../../internal/openseek/README.md), which documents its
+own package layout. The interactive UI is the separate `openseek_tui` binary
+([`openseek_tui/`](../../openseek_tui/README.md)), its own module in this
+workspace; the prompt package owns built-in
 prompt selection; the agent package owns tool definitions and the execution
 loop.
 
-Run the package tests with:
+This package has no tests of its own; the CLI's tests live with the packages
+that own the behavior:
 
 ```bash
-moon test cmd/openseek
+moon test internal/openseek/options internal/openseek/setup internal/openseek/execution internal/openseek/run internal/openseek/serve internal/openseek/commands --target native
 ```

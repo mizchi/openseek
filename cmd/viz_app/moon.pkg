@@ -1,7 +1,7 @@
 import {
-  "bobzhang/openseek/agent_session",
-  "bobzhang/openseek/agent_session/log" @session_log,
-  "bobzhang/openseek/viz",
+  "moonbitlang/openseek/agent_session",
+  "moonbitlang/openseek/agent_session/log" @session_log,
+  "moonbitlang/openseek/viz",
   "moonbit-community/rabbita",
   "moonbit-community/rabbita/dom",
   "moonbit-community/rabbita/html",
@@ -10,10 +10,15 @@ import {
   "moonbit-community/rabbita/nav",
   "moonbit-community/rabbita/sub",
   "moonbit-community/rabbita/url",
-  "moonbitlang/core/debug",
-  "moonbitlang/core/encoding/utf8",
+  "moonbitlang/core/cmp",
+  "moonbit-community/rabbita/js",
+  "moonbitlang/core/encoding/percent",
   "moonbitlang/core/json",
 }
+
+import {
+  "moonbitlang/core/debug",
+} for "wbtest"
 
 warnings = "+unnecessary_annotation"
 

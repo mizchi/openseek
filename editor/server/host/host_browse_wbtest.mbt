@@ -3,10 +3,10 @@ async test "host directory listing keeps directories and flags repositories" {
   @async.with_task_group() <| group => {
     let root = @fs.tmpdir(prefix="editor-host-browse")
     group.add_defer() <| () => {
-      @async.protect_from_cancel(() => @fs.rmdir(root, recursive=true))
+      @async.protect_from_cancel(() => @fs.remove(root, recursive=true))
     }
     @fs.mkdir("\{root}/alpha", recursive=true)
-    @fs.write_file(
+    @fs.write_text(
       "\{root}/alpha/moon.mod",
       "name = \"alpha\"\n",
       create_mode=CreateOrTruncate,
@@ -14,7 +14,7 @@ async test "host directory listing keeps directories and flags repositories" {
     @fs.mkdir("\{root}/beta", recursive=true)
     @fs.mkdir("\{root}/gamma/.git", recursive=true)
     @fs.mkdir("\{root}/.hidden", recursive=true)
-    @fs.write_file("\{root}/notes.txt", "text\n", create_mode=CreateOrTruncate)
+    @fs.write_text("\{root}/notes.txt", "text\n", create_mode=CreateOrTruncate)
     let real_root = realpath_or_normalized(root)
     match resolve_host_directory_listing(BrowseHost, root) {
       HostDirectoryListOk(listing) => {
@@ -49,10 +49,10 @@ async test "switch target validation realpaths directories and rejects others" {
   @async.with_task_group() <| group => {
     let root = @fs.tmpdir(prefix="editor-host-switch")
     group.add_defer() <| () => {
-      @async.protect_from_cancel(() => @fs.rmdir(root, recursive=true))
+      @async.protect_from_cancel(() => @fs.remove(root, recursive=true))
     }
     @fs.mkdir("\{root}/repo", recursive=true)
-    @fs.write_file("\{root}/file.txt", "x\n", create_mode=CreateOrTruncate)
+    @fs.write_text("\{root}/file.txt", "x\n", create_mode=CreateOrTruncate)
     match resolve_switch_target(BrowseHost, "\{root}/repo") {
       HostSwitchTarget(real) =>
         assert_eq(real, realpath_or_normalized("\{root}/repo"))
@@ -89,7 +89,7 @@ async test "browse scope confines listings and switches to its subtree" {
   @async.with_task_group() <| group => {
     let root = @fs.tmpdir(prefix="editor-host-scope")
     group.add_defer() <| () => {
-      @async.protect_from_cancel(() => @fs.rmdir(root, recursive=true))
+      @async.protect_from_cancel(() => @fs.remove(root, recursive=true))
     }
     @fs.mkdir("\{root}/inside/child", recursive=true)
     @fs.mkdir("\{root}/outside", recursive=true)

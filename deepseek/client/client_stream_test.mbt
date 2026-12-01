@@ -1,8 +1,8 @@
 ///|
 async fn stream_test_server(
   group : @async.TaskGroup[Unit],
-  finish? : Bool = true,
-  kimi_usage? : Bool = false,
+  finish~ : Bool = true,
+  kimi_usage~ : Bool = false,
 ) -> String? {
   guard bind_test_server("local TCP bind unavailable; skipping stream test")
     is Some(server) else {
@@ -18,11 +18,9 @@ async fn stream_test_server(
         assert_true(request.headers.get("accept-encoding") is Some("identity"))
         let request_body = body.read_all().text()
         assert_true(request_body.contains("\"stream\":true"))
+        assert_true(request_body.contains("\"include_usage\":true"))
         if kimi_usage {
           assert_true(request_body.contains("\"model\":\"kimi-k2.7-code\""))
-          assert_true(request_body.contains("\"include_usage\":true"))
-        } else {
-          assert_true(request_body.contains("\"include_usage\":true"))
         }
         assert_false(request_body.contains("\"response_format\""))
         conn.send_response(200, "OK", extra_headers={
@@ -34,6 +32,9 @@ async fn stream_test_server(
         conn.flush()
         conn.write(
           "data: {\"choices\":[{\"delta\":{\"content\":\" world\",\"reasoning_content\":\"hidden\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"read\",\"arguments\":\"{\\\"path\\\"\"}}]}}]}\n\n",
+        )
+        conn.write(
+          "data: {\"choices\":[{\"delta\":{\"reasoning\":\" via OpenRouter\"}}]}\n\n",
         )
         conn.write(
           if kimi_usage {
@@ -61,7 +62,7 @@ async test "chat stream handler accumulates SSE content, tool calls, and usage" 
     let reasoning_deltas : Array[String] = []
     let callbacks : Array[String] = []
     let response = client.chat(
-      [ChatMessage(User, content="hello")],
+      [ChatMessage(User, content=[Text("hello")])],
       stream=StreamHandler(
         on_content_delta=delta => {
           deltas.push(delta)
@@ -74,13 +75,13 @@ async test "chat stream handler accumulates SSE content, tool calls, and usage" 
       ),
     )
     assert_eq(deltas.join("|"), "Hello| world")
-    assert_eq(reasoning_deltas.join("|"), "hidden")
+    assert_eq(reasoning_deltas.join("|"), "hidden| via OpenRouter")
     assert_eq(
       callbacks.join("|"),
-      "content:Hello|reasoning:hidden|content: world",
+      "content:Hello|reasoning:hidden|content: world|reasoning: via OpenRouter",
     )
     assert_eq(response.content, "Hello world")
-    assert_eq(response.reasoning_content, "hidden")
+    assert_eq(response.reasoning_content, "hidden via OpenRouter")
     assert_eq(response.tool_calls.length(), 1)
     assert_eq(response.tool_calls[0].id, "call_1")
     assert_eq(response.tool_calls[0].name, "read")
@@ -105,7 +106,7 @@ async test "chat stream handler accumulates Kimi stream_options usage" {
       api_url=url,
     )
     let response = client.chat(
-      [ChatMessage(User, content="hello")],
+      [ChatMessage(User, content=[Text("hello")])],
       stream=StreamHandler(on_content_delta=_ => ()),
     )
     assert_eq(response.content, "Hello world")
@@ -129,7 +130,7 @@ async test "streaming chat retries an idle stall before any event" {
       is Some(server) else {
       return
     }
-    let hits : Ref[Int] = { val: 0, }
+    let hits : Ref[Int32] = { val: 0, }
     group.spawn_bg(no_wait=true) <| () => {
       server.run_forever(
         (_request, body, conn) => {
@@ -162,7 +163,7 @@ async test "streaming chat retries an idle stall before any event" {
       idle_timeout_ms=100,
     )
     let response = client.chat(
-      [ChatMessage(User, content="hello")],
+      [ChatMessage(User, content=[Text("hello")])],
       stream=StreamHandler(on_content_delta=_ => ()),
     )
     assert_eq(response.content, "ok")
@@ -184,7 +185,7 @@ async test "streaming chat fails an idle stall after a delta without retrying" {
       is Some(server) else {
       return
     }
-    let hits : Ref[Int] = { val: 0, }
+    let hits : Ref[Int32] = { val: 0, }
     group.spawn_bg(no_wait=true) <| () => {
       server.run_forever(
         (_request, body, conn) => {
@@ -213,7 +214,7 @@ async test "streaming chat fails an idle stall after a delta without retrying" {
     )
     let deltas : Array[String] = []
     let _ = client.chat(
-      [ChatMessage(User, content="hello")],
+      [ChatMessage(User, content=[Text("hello")])],
       stream=StreamHandler(on_content_delta=delta => deltas.push(delta)),
     ) catch {
       error => {
@@ -241,7 +242,7 @@ async test "streaming chat does not retry an idle stall after an unterminated da
       is Some(server) else {
       return
     }
-    let hits : Ref[Int] = { val: 0, }
+    let hits : Ref[Int32] = { val: 0, }
     group.spawn_bg(no_wait=true) <| () => {
       server.run_forever(
         (_request, body, conn) => {
@@ -271,7 +272,7 @@ async test "streaming chat does not retry an idle stall after an unterminated da
     )
     let deltas : Array[String] = []
     let _ = client.chat(
-      [ChatMessage(User, content="hello")],
+      [ChatMessage(User, content=[Text("hello")])],
       stream=StreamHandler(on_content_delta=delta => deltas.push(delta)),
     ) catch {
       error => {
@@ -292,7 +293,7 @@ async test "chat stream handler rejects EOF before done" {
     let client = @client.Client(api_key="test-key", api_url=url)
     try {
       let _ = client.chat(
-        [ChatMessage(User, content="hello")],
+        [ChatMessage(User, content=[Text("hello")])],
         stream=StreamHandler(on_content_delta=_ => ()),
       )
       fail("expected truncated stream to fail")

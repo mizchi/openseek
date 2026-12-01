@@ -2,6 +2,7 @@
 /// `MouseTargetType` (editorBrowser.ts:358-415). All 14 variants exist for
 /// contract parity; `Textarea`, `GutterGlyphMargin` (glyph margin width is 0)
 /// and `OverviewRuler` are never produced by this viewer.
+#derive(Eq, Debug)
 pub(all) enum MouseTargetType {
   Unknown
   Textarea
@@ -17,7 +18,7 @@ pub(all) enum MouseTargetType {
   Scrollbar
   OverlayWidget
   OutsideEditor
-} derive(Eq, Debug)
+}
 
 ///|
 /// `EditorMouseEvent` (editorDom.ts:105-147), named `EditorDomMouseEvent` here
@@ -29,9 +30,9 @@ pub struct EditorDomMouseEvent {
   left_button : Bool
   middle_button : Bool
   right_button : Bool
-  buttons : Int
+  buttons : Int32
   target : @rdom.Element?
-  mut detail : Int
+  mut detail : Int32
   posx : Double
   posy : Double
   ctrl_key : Bool

@@ -1,6 +1,6 @@
 # OpenSeek Agent
 
-`bobzhang/openseek/agent` is the native-only OpenSeek loop. It connects four
+`moonbitlang/openseek/agent` is the native-only OpenSeek loop. It connects four
 lower-level packages:
 
 - `agent_session`: immutable conversation state and model-message projection;
@@ -46,13 +46,13 @@ let persisted = @agent.run_turn_with_append(
     api_key~,
     model=Deepseek(V4Pro),
     session~,
-    task="continue",
+    content=Content([Text("continue")]),
     append_item=(session, item) => session.append(item),
     tools~,
   )
 }
 
-runtime.queue_steer(Prompt("also update README"))
+runtime.queue_steer(Prompt(Content([Text("also update README")]), submission_id=None))
 ```
 
 `run` is the highest-level one-shot entry point. It creates a fresh in-memory
@@ -90,7 +90,7 @@ test "turn APIs use the session prompt exactly as supplied" {
   debug_inspect(
     session.chat_messages()[0].content,
     content=(
-      #|"custom system"
+      #|Content([Text("custom system")])
     ),
   )
 }
@@ -107,15 +107,15 @@ calls `@agent.run`, but that decision lives outside the `agent` package.
   scripting surface (transform files, parse JSON, compute, probe the language)
   and the command runner, since processes are spawned from the program through
   the shell-free `moonbitlang/async/shell` API. Calls return inline for up to
-  five seconds, then automatically hand the same execution to the background
+  10 seconds, then automatically hand the same execution to the background
   runtime;
 - `job_output` / `job_stop`: read or stop a background job;
 - `job_wait`: wait for selected jobs or user input in the same turn;
-- `read`: read a text file;
+- `mbtx` with `@builtin/read.mbtx`: read text files with per-file line ranges;
 - `edit`: replace exact text in a file;
 - `multi_edit`: apply several explicit line-anchored replacements to one file;
 - `write`: overwrite a file;
-- `remove`: delete a file the agent itself created earlier in the session;
+- `remove`: delete an unchanged agent-created file, or request approval for other regular files;
 - `plan`: record or replace the step-by-step plan for a multi-step task;
 - `goal`: report standing-goal status (`met`, `continuing`, or `blocked`;
   `met` clears the goal — setting one is the serve `goal` command's job);
@@ -129,38 +129,6 @@ built. The registry also receives the runtime and task scope for stateful
 tools: the background-job path uses both — completion notices are pushed
 through `runtime.queue_steer`, and the job runtime plus its spill-dir cleanup
 are owned by the task scope's group.
-
-```mbt check
-///|
-async test "standard tools are registered in dispatch order" {
-  @async.with_task_group() <| group => {
-    let runtime = @agent_runtime.AgentRuntime(workspace_root="/repo")
-    let scope = @agent_runtime.AgentTaskScope(group)
-    let tools = @agent.build_tools(runtime, scope)
-    debug_inspect(
-      [
-        for tool in tools.function_tools() => tool.name
-      ],
-      content=(
-        #|[
-        #|  "read",
-        #|  "edit",
-        #|  "multi_edit",
-        #|  "write",
-        #|  "remove",
-        #|  "plan",
-        #|  "goal",
-        #|  "mbtx",
-        #|  "job_output",
-        #|  "job_stop",
-        #|  "job_wait",
-        #|  "finish",
-        #|]
-      ),
-    )
-  }
-}
-```
 
 Build the registry once for a long-lived engine. If a custom registry contains
 stateful tools, their records live in the registry value, not in
@@ -176,12 +144,16 @@ the runtime's lossless steering queue:
 ///|
 test "queue_steer queues raw text" {
   let runtime = @agent_runtime.AgentRuntime()
-  runtime.queue_steer(Prompt("also run tests"))
-  runtime.queue_steer(Prompt("   "))
+  runtime.queue_steer(
+    Prompt(Content([Text("also run tests")]), submission_id=None),
+  )
+  runtime.queue_steer(Prompt(Content([Text("   ")]), submission_id=None))
   let drained = runtime.drain_steers()
   assert_eq(drained.length(), 2)
-  assert_true(drained[0] is Prompt("also run tests"))
-  assert_true(drained[1] is Prompt("   "))
+  assert_true(
+    drained[0] is Prompt(Content([Text("also run tests")]), submission_id=None),
+  )
+  assert_true(drained[1] is Prompt(Content([Text("   ")]), submission_id=None))
 }
 ```
 
@@ -200,7 +172,7 @@ without a network dependency:
 
 ```mbt check
 ///|
-async test "zero step run_turn_with_append appends user then failure terminal" {
+async test "zero step run_turn_with_append appends user then exhausted terminal" {
   let session = @agent_session.Session(
     SessionId("readme-turn"),
     system_prompt="system",
@@ -217,14 +189,14 @@ async test "zero step run_turn_with_append appends user then failure terminal" {
     [
       for event in result.events() => {
         match event.item() {
-          User(message) => "user:\{message.content()}"
-          Terminal(Failed(message)) => "failed:\{message}"
+          User(message) => "user:\{message.content().text()}"
+          Terminal(MaxStepsExhausted) => "max_steps_exhausted"
           _ => "other"
         }
       }
     ],
     content=(
-      #|["user:hello", "failed:max steps exhausted"]
+      #|["user:hello", "max_steps_exhausted"]
     ),
   )
 }
@@ -250,8 +222,8 @@ async test "run_turn_with_append calls the persistence hook for each item" {
     append_item=(session, item) => {
       appended.push(
         match item {
-          User(message) => "user:\{message.content()}"
-          Terminal(Failed(message)) => "failed:\{message}"
+          User(message) => "user:\{message.content().text()}"
+          Terminal(MaxStepsExhausted) => "max_steps_exhausted"
           _ => "other"
         },
       )
@@ -262,7 +234,7 @@ async test "run_turn_with_append calls the persistence hook for each item" {
   debug_inspect(
     appended,
     content=(
-      #|["user:persist me", "failed:max steps exhausted"]
+      #|["user:persist me", "max_steps_exhausted"]
     ),
   )
   debug_inspect(result.last_sequence(), content="2")

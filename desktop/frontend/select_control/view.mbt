@@ -1,9 +1,21 @@
 ///|
 /// One selectable value. Labels are deliberately separate from wire values so
 /// compact triggers and readable menu rows never have to expose protocol text.
-pub(all) struct Option {
+/// A description is a second, quieter line explaining what choosing it does.
+pub(all) struct ViewOption {
   value : String
   label : String
+  description : String?
+}
+
+///|
+/// A row without a description reads as a single line.
+pub fn ViewOption::ViewOption(
+  value~ : String,
+  label~ : String,
+  description? : String,
+) -> ViewOption {
+  { value, label, description, }
 }
 
 ///|
@@ -11,7 +23,7 @@ pub(all) struct Option {
 /// without a heading; several groups retain their boundaries in the popup.
 pub(all) struct Group {
   label : String
-  options : Array[Option]
+  options : Array[ViewOption]
 }
 
 ///|
@@ -19,7 +31,7 @@ pub(all) struct Group {
 /// behavior, focus restoration, and accessibility; only their trigger geometry
 /// and popup sizing differ.
 pub(all) enum Presentation {
-  Composer(String, Bool)
+  Composer(@html.Html, Bool)
   Setting
 }
 
@@ -38,7 +50,41 @@ pub(all) struct Control {
   change : @cmd.Emit[String]
   title : String
   aria_label : String
+  // A heading names the choice the menu makes, above its rows.
+  heading : String?
   presentation : Presentation
+}
+
+///|
+/// A menu without a heading opens straight onto its rows.
+pub fn Control::Control(
+  id~ : String,
+  groups~ : Array[Group],
+  selected~ : String,
+  disabled~ : Bool,
+  open~ : Bool,
+  toggle~ : @cmd.Cmd,
+  dismiss~ : @cmd.Cmd,
+  change~ : @cmd.Emit[String],
+  title~ : String,
+  aria_label~ : String,
+  heading? : String,
+  presentation~ : Presentation,
+) -> Control {
+  {
+    id,
+    groups,
+    selected,
+    disabled,
+    open,
+    toggle,
+    dismiss,
+    change,
+    title,
+    aria_label,
+    heading,
+    presentation,
+  }
 }
 
 ///|
@@ -59,15 +105,16 @@ fn Presentation::button_class(self : Presentation, open : Bool) -> String {
   let state = if open { " open" } else { "" }
   match self {
     Composer(_, _) => "custom-select-button composer-model" + state
-    Setting => "custom-select-button setting-select-button" + state
+    Setting =>
+      "custom-select-button setting-select-button field-surface" + state
   }
 }
 
 ///|
 fn Presentation::menu_class(self : Presentation) -> String {
   match self {
-    Composer(_, _) => "custom-select-menu composer-picker-menu"
-    Setting => "custom-select-menu setting-select-menu"
+    Composer(_, _) => "menu-surface custom-select-menu composer-picker-menu"
+    Setting => "menu-surface custom-select-menu setting-select-menu"
   }
 }
 
@@ -105,25 +152,26 @@ fn Control::root_id(self : Control) -> String {
 }
 
 ///|
-fn Control::option_id(self : Control, index : Int) -> String {
+fn Control::option_id(self : Control, index : Int32) -> String {
   "\{self.id}-option-\{index}"
 }
 
 ///|
 /// Focus writes stay inside an event command. `after_render=true` is used
-/// when opening or closing changes which option nodes exist.
+/// when opening creates the option nodes. The trigger already exists when
+/// closing: restore it immediately so a later focus change cannot be stolen
+/// by an after-render command.
 fn Control::focus(
   self : Control,
-  option : Int?,
+  option : Int32?,
   after_render : Bool,
 ) -> @cmd.Cmd {
   let id = if option is Some(index) { self.option_id(index) } else { self.id }
   let focus = _ => {
     if @dom.document().get_element_by_id(id).to_option() is Some(element) {
-      let _ : @js.Value = @js.Value::cast_from(element).apply_with_string(
-        "focus",
-        ([] : Array[@js.Value]),
-      )
+      if element.to_html_element() is Some(element) {
+        element.focus()
+      }
     }
   }
   if after_render {
@@ -183,8 +231,8 @@ fn Control::dismiss_on_blur(
 ///|
 fn Control::trigger_attrs(
   self : Control,
-  selected_index : Int,
-  option_count : Int,
+  selected_index : Int32,
+  option_count : Int32,
 ) -> @html.Attrs {
   @html.Attrs::build()
   .id(self.id)
@@ -221,8 +269,8 @@ fn Control::trigger_attrs(
 ///|
 fn Control::option_attrs(
   self : Control,
-  index : Int,
-  option_count : Int,
+  index : Int32,
+  option_count : Int32,
   selected : Bool,
 ) -> @html.Attrs {
   @html.Attrs::build()
@@ -243,11 +291,108 @@ fn Control::option_attrs(
       self.focus(Some(next), false)
     } else if event.key() == "Escape" {
       event.prevent_default()
-      @cmd.batch([self.dismiss, self.focus(None, true)])
+      @cmd.batch([self.dismiss, self.focus(None, false)])
     } else {
       @cmd.none
     }
   })
+}
+
+///|
+fn ViewOption::row_contents(
+  self : ViewOption,
+  selected : Bool,
+) -> Array[@html.Html] {
+  let check = @html.span(
+    class="custom-select-option-check",
+    if selected {
+      "✓"
+    } else {
+      ""
+    },
+  )
+  let text = if self.description is Some(description) {
+    @html.span(class="custom-select-option-text", [
+      @html.span(class="custom-select-option-label", self.label),
+      @html.span(class="custom-select-option-description", description),
+    ])
+  } else {
+    @html.span(class="custom-select-option-label", self.label)
+  }
+  [text, check]
+}
+
+///|
+extern "js" fn in_iphone_shell() -> Bool =
+  #|() => globalThis.navigator?.userAgent?.includes(" SeekMoonIOS/") === true
+
+///|
+extern "js" fn restore_selection(id : String, value : String) -> Unit =
+  #|(id, value) => { const select = document.getElementById(id); if (select) select.value = value }
+
+///|
+/// WebKit presents an HTML select with the system picker on iPhone. The visible
+/// chip keeps the composer's typography; the select owns touch, keys and VoiceOver.
+fn Control::iphone_picker(
+  self : Control,
+  selected_label : String,
+) -> @html.Html {
+  let options : Array[@html.Html] = []
+  let mut has_selection = false
+  for group in self.groups {
+    let rows = group.options.map(option => {
+      let selected = option.value == self.selected
+      has_selection = has_selection || selected
+      let label = match option.description {
+        Some(detail) => option.label + " — " + detail
+        None => option.label
+      }
+      @html.option(value=option.value, selected~, label)
+    })
+    if self.groups.length() > 1 {
+      options.push(@html.optgroup(label=group.label, rows))
+    } else {
+      options.append(rows)
+    }
+  }
+  if !has_selection {
+    options.insert(
+      0,
+      @html.option(
+        value=self.selected,
+        selected=true,
+        disabled=true,
+        hidden=true,
+        selected_label,
+      ),
+    )
+  }
+  @html.div(
+    class=self.presentation.root_class() + " iphone-picker",
+    id=self.root_id(),
+    [
+      @html.span(
+        class=self.presentation.button_class(false),
+        attrs=@html.Attrs::build().aria_hidden("true"),
+        self.presentation.trigger_contents(selected_label),
+      ),
+      @html.select(
+        id=self.id,
+        title=self.title,
+        disabled=self.disabled,
+        attrs=@html.Attrs::build()
+          .aria_label(self.aria_label)
+          .data_set("focus-owner", ""),
+        on_change=@cmd.Emit(value => {
+          guard value != self.selected else { return @cmd.none }
+          // Only the model commits the value. Some choices first open a confirmation.
+          restore_selection(self.id, self.selected)
+          (self.change)(value)
+        }),
+        options,
+      ),
+    ],
+  )
 }
 
 ///|
@@ -264,6 +409,9 @@ pub fn Control::render(self : Control) -> @html.Html {
       option_count += 1
     }
   }
+  if self.presentation is Composer(_, _) && in_iphone_shell() {
+    return self.iphone_picker(selected_label)
+  }
   let children : Array[@html.Html] = [
     @html.button(
       class=self.presentation.button_class(self.open),
@@ -277,6 +425,9 @@ pub fn Control::render(self : Control) -> @html.Html {
   ]
   if self.open && !self.disabled {
     let menu : Array[@html.Html] = []
+    if self.heading is Some(heading) {
+      menu.push(@html.div(class="custom-select-heading", heading))
+    }
     let flat = self.groups.length() <= 1
     let mut index = 0
     for group in self.groups {
@@ -287,32 +438,22 @@ pub fn Control::render(self : Control) -> @html.Html {
         // is already selected. Close in both cases, but only a new value may
         // reach caller update logic as a change.
         let choose = if selected {
-          @cmd.batch([self.dismiss, self.focus(None, true)])
+          @cmd.batch([self.dismiss, self.focus(None, false)])
         } else {
-          @cmd.batch([(self.change)(option.value), self.focus(None, true)])
+          @cmd.batch([(self.change)(option.value), self.focus(None, false)])
         }
         rows.push(
           @html.button(
             class=if selected {
-              "custom-select-option selected"
+              "menu-option custom-select-option selected"
             } else {
-              "custom-select-option"
+              "menu-option custom-select-option"
             },
             type_="button",
             title=option.label,
             on_click=choose,
             attrs=self.option_attrs(index, option_count, selected),
-            [
-              @html.span(class="custom-select-option-label", option.label),
-              @html.span(
-                class="custom-select-option-check",
-                if selected {
-                  "✓"
-                } else {
-                  ""
-                },
-              ),
-            ],
+            option.row_contents(selected),
           ),
         )
         index += 1

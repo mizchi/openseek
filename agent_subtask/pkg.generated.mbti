@@ -1,5 +1,5 @@
 // Generated using `moon info`, DON'T EDIT IT
-package "bobzhang/openseek/agent_subtask"
+package "moonbitlang/openseek/agent_subtask"
 
 import {
   "moonbitlang/core/debug",
@@ -9,9 +9,11 @@ import {
 // Values
 pub async fn capture(Geometry, SubtaskEntry) -> CaptureOutcome
 
-pub async fn discard(Geometry, SubtaskEntry) -> Result[Unit, String]
+pub async fn discard(Geometry, SubtaskEntry) -> Result[SubtaskEntry, String]
 
-pub async fn git_require(Array[String], cwd~ : String, timeout_ms? : Int) -> Result[String, String]
+pub async fn git_require(Array[String], cwd~ : String, timeout_ms? : Int32) -> Result[String, String]
+
+pub async fn hand_off(Geometry, SubtaskEntry) -> Result[SubtaskEntry, String]
 
 pub async fn integrate(Geometry, SubtaskEntry) -> IntegrateOutcome
 
@@ -21,7 +23,7 @@ pub async fn integrate_continue(Geometry, SubtaskEntry) -> IntegrateOutcome
 
 pub async fn load_entries(String) -> (Array[SubtaskEntry], Array[String])
 
-pub async fn provision(String, name~ : String, allowed_paths~ : Array[String], nonce~ : String, parent_session? : String) -> Result[Provisioned, String]
+pub async fn provision(String, name~ : String, allowed_paths~ : Array[String], nonce~ : String, parent_session? : String, base? : String) -> Result[Provisioned, String]
 
 pub async fn resolve_geometry(String) -> Result[Geometry, String]
 
@@ -36,10 +38,8 @@ pub struct CaptureOutcome {
   defects : Array[String]
 }
 
-type Change derive(Eq, @debug.Debug)
-pub fn Change::equal(Self, Self) -> Bool
-pub fn Change::not_equal(Self, Self) -> Bool
-pub fn Change::to_repr(Self) -> @debug.Repr
+#derive(Eq, @debug.Debug)
+type Change
 
 pub struct Geometry {
   origin_root : String
@@ -60,6 +60,7 @@ pub struct Provisioned {
   geometry : Geometry
 }
 
+#derive(Eq, @debug.Debug, @json.FromJson, @json.ToJson)
 pub struct SubtaskEntry {
   name : String
   branch : String
@@ -70,13 +71,13 @@ pub struct SubtaskEntry {
   allowed_paths : Array[String]
   commit_oid : String?
   // private fields
-} derive(Eq, ToJson, @debug.Debug, @json.FromJson)
-pub fn SubtaskEntry::equal(Self, Self) -> Bool
-pub fn SubtaskEntry::from_json(Json, @json.JsonPath) -> Self raise @json.JsonDecodeError
-pub fn SubtaskEntry::not_equal(Self, Self) -> Bool
-pub fn SubtaskEntry::to_json(Self) -> Json
-pub fn SubtaskEntry::to_repr(Self) -> @debug.Repr
+}
+pub fn SubtaskEntry::defects(Self) -> Array[String]
+pub fn SubtaskEntry::is_released(Self) -> Bool
+pub fn SubtaskEntry::nonce(Self) -> String
+pub fn SubtaskEntry::parent_session(Self) -> String?
 
+#derive(Eq, @debug.Debug, @json.FromJson, @json.ToJson)
 pub enum SubtaskState {
   Provisioning
   Running
@@ -86,13 +87,8 @@ pub enum SubtaskState {
   Integrated
   Discarded
   NoChanges
-} derive(Eq, ToJson, @debug.Debug, @json.FromJson)
-pub fn SubtaskState::equal(Self, Self) -> Bool
-pub fn SubtaskState::from_json(Json, @json.JsonPath) -> Self raise @json.JsonDecodeError
+}
 pub fn SubtaskState::is_terminal(Self) -> Bool
-pub fn SubtaskState::not_equal(Self, Self) -> Bool
-pub fn SubtaskState::to_json(Self) -> Json
-pub fn SubtaskState::to_repr(Self) -> @debug.Repr
 
 // Type aliases
 

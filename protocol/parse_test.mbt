@@ -147,7 +147,13 @@ test "an older engine's steer_applied still decodes" {
       ),
     ),
     content=(
-      #|Some(SteerApplied(kind="prompt", content="go left"))
+      #|Some(
+      #|  SteerApplied(
+      #|    kind="prompt",
+      #|    content=Content([Text("go left")]),
+      #|    submission_id=None,
+      #|  ),
+      #|)
     ),
   )
 }
@@ -203,6 +209,18 @@ test "a fractional usage counter is rejected, not truncated" {
     decode(
       (
         #|{"event":"usage","usage":{"prompt_tokens":1.5,"completion_tokens":2,"total_tokens":3,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":1}}
+      ),
+    ),
+    None,
+  )
+}
+
+///|
+test "a negative usage counter is rejected" {
+  assert_eq(
+    decode(
+      (
+        #|{"event":"usage","usage":{"prompt_tokens":-1,"completion_tokens":2,"total_tokens":3,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":1}}
       ),
     ),
     None,
@@ -316,4 +334,33 @@ test "a workflow's brackets survive the wire unchanged" {
   assert_eq(@openseek_protocol.parse(started.to_json()), Some(started))
   let finished : @openseek_protocol.Event = WorkflowFinished(id="wf-5")
   assert_eq(@openseek_protocol.parse(finished.to_json()), Some(finished))
+}
+
+///|
+test "steer receipts round trip submission ids and accept untagged input" {
+  for
+    event in [
+      @openseek_protocol.SteerApplied(
+        kind="prompt",
+        content=Content([Text("same")]),
+        submission_id=Some("a"),
+      ),
+      SteerDropped(content=Content([Text("same")]), submission_id=Some("b")),
+    ] {
+    assert_eq(@openseek_protocol.parse(event.to_json()), Some(event))
+  }
+  for missing in [null, Json(7)] {
+    assert_true(
+      @openseek_protocol.parse({
+        "event": "steer_dropped",
+        "content": "same",
+        "submission_id": missing,
+      })
+      is Some(SteerDropped(content=Content([Text("same")]), submission_id=None)),
+    )
+  }
+  assert_true(
+    @openseek_protocol.parse({ "event": "steer_dropped", "content": "same" })
+    is Some(SteerDropped(content=Content([Text("same")]), submission_id=None)),
+  )
 }

@@ -1,6 +1,6 @@
 # OpenSeek Agent Runtime
 
-`bobzhang/openseek/agent_runtime` owns the small piece of per-agent-loop state
+`moonbitlang/openseek/agent_runtime` owns the small piece of per-agent-loop state
 that side-effectful tools need but concrete tool packages should not own:
 
 - the workspace root used by local tools to resolve relative paths;
@@ -23,7 +23,7 @@ let root = runtime.workspace_root()
 runtime.emit_event(MyToolUpdate("done"))
 let events = runtime.drain_events()
 
-runtime.queue_steer(Prompt("also check tests"))
+runtime.queue_steer(Prompt(Content([Text("also check tests")]), submission_id=None))
 let steers = runtime.drain_steers()
 
 @async.with_task_group() <| group => {
@@ -63,7 +63,7 @@ constructors, then emits those values through `AgentRuntime::emit_event`.
 ///|
 extenum @agent_runtime.AgentEvent += {
   ReadmeRuntimeEvent(String)
-  ReadmeFloodEvent(Int)
+  ReadmeFloodEvent(Int32)
 }
 
 ///|
@@ -144,18 +144,20 @@ whitespace-only steering is the agent loop's responsibility.
 ///|
 test "steering drains losslessly and raw" {
   let runtime = @agent_runtime.AgentRuntime()
-  runtime.queue_steer(Prompt("turn left"))
+  runtime.queue_steer(Prompt(Content([Text("turn left")]), submission_id=None))
   for index in 0..<(@agent_runtime.default_agent_event_capacity * 3) {
     runtime.emit_event(ReadmeFloodEvent(index))
   }
-  runtime.queue_steer(Prompt(""))
-  runtime.queue_steer(Command(" turn right "))
+  runtime.queue_steer(Prompt(Content([Text("")]), submission_id=None))
+  runtime.queue_steer(Notice(" turn right "))
 
   let drained = runtime.drain_steers()
   assert_eq(drained.length(), 3)
-  assert_true(drained[0] is Prompt("turn left"))
-  assert_true(drained[1] is Prompt(""))
-  assert_true(drained[2] is Command(" turn right "))
+  assert_true(
+    drained[0] is Prompt(Content([Text("turn left")]), submission_id=None),
+  )
+  assert_true(drained[1] is Prompt(Content([Text("")]), submission_id=None))
+  assert_true(drained[2] is Notice(" turn right "))
   assert_eq(runtime.drain_steers().length(), 0)
 }
 ```

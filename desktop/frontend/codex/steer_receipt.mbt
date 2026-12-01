@@ -6,18 +6,12 @@ fn CodexThread::user_item_ids(
   self : CodexThread,
   turn_id : String,
 ) -> Array[String] {
-  let ids : Array[String] = []
-  for turn in self.turns {
-    if turn.id == turn_id {
-      for item in turn.items {
-        if item.kind == "userMessage" {
-          ids.push(item.id)
-        }
-      }
-      break
-    }
+  guard self.turns.iter().find_first(turn => turn.id == turn_id) is Some(turn) else {
+    return []
   }
-  ids
+  [
+    for item in turn.items if item.kind == "userMessage" => item.id
+  ]
 }
 
 ///|
@@ -28,7 +22,7 @@ fn CodexThread::has_item_id(
 ) -> Bool {
   for turn in self.turns {
     if turn.id == turn_id {
-      return turn.items.iter().any(item => item.id == item_id)
+      return turn.items.any(item => item.id == item_id)
     }
   }
   false
@@ -44,7 +38,11 @@ fn State::with_pending_steer(self : State, turn_id : String) -> State {
   pending_steers.push({
     submission_id: self.next_steer_submission_id,
     turn_id,
-    submitted: { task: self.draft, mentions: self.mentions.copy(), },
+    submitted: {
+      task: self.draft,
+      mentions: self.mentions.copy(),
+      images: self.images.copy(),
+    },
     known_user_item_ids: active.user_item_ids(turn_id),
     delivery: CodexSteerSending,
   })
@@ -195,5 +193,5 @@ fn State::with_observed_steer_item(
 fn CodexSteerReceipt::transcript_item(
   self : CodexSteerReceipt,
 ) -> @transcript.TranscriptItem {
-  { kind: @transcript.User(self.submitted.prompt()), ts: None, sequence: None, }
+  { kind: self.submitted.user_item(), ts: None, sequence: None, }
 }

@@ -4,12 +4,12 @@ let definition_contribution_id : String = "editor.contrib.definition"
 ///|
 priv struct DefinitionContributionState {
   mut disposed : Bool
-  mut link_generation : Int
+  mut link_generation : Int32
   mut link_source : @language.CancellationTokenSource?
   mut link_state : @definition.DefinitionLinkState
   mut link_modifier_down : Bool
   mut last_pointer_target : @definition.DefinitionTargetFingerprint?
-  mut definition_mouse_down_line : Int
+  mut definition_mouse_down_line : Int32
   mut last_message : String?
   mut message_widget : @definition_browser.DefinitionMessageWidget?
   mut message_hide : @base_common.Disposable?
@@ -25,6 +25,7 @@ fn DefinitionContributionState::DefinitionContributionState(
   viewer : CodeEditorWidget,
 ) -> DefinitionContributionState {
   let navigation_action = @goto_symbol.SymbolNavigationAction(
+    localization=viewer.services.localization,
     viewer.services.languages,
     {
       prepare_navigation: () => viewer.prepare_symbol_navigation_intent(),
@@ -187,10 +188,8 @@ fn CodeEditorWidget::definition_action_available(
 ) -> Bool {
   guard !self.disposed else { return false }
   guard self.definition_contribution() is Some(_) else { return false }
-  match self.get_model() {
-    Some(model) => self.services.languages.has_definition_provider(model)
-    None => false
-  }
+  self.get_model() is Some(model) &&
+  self.services.languages.has_definition_provider(model)
 }
 
 ///|
@@ -227,15 +226,24 @@ fn CodeEditorWidget::symbol_navigation_anchor_at(
 }
 
 ///|
-fn CodeEditorWidget::symbol_navigation_anchor_is_current(
+fn CodeEditorWidget::symbol_navigation_source_is_current(
   self : CodeEditorWidget,
   anchor : @goto_symbol.SymbolNavigationAnchor,
 ) -> Bool {
   guard !self.disposed && self.get_model() is Some(model) else { return false }
   anchor.surface_generation() == self.model_slot.generation &&
   anchor.model().same(model) &&
-  anchor.model_is_current() &&
-  self.get_position() == Some(anchor.position())
+  anchor.model_is_current()
+}
+
+///|
+fn CodeEditorWidget::symbol_navigation_anchor_is_current(
+  self : CodeEditorWidget,
+  anchor : @goto_symbol.SymbolNavigationAnchor,
+) -> Bool {
+  self.symbol_navigation_source_is_current(anchor) &&
+  self.get_position() is Some(position) &&
+  position == anchor.position()
 }
 
 ///|
@@ -276,9 +284,8 @@ fn CodeEditorWidget::open_symbol_navigation_peek(
       true
     }
     References => {
-      guard self.references_peek_available() else { return false }
-      self.show_references(anchor.position(), locations)
-      true
+      guard self.references_contribution() is Some(state) else { return false }
+      state.controller.toggle_locations(anchor, References, locations)
     }
   }
 }
@@ -600,7 +607,7 @@ fn CodeEditorWidget::handle_definition_pointer_move(
   meta : Bool,
   alt : Bool,
   shift : Bool,
-  buttons : Int,
+  buttons : Int32,
 ) -> Unit {
   guard self.definition_contribution() is Some(state) else { return }
   state.last_pointer_target = target
@@ -698,8 +705,8 @@ fn CodeEditorWidget::handle_definition_pointer_up(
   meta : Bool,
   alt : Bool,
   shift : Bool,
-  left_button? : Bool = true,
-  detail? : Int = 1,
+  left_button~ : Bool = true,
+  detail~ : Int32 = 1,
 ) -> Bool {
   guard self.definition_contribution() is Some(state) else { return false }
   let modifier_active = definition_link_modifier_is_active(
@@ -893,10 +900,7 @@ fn CodeEditorWidget::dispose_definition_message(
 fn CodeEditorWidget::definition_message_for_test(
   self : CodeEditorWidget,
 ) -> String? {
-  match self.definition_contribution() {
-    Some(state) => state.last_message
-    None => None
-  }
+  self.definition_contribution().bind(state => state.last_message)
 }
 
 ///|

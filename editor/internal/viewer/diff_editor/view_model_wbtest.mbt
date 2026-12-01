@@ -1,6 +1,6 @@
 ///|
 priv struct DiffViewModelTimerTask {
-  delay_ms : Int
+  delay_ms : Int32
   callback : () -> Unit
   active : Ref[Bool]
 }
@@ -19,7 +19,7 @@ fn DiffViewModelFakeTimer::DiffViewModelFakeTimer() -> DiffViewModelFakeTimer {
 fn DiffViewModelFakeTimer::schedule_timeout(
   self : DiffViewModelFakeTimer,
   callback : () -> Unit,
-  delay_ms : Int,
+  delay_ms : Int32,
 ) -> @base_common.Disposable {
   let active = Ref(true)
   self.tasks.push({ delay_ms, callback, active, })
@@ -29,7 +29,7 @@ fn DiffViewModelFakeTimer::schedule_timeout(
 ///|
 fn DiffViewModelFakeTimer::active_delays(
   self : DiffViewModelFakeTimer,
-) -> Array[Int] {
+) -> Array[Int32] {
   self.tasks.filter_map(task => {
     if task.active.val {
       Some(task.delay_ms)
@@ -42,7 +42,7 @@ fn DiffViewModelFakeTimer::active_delays(
 ///|
 fn DiffViewModelFakeTimer::fire_next(
   self : DiffViewModelFakeTimer,
-  delay_ms : Int,
+  delay_ms : Int32,
 ) -> Unit raise {
   for task in self.tasks {
     if task.active.val && task.delay_ms == delay_ms {
@@ -73,7 +73,7 @@ priv suberror FakeDocumentDiffProviderError {
 ///|
 priv struct FakeDocumentDiffProvider {
   result : Ref[FakeDocumentDiffResult]
-  calls : Ref[Int]
+  calls : Ref[Int32]
   observed_ignore_trim_whitespace : Array[Bool]
   observed_original_values : Array[String]
   observed_modified_values : Array[String]
@@ -83,7 +83,7 @@ priv struct FakeDocumentDiffProvider {
 
 ///|
 fn FakeDocumentDiffProvider::FakeDocumentDiffProvider(
-  result? : FakeDocumentDiffResult = Empty,
+  result~ : FakeDocumentDiffResult = Empty,
 ) -> FakeDocumentDiffProvider {
   {
     result: Ref(result),
@@ -122,59 +122,64 @@ impl @diff.DocumentDiffProvider for FakeDocumentDiffProvider with fn compute_dif
     None => ()
   }
   match self.result.val {
-    Empty => { changes: [], additional_alignments: [], }
+    Empty => { changes: [], }
     OneChange => {
       let original_range = @base_common.LineRange(1, 2)
       let modified_range = @base_common.LineRange(1, 2)
       {
         changes: [
-          DetailedLineRangeMapping(original_range, modified_range, None),
+          DocumentDiffChange(
+            DetailedLineRangeMapping(original_range, modified_range, None),
+          ),
         ],
-        additional_alignments: [],
       }
     }
     InvalidLineMapping =>
       {
         changes: [
-          DetailedLineRangeMapping(LineRange(0, 2), LineRange(1, 2), None),
+          DocumentDiffChange(
+            DetailedLineRangeMapping(LineRange(0, 2), LineRange(1, 2), None),
+          ),
         ],
-        additional_alignments: [],
       }
     InvalidInnerMapping =>
       {
         changes: [
-          DetailedLineRangeMapping(
-            LineRange(1, 2),
-            LineRange(1, 2),
-            Some([RangeMapping(Range(1, 1, 1, 99), Range(1, 1, 1, 2))]),
+          DocumentDiffChange(
+            DetailedLineRangeMapping(
+              LineRange(1, 2),
+              LineRange(1, 2),
+              Some([RangeMapping(Range(1, 1, 1, 99), Range(1, 1, 1, 2))]),
+            ),
           ),
         ],
-        additional_alignments: [],
       }
     InnerOutsideParent =>
       {
         changes: [
-          DetailedLineRangeMapping(
-            LineRange(1, 2),
-            LineRange(1, 2),
-            Some([RangeMapping(Range(2, 1, 2, 2), Range(1, 1, 1, 2))]),
+          DocumentDiffChange(
+            DetailedLineRangeMapping(
+              LineRange(1, 2),
+              LineRange(1, 2),
+              Some([RangeMapping(Range(2, 1, 2, 2), Range(1, 1, 1, 2))]),
+            ),
           ),
         ],
-        additional_alignments: [],
       }
     OverlappingInnerMappings =>
       {
         changes: [
-          DetailedLineRangeMapping(
-            LineRange(1, 2),
-            LineRange(1, 2),
-            Some([
-              RangeMapping(Range(1, 1, 1, 3), Range(1, 1, 1, 3)),
-              RangeMapping(Range(1, 2, 1, 3), Range(1, 2, 1, 3)),
-            ]),
+          DocumentDiffChange(
+            DetailedLineRangeMapping(
+              LineRange(1, 2),
+              LineRange(1, 2),
+              Some([
+                RangeMapping(Range(1, 1, 1, 3), Range(1, 1, 1, 3)),
+                RangeMapping(Range(1, 2, 1, 3), Range(1, 2, 1, 3)),
+              ]),
+            ),
           ),
         ],
-        additional_alignments: [],
       }
     Failure => raise FakeDocumentDiffProviderError::ComputeFailed
   }
@@ -406,8 +411,8 @@ test "validator accepts Line inner anchors on empty hunk sides" {
     ignore_trim_whitespace: true,
   })
   assert_eq(result.changes.length(), 2)
-  assert_true(result.changes[0].modified.is_empty())
-  assert_true(result.changes[1].original.is_empty())
+  assert_true(result.changes[0].mapping.modified.is_empty())
+  assert_true(result.changes[1].mapping.original.is_empty())
   assert_true(
     @diff.normalize_and_validate_document_diff(result, original, modified)
     is Some(_),
@@ -458,7 +463,7 @@ test "ViewModel accepts pinned newline mapping for a pure deletion" {
 
   assert_true(view_model.get_state() == Ready)
   assert_true(view_model.get_failure_diagnostic() is None)
-  guard view_model.get_diff() is Some({ changes: [change], .. }) &&
+  guard view_model.get_diff() is Some({ changes: [{ mapping: change, .. }], }) &&
     change.inner_changes is Some([inner]) else {
     fail("expected one normalized pure-deletion mapping")
   }
@@ -489,7 +494,7 @@ test "ViewModel accepts pinned newline mapping for a pure insertion" {
 
   assert_true(view_model.get_state() == Ready)
   assert_true(view_model.get_failure_diagnostic() is None)
-  guard view_model.get_diff() is Some({ changes: [change], .. }) &&
+  guard view_model.get_diff() is Some({ changes: [{ mapping: change, .. }], }) &&
     change.inner_changes is Some([inner]) else {
     fail("expected one normalized pure-insertion mapping")
   }
@@ -509,13 +514,14 @@ test "validator rejects newline anchor over non-empty empty-hunk line" {
   let modified = @model.TextSnapshot("not empty\nkeep")
   let invalid : @diff.DocumentDiff = {
     changes: [
-      DetailedLineRangeMapping(
-        LineRange(1, 2),
-        LineRange(1, 1),
-        Some([RangeMapping(Range(1, 1, 2, 1), Range(1, 1, 2, 1))]),
+      DocumentDiffChange(
+        DetailedLineRangeMapping(
+          LineRange(1, 2),
+          LineRange(1, 1),
+          Some([RangeMapping(Range(1, 1, 2, 1), Range(1, 1, 2, 1))]),
+        ),
       ),
     ],
-    additional_alignments: [],
   }
 
   assert_true(
@@ -530,19 +536,20 @@ test "ViewModel normalizes full-line inner mappings like VS Code" {
   let modified = @model.TextSnapshot("new\nkeep")
   let result : @diff.DocumentDiff = {
     changes: [
-      DetailedLineRangeMapping(
-        LineRange(1, 2),
-        LineRange(1, 2),
-        Some([RangeMapping(Range(1, 1, 1, 4), Range(1, 1, 1, 4))]),
+      DocumentDiffChange(
+        DetailedLineRangeMapping(
+          LineRange(1, 2),
+          LineRange(1, 2),
+          Some([RangeMapping(Range(1, 1, 1, 4), Range(1, 1, 1, 4))]),
+        ),
       ),
     ],
-    additional_alignments: [],
   }
   guard @diff.normalize_and_validate_document_diff(result, original, modified)
     is Some(normalized) else {
     fail("expected a valid normalized document diff")
   }
-  guard normalized.changes[0].inner_changes is Some([inner]) else {
+  guard normalized.changes[0].mapping.inner_changes is Some([inner]) else {
     fail("expected normalized inner mapping")
   }
   assert_eq(inner.original, Range(1, 1, 2, 1))
@@ -559,19 +566,20 @@ test "normalization extends an empty-line anchor only with its full-line peer" {
   let modified = @model.TextSnapshot("\nkeep")
   let raw : @diff.DocumentDiff = {
     changes: [
-      DetailedLineRangeMapping(
-        LineRange(1, 2),
-        LineRange(1, 1),
-        Some([RangeMapping(Range(1, 1, 1, 8), Range(1, 1, 1, 1))]),
+      DocumentDiffChange(
+        DetailedLineRangeMapping(
+          LineRange(1, 2),
+          LineRange(1, 1),
+          Some([RangeMapping(Range(1, 1, 1, 8), Range(1, 1, 1, 1))]),
+        ),
       ),
     ],
-    additional_alignments: [],
   }
   guard @diff.normalize_and_validate_document_diff(raw, original, modified)
     is Some(normalized) else {
     fail("expected a valid normalized deletion mapping")
   }
-  guard normalized.changes[0].inner_changes is Some([inner]) else {
+  guard normalized.changes[0].mapping.inner_changes is Some([inner]) else {
     fail("expected normalized deletion mapping")
   }
   assert_eq(inner.original, Range(1, 1, 2, 1))
@@ -588,18 +596,24 @@ test "ViewModel rejects touching provider rows that were not grouped" {
   let modified = @model.TextSnapshot("new one\nnew two\nkeep")
   let fragmented : @diff.DocumentDiff = {
     changes: [
-      DetailedLineRangeMapping(LineRange(1, 2), LineRange(1, 2), None),
-      DetailedLineRangeMapping(LineRange(2, 3), LineRange(2, 3), None),
+      DocumentDiffChange(
+        DetailedLineRangeMapping(LineRange(1, 2), LineRange(1, 2), None),
+      ),
+      DocumentDiffChange(
+        DetailedLineRangeMapping(LineRange(2, 3), LineRange(2, 3), None),
+      ),
     ],
-    additional_alignments: [],
   }
   assert_true(
     @diff.normalize_and_validate_document_diff(fragmented, original, modified)
     is None,
   )
   let grouped : @diff.DocumentDiff = {
-    changes: [DetailedLineRangeMapping(LineRange(1, 3), LineRange(1, 3), None)],
-    additional_alignments: [],
+    changes: [
+      DocumentDiffChange(
+        DetailedLineRangeMapping(LineRange(1, 3), LineRange(1, 3), None),
+      ),
+    ],
   }
   assert_true(
     @diff.normalize_and_validate_document_diff(grouped, original, modified)
@@ -613,13 +627,14 @@ test "normalization leaves invalid provider coordinates for validation" {
   let modified = @model.TextSnapshot("new\nkeep")
   let invalid : @diff.DocumentDiff = {
     changes: [
-      DetailedLineRangeMapping(
-        LineRange(1, 2),
-        LineRange(1, 2),
-        Some([RangeMapping(Range(1, 1, 99, 1), Range(1, 1, 99, 1))]),
+      DocumentDiffChange(
+        DetailedLineRangeMapping(
+          LineRange(1, 2),
+          LineRange(1, 2),
+          Some([RangeMapping(Range(1, 1, 99, 1), Range(1, 1, 99, 1))]),
+        ),
       ),
     ],
-    additional_alignments: [],
   }
   assert_true(
     @diff.normalize_and_validate_document_diff(invalid, original, modified)
@@ -749,14 +764,14 @@ test "one model will-dispose atomically clears the pair and both pane slots" {
   let modified = diff_view_model_test_model(
     "will-dispose-modified", "old right",
   )
-  let original_slot : Ref[@model.TextModel?] = Ref(None)
-  let modified_slot : Ref[@model.TextModel?] = Ref(None)
+  let mut original_slot : @model.TextModel? = None
+  let mut modified_slot : @model.TextModel? = None
   let pane_commit = new_diff_editor_model_pair_commit_barrier()
-  let model_changes = Ref(0)
-  let update_count = Ref(0)
-  let every_update_saw_synchronized_slots = Ref(true)
+  let mut model_changes = 0
+  let mut update_count = 0
+  let mut every_update_saw_synchronized_slots = true
   let model_subscription = view_model.on_did_change_model(() => {
-    model_changes.val += 1
+    model_changes += 1
     let generation_before = pane_commit.committed_generation
     commit_diff_editor_model_pair_transaction(pane_commit, () => {
       commit_diff_editor_model_pair(
@@ -769,14 +784,14 @@ test "one model will-dispose atomically clears the pair and both pane slots" {
             pane_commit.committed_generation != generation_before {
             abort("original setter escaped the pair commit barrier")
           }
-          original_slot.val = model
+          original_slot = model
         },
         model => {
           if !pane_commit.is_committing ||
             pane_commit.committed_generation != generation_before {
             abort("modified setter observed an early committed generation")
           }
-          modified_slot.val = model
+          modified_slot = model
         },
       )
     })
@@ -785,9 +800,9 @@ test "one model will-dispose atomically clears the pair and both pane slots" {
     if pane_commit.is_committing {
       abort("outer diff update escaped before both pane setters committed")
     }
-    update_count.val += 1
+    update_count += 1
     let synchronized = match
-      (view_model.get_model(), original_slot.val, modified_slot.val) {
+      (view_model.get_model(), original_slot, modified_slot) {
       (None, None, None) => true
       (Some(current), Some(slot_original), Some(slot_modified)) =>
         current.original.same(slot_original) &&
@@ -795,12 +810,12 @@ test "one model will-dispose atomically clears the pair and both pane slots" {
       _ => false
     }
     if !synchronized {
-      every_update_saw_synchronized_slots.val = false
+      every_update_saw_synchronized_slots = false
     }
   })
 
   view_model.set_model(Some({ original, modified, })) |> ignore
-  guard (original_slot.val, modified_slot.val)
+  guard (original_slot, modified_slot)
     is (Some(installed_original), Some(installed_modified)) else {
     fail("both pane slots must receive the installed pair")
   }
@@ -819,14 +834,14 @@ test "one model will-dispose atomically clears the pair and both pane slots" {
   assert_true(view_model.get_model() is None)
   assert_true(view_model.get_state() == NoModel)
   assert_true(view_model.get_diff() is None)
-  assert_true(original_slot.val is None)
-  assert_true(modified_slot.val is None)
+  assert_true(original_slot is None)
+  assert_true(modified_slot is None)
   assert_true(timer.active_delays().is_empty())
-  assert_eq(model_changes.val, 2)
+  assert_eq(model_changes, 2)
   assert_false(pane_commit.is_committing)
   assert_eq(pane_commit.committed_generation, 2)
-  assert_eq(update_count.val, 4)
-  assert_true(every_update_saw_synchronized_slots.val)
+  assert_eq(update_count, 4)
+  assert_true(every_update_saw_synchronized_slots)
   assert_true(original.is_disposed())
   assert_false(modified.is_disposed())
 
@@ -882,13 +897,13 @@ test "replacement owns the only detached-pair return and old disposal is inert" 
   let first_modified = diff_view_model_test_model("replace-count-modified", "b")
   let next_original = diff_view_model_test_model("replace-next-original", "c")
   let next_modified = diff_view_model_test_model("replace-next-modified", "d")
-  let first_original_disposes = Ref(0)
-  let first_modified_disposes = Ref(0)
+  let mut first_original_disposes = 0
+  let mut first_modified_disposes = 0
   let original_dispose_subscription = first_original.on_will_dispose(() => {
-    first_original_disposes.val += 1
+    first_original_disposes += 1
   })
   let modified_dispose_subscription = first_modified.on_will_dispose(() => {
-    first_modified_disposes.val += 1
+    first_modified_disposes += 1
   })
 
   view_model.set_model(
@@ -909,8 +924,8 @@ test "replacement owns the only detached-pair return and old disposal is inert" 
   assert_true(timer.active_delays() == [0])
   returned.original.dispose()
   returned.modified.dispose()
-  assert_eq(first_original_disposes.val, 1)
-  assert_eq(first_modified_disposes.val, 1)
+  assert_eq(first_original_disposes, 1)
+  assert_eq(first_modified_disposes, 1)
 
   // Disposal of a pair whose subscriptions were retired cannot clear the new
   // pair, and even an explicitly invoked stale callback cannot compute it.

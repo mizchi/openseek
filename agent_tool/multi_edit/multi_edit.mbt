@@ -9,11 +9,12 @@
 /// single batch can span multiple files; all edits for a given file must be
 /// listed contiguously.
 pub fn definition(
-  workspace_root? : String = ".",
-  file_state? : @agent_tool.FileStateMap = FileStateMap(),
+  workspace_root~ : String = ".",
+  file_state~ : @agent_tool.FileStateMap = FileStateMap(),
   write_scope? : @write_scope.WriteScope,
 ) -> @agent_tool.AgentToolDefinition {
   AgentToolDefinition(
+    program_callable=true,
     name="multi_edit",
     description=(
       #|Apply many exact line-anchored replacements across one or more files in a single
@@ -27,7 +28,9 @@ pub fn definition(
       #|optional end_line}: `file` is the path to change; `start_line` (1-based) anchors
       #|the search and `end_line` bounds it, so old_string can be the small exact span
       #|instead of a large context block; each edit replaces the first matching span in
-      #|its range. Make old_string uniquely identify the flagged code — include the
+      #|its range. Matching normalizes CRLF (`\r\n`) to LF and curly/smart quotes to
+      #|straight quotes, so old_string with LF matches `\r\n` in the file and straight
+      #|quotes match curly quotes. Make old_string uniquely identify the flagged code — include the
       #|receiver, e.g. `args.length()` — so a rename cannot stray onto a same-named call
       #|elsewhere on the line. List all edits for a given file contiguously. To INSERT
       #|instead of replace, set old_string to the empty string: new_string is inserted at
@@ -77,36 +80,59 @@ pub fn definition(
           ),
           "examples": ["fixes.json"],
         },
-        "revert_when_errors_above": {
+        "revert_if_error_delta_greater_or_equal": {
           "type": "integer",
           "description": (
-            #|Auto-revert safety net. After the batch is written, `moon check` runs; if
-            #|this batch INTRODUCES more than this many new compile errors (measured
-            #|against the pre-batch error count, so pre-existing errors and all warnings
-            #|are ignored), the entire batch is rolled back to its pre-batch contents and
-            #|the call returns an error listing the first few new errors — so an
-            #|over-matching replace cannot leave a broken tree to untangle. Default 5; the
-            #|host caps the effective value (you can make it stricter, e.g. 0 to revert on
-            #|any new error, but cannot disable it). A batch that keeps or reduces the
-            #|error count is never reverted.
+            #|Auto-revert safety net, default 10 (edit defaults off). Revert
+            #|the entire batch when the reported error count change (after - before)
+            #|is >= this non-negative threshold. 0 requires a decrease; 1 permits an
+            #|unchanged total. Counts are not proof that no new problems exist. Caveat:
+            #|moon check skips the dependents of a failing package, so in a tree that
+            #|already has errors a batch that FIXES them lets the build reach further
+            #|and report errors that were always there; new errors can also hide unchecked
+            #|packages and lower the count. The revert report's `comparability:` line classifies the new
+            #|errors with moon's package graph: inside an edited file (over-match), in
+            #|code that compiled cleanly before and depends on the edit (breakage), in
+            #|packages independent of the edit (certified reach — it names the exact
+            #|value to re-issue the unchanged batch with), or in dependents of a package
+            #|the batch fixed (plausible reach — it names the sites to vet first, then
+            #|the value). Review those diagnostics before raising the threshold: to admit
+            #|a delta D, the threshold must be at least D + 1.
           ),
-          "examples": [5],
+          "examples": [10],
         },
         "revert_on_parse_errors": {
           "type": "boolean",
           "description": (
             #|Syntax gate, on by default. Before the batch is written, each edited
-            #|syntax-checkable file's (.mbt, .mbt.md, moon.mod, moon.pkg) rendered result
+            #|syntax-checkable file's (.mbt, .mbt.md, .mbtx, moon.mod, moon.pkg) rendered result
             #|is parsed standalone (moonc syncheck); if any file would gain new lex/parse
             #|errors — measured against its pre-batch content parsed the same way, so
             #|pre-existing parse errors are ignored — the WHOLE batch is rejected with no
             #|files changed, and the call returns the errors with excerpts of the would-be
             #|content. Type errors never trigger this gate (the post-write
-            #|revert_when_errors_above guard covers those); in .mbt.md only the checked
+            #|revert_if_error_delta_greater_or_equal guard covers those); in .mbt.md only the checked
             #|(`mbt check` / `moonbit check`) fenced blocks are parsed. Set false only to
             #|intentionally produce content that does not parse (e.g. a fixture).
           ),
           "examples": [false],
+        },
+        "revert_if_warning_delta_greater_or_equal": {
+          "type": "integer",
+          "description": (
+            #|Post-write warning guard, off unless given. moon check runs before the batch
+            #|is written (the baseline) and after it; revert when the reported warning
+            #|count change (after - before) is >= this non-negative threshold.
+            #|0 requires a decrease; 1 allows an unchanged total. The same rule as edit.
+            #|Errors can change which packages are checked, so a lower count does not
+            #|prove no new problems. Review diagnostics before raising the threshold
+            #|above the observed delta to accept a justified change.
+            #|Shares the error guard's checks; the result's data carries introduced_count and
+            #|removed_count per severity. If the tree cannot be checked, a warning-guarded
+            #|batch is not written. For a warning-fix loop that needs to know WHICH fix
+            #|misfired, prefer one guarded `edit` per diagnostic.
+          ),
+          "examples": [0],
         },
       },
     }),
@@ -133,6 +159,7 @@ async fn execute_with_workspace(
       return @agent_tool.respond(
         "error: multi_edit requires \{@tool_error.failure_message("\{error}")}",
         is_error=true,
+        data={ "outcome": "error" },
       )
   }
   // Concatenate the inline edits with the response file's edits (inline first).
@@ -147,13 +174,15 @@ async fn execute_with_workspace(
     return @agent_tool.respond(
       "error: multi_edit requires edits and/or edits_file (no edits were provided)",
       is_error=true,
+      data={ "outcome": "error" },
     )
   }
   multi_edit_files(
     workspace_root,
     edits,
-    args.revert_when_errors_above,
+    args.revert_if_error_delta_greater_or_equal,
     revert_on_parse_errors=args.revert_on_parse_errors,
+    revert_if_warning_delta_greater_or_equal=args.revert_if_warning_delta_greater_or_equal,
     file_state~,
     write_scope?,
   )
@@ -167,36 +196,32 @@ async fn load_edits_file(
   workspace_root : String,
   spec : String,
 ) -> Result[Array[@decode.MultiEditItem], @agent_tool.ToolAction] {
-  let brief = "multi_edit"
+  fn failed(message : String) -> @agent_tool.ToolAction {
+    @agent_tool.respond(message, is_error=true, brief="multi_edit", data={
+      "outcome": "error",
+    })
+  }
+
   let path = @workspace_path.resolve(workspace_root, spec)
-  let text = @fs.read_file(path).text() catch {
-    error if @async.is_being_cancelled() => raise error
+  let text = @fs.read_text(path) catch {
     error =>
       return Err(
-        @agent_tool.respond(
-          "error: multi_edit could not read edits file \{path}: \{error}",
-          is_error=true,
-          brief~,
-        ),
+        failed("error: multi_edit could not read edits file \{path}: \{error}"),
       )
   }
   let json = @json.parse(text) catch {
     error =>
       return Err(
-        @agent_tool.respond(
+        failed(
           "error: multi_edit edits file \{path} is not valid JSON: \{error}",
-          is_error=true,
-          brief~,
         ),
       )
   }
   let edits = @decode.decode_edits_json(json) catch {
     error =>
       return Err(
-        @agent_tool.respond(
+        failed(
           "error: multi_edit requires \{@tool_error.failure_message("\{error}")} in edits file \{path}",
-          is_error=true,
-          brief~,
         ),
       )
   }
@@ -212,7 +237,7 @@ priv struct PreparedWrite {
   // The file's pre-batch content, kept so the auto-revert guard can roll the
   // file back (and re-measure the baseline error count) without re-reading.
   original_content : String
-  edit_count : Int
+  edit_count : Int32
 }
 
 ///|
@@ -240,13 +265,14 @@ priv struct PreparedFile {
 ///   parse gate ── would-be content worse than the original? ── reject batch
 ///   apply writes in file order
 ///     └─ IO fault mid-batch ── report with "earlier files may be written"
-///   auto check (source files) ── errors above revert_when_errors_above?
+///   auto check (source files) ── error/warning count delta reaches its threshold?
 ///     └─ revert every written file ── report per-file revert status
 async fn multi_edit_files(
   workspace_root : String,
   edits : Array[@decode.MultiEditItem],
-  revert_when_errors_above : Int?,
+  revert_if_error_delta_greater_or_equal : Int32?,
   revert_on_parse_errors~ : Bool,
+  revert_if_warning_delta_greater_or_equal~ : Int32?,
   file_state~ : @agent_tool.FileStateMap,
   write_scope? : @write_scope.WriteScope,
 ) -> @agent_tool.ToolAction {
@@ -268,27 +294,39 @@ async fn multi_edit_files(
   // A file's edits must form one contiguous block so each file is read,
   // validated, and written exactly once.
   if check_contiguity(resolved) is Some(message) {
-    return @agent_tool.respond(message, is_error=true, brief~)
+    return @agent_tool.respond(message, is_error=true, brief~, data={
+      "outcome": "error",
+    })
   }
   let groups = group_contiguous(resolved)
   let failures : Array[EditFailure] = []
   let prepared : Array[PreparedFile] = []
+  let context_budget = ContextBudget::new()
   for group in groups {
-    let content = @fs.read_file(group.path).text() catch {
-      error if @async.is_being_cancelled() => raise error
+    let content = @fs.read_text(group.path) catch {
       error => {
         failures.push({
           file: group.file,
           index: None,
           range: "",
           message: "error reading file: \{error}",
+          context: NoContext,
         })
         continue
       }
     }
+    let file_index = FileContextIndex::new(content)
     let plans : Array[PlannedEdit] = []
     for edit in group.items {
-      match validate_edit(content, edit.item, edit.index, file=group.file) {
+      match
+        validate_edit(
+          content,
+          file_index,
+          context_budget,
+          edit.item,
+          edit.index,
+          file=group.file,
+        ) {
         Valid(plan) => plans.push(plan)
         Invalid(failure) => failures.push(failure)
       }
@@ -297,7 +335,12 @@ async fn multi_edit_files(
     prepared.push({ file: group.file, path: group.path, content, plans, })
   }
   if failures.length() > 0 {
-    return @agent_tool.respond(failure_report(failures), is_error=true, brief~)
+    return @agent_tool.respond(
+      failure_report(failures),
+      is_error=true,
+      brief~,
+      data=failures_data(failures),
+    )
   }
   // Render each file and run the write guard before touching disk, so a guarded
   // path aborts the whole batch instead of leaving earlier files written. The
@@ -325,6 +368,7 @@ async fn multi_edit_files(
           index: None,
           range: "",
           message,
+          context: NoContext,
         })
       None =>
         writes.push({
@@ -336,7 +380,12 @@ async fn multi_edit_files(
     }
   }
   if failures.length() > 0 {
-    return @agent_tool.respond(failure_report(failures), is_error=true, brief~)
+    return @agent_tool.respond(
+      failure_report(failures),
+      is_error=true,
+      brief~,
+      data=failures_data(failures),
+    )
   }
   // Pre-write syntax gate over the rendered batch (see parse_gate.mbt): if
   // any edited `.mbt` file would gain new lex/parse errors, reject the whole
@@ -347,44 +396,114 @@ async fn multi_edit_files(
     parse_gate_batch_rejection(writes) is Some(rejection) {
     return rejection
   }
+  // Measure every touched project before writing, using the same scope for
+  // both guards. An unavailable baseline refuses the batch without a write.
+  let check_paths = batch_check_paths(writes)
+  let baseline = if !check_paths.is_empty() {
+    fn not_verified(reason : String) -> @agent_tool.ToolAction {
+      @agent_tool.respond(
+        "not applied: a diagnostic guard is active, but moon check could not verify the tree (\{reason}); no files were changed",
+        is_error=true,
+        brief~,
+        data=batch_data("unverified", writes, { "reason": Json(reason) }),
+      )
+    }
+
+    match measure_baseline(check_paths) {
+      Measured(baseline) => {
+        for write in writes {
+          let current = @fs.read_text(write.path) catch {
+            error =>
+              return not_verified("could not re-read \{write.path}: \{error}")
+          }
+          if current != write.original_content {
+            return not_verified(
+              "\{write.path} changed during the baseline check; re-read and retry",
+            )
+          }
+        }
+        Some(baseline)
+      }
+      Nothing => None
+      Refused(reason) => return not_verified(reason)
+    }
+  } else {
+    None
+  }
+  // A checked batch interrupted while being written or checked must
+  // not stay on disk unverified: put every original back before the
+  // cancellation unwinds. Registered before the first write.
+  async fn restore_on_unwind() -> Unit nocancel {
+    if baseline is Some(_) {
+      @async.protect_from_cancel(() => {
+        restore_files(writes, write_scope?) |> ignore
+      })
+    }
+  }
+
+  errdefer restore_on_unwind()
+  // A checked batch that fails mid-write restores the files touched so far.
+  let written : Array[PreparedWrite] = []
+  async fn write_failed(problem : String) -> @agent_tool.ToolAction {
+    if baseline is Some(_) {
+      let restore_failures = @async.protect_from_cancel(() => {
+        restore_files(written, write_scope?)
+      })
+      return @agent_tool.respond(
+        "error multi_editing \{problem}; the \{written.length()} file(s) touched so far were restored (diagnostic guard)\{restore_note(restore_failures)}",
+        is_error=true,
+        brief~,
+        // Only a complete restore is a rollback: with a file the restore
+        // could not put back, the tree is partially modified and says so.
+        data=batch_data("error", writes, {
+          "partial": Json(!restore_failures.is_empty()),
+          "rolled_back": Json(restore_failures.is_empty()),
+          "restore_failures": string_array(restore_failures),
+        }),
+      )
+    }
+    @agent_tool.respond(
+      "error multi_editing \{problem}; earlier files in the batch may already be written",
+      is_error=true,
+      brief~,
+      data=batch_data("error", writes, { "partial": true }),
+    )
+  }
+
   for write in writes {
     // Containment re-check at the moment of writing: the batch gate above
     // decided on filesystem state that awaits ago may have changed.
     if write_scope is Some(scope) &&
       scope.deny_reason(write.path) is Some(reason) {
-      return @agent_tool.respond(
-        "error multi_editing \{write.path}: write blocked: \{reason}; earlier files in the batch may already be written",
-        is_error=true,
-        brief~,
-      )
+      return write_failed("\{write.path}: write blocked: \{reason}")
     }
-    @fs.write_file(write.path, write.new_content, create_mode=CreateOrTruncate) catch {
-      error if @async.is_being_cancelled() => raise error
+    // Counted as touched before the attempt: the write truncates before it
+    // writes, so a failure can leave the file empty, and the rollback must
+    // cover it.
+    written.push(write)
+    @fs.write_text(write.path, write.new_content, create_mode=CreateOrTruncate) catch {
       error =>
-        return @agent_tool.respond(
-          "error multi_editing \{write.path}: error writing file: \{error}; earlier files in the batch may already be written",
-          is_error=true,
-          brief~,
-        )
+        return write_failed("\{write.path}: error writing file: \{error}")
     }
   }
-  // The batch is on disk. Run the auto-revert guard from the first written
-  // file's module: it appends `moon check` feedback and, if this batch
-  // introduced too many new errors, rolls the whole batch back. A batch
-  // spanning multiple modules only checks the first module's diagnostics, which
-  // is acceptable for the in-project repair case. `writes` is non-empty here (a
-  // non-empty batch with no failures always renders at least one write), but
-  // match defensively rather than index blindly.
-  let response = match writes {
-    [first, ..] =>
-      revert_guarded_response(
-        first.path,
-        writes,
-        effective_revert_threshold(revert_when_errors_above),
-        write_scope?,
-      )
-    [] =>
-      @agent_tool.respond(success_summary(writes), brief=success_brief(writes))
+  // Compare the checked projects again and roll back the batch if either
+  // count delta reaches its threshold. Non-project files have no check.
+  let response = if check_paths.is_empty() {
+    // No file in a MoonBit project: nothing to check, the batch stands.
+    @agent_tool.respond(
+      success_summary(writes),
+      brief=success_brief(writes),
+      data=batch_data("applied", writes, Map([])),
+    )
+  } else {
+    revert_guarded_response(
+      check_paths,
+      writes,
+      revert_if_error_delta_greater_or_equal.unwrap_or(10),
+      baseline,
+      warnings_guard=revert_if_warning_delta_greater_or_equal,
+      write_scope?,
+    )
   }
   // Record each file's provenance and content digest AFTER the auto-revert guard
   // above, which may have rewritten some files back to their pre-batch content —
@@ -398,8 +517,7 @@ async fn multi_edit_files(
   for write in writes {
     let seen_digest = @agent_tool.content_digest(write.original_content)
     let new_digest = @agent_tool.content_digest(write.new_content)
-    let final_content = @fs.read_file(write.path).text() catch {
-      error if @async.is_being_cancelled() => raise error
+    let final_content = @fs.read_text(write.path) catch {
       _ => write.new_content
     }
     let final_digest = @agent_tool.content_digest(final_content)
@@ -407,7 +525,7 @@ async fn multi_edit_files(
     // applied `new_content` (kept), or the `original_content` (rolled back by the
     // revert guard). If it is neither, an external writer changed the file during
     // the guard's `moon check` window — leave any prior entry untouched (its
-    // recorded digest will not match the replacement, so `remove` refuses) rather
+    // recorded digest will not match the replacement, so `remove` requires approval) rather
     // than bless the external content as the agent's.
     if final_digest == new_digest || final_digest == seen_digest {
       file_state.record_edited(write.path, seen_digest, final_digest)
@@ -419,16 +537,17 @@ async fn multi_edit_files(
 ///|
 /// How many offending files a batch reject report details in full; the rest
 /// are named in a summary line so a wide batch cannot flood the transcript.
-const RejectedFileDisplayLimit : Int = 3
+const RejectedFileDisplayLimit : Int32 = 3
 
 ///|
 /// One file the parse gate rejected: how many new parse errors the batch
 /// would introduce there, and the formatted excerpts.
 priv struct FileRejection {
   path : String
-  introduced : Int
+  introduced : Int32
   truncated : Bool
   section : String
+  errors : Array[@auto_check.ParseGateError]
 }
 
 ///|
@@ -444,10 +563,7 @@ async fn parse_gate_batch_rejection(
 ) -> @agent_tool.ToolAction? {
   let rejections : Array[FileRejection] = []
   for write in writes {
-    let target = @fs.realpath(write.path) catch {
-      error if @async.is_being_cancelled() => raise error
-      _ => write.path
-    }
+    let target = @fs.realpath(write.path) catch { _ => write.path }
     // Gate under every syncheck kind this file could be classified as. A
     // regular file yields one kind; a symlink that crosses kinds (e.g.
     // `link.mbt -> doc.mbt.md`) yields two, and moon's classification of such a
@@ -455,7 +571,6 @@ async fn parse_gate_batch_rejection(
     // See `gate_paths`.
     for gate_path in @auto_check.gate_paths(write.path, target) {
       let gate = @auto_check.content_parse_errors(gate_path, write.new_content) catch {
-        error if @async.is_being_cancelled() => raise error
         _ => None
       }
       guard gate is Some(gate) && gate.errors.length() > 0 else { continue }
@@ -463,7 +578,6 @@ async fn parse_gate_batch_rejection(
         gate_path,
         write.original_content,
       ) catch {
-        error if @async.is_being_cancelled() => raise error
         _ => None
       }
       guard before is Some(before) && !before.truncated else { continue }
@@ -488,6 +602,7 @@ async fn parse_gate_batch_rejection(
         introduced,
         truncated: gate.truncated,
         section: "\{write.path}: would gain \{bound}\{introduced} new parse error(s)\{pre_existing}:\n\{formatted.join("\n")}",
+        errors: gate.errors,
       })
       // One rejection per file: the first kind that regresses is enough.
       break
@@ -506,6 +621,29 @@ async fn parse_gate_batch_rejection(
       batch_reject_report(rejections, total~, any_truncated~),
       is_error=true,
       brief="multi_edit rejected (\{bound}\{total} parse error(s))",
+      data=batch_data("rejected", writes, {
+        "introduced": Json(total),
+        "parse_errors": Json::array(
+          [
+            for rejection in rejections => {
+              {
+                "path": Json(rejection.path),
+                "introduced": Json(rejection.introduced),
+                "errors": Json::array(
+                  [
+                    for
+                      error in rejection.errors[:rejection.errors
+                      .length()
+                      .min(IntroducedDisplayLimit)] => {
+                      { "loc": Json(error.loc), "message": Json(error.message) }
+                    }
+                  ],
+                ),
+              }
+            }
+          ],
+        ),
+      }),
     ),
   )
 }
@@ -515,7 +653,7 @@ async fn parse_gate_batch_rejection(
 /// would-be content (capped), and how to retry.
 fn batch_reject_report(
   rejections : Array[FileRejection],
-  total~ : Int,
+  total~ : Int32,
   any_truncated~ : Bool,
 ) -> String {
   let total_label = if any_truncated { "at least \{total}" } else { "\{total}" }
@@ -534,128 +672,453 @@ fn batch_reject_report(
 }
 
 ///|
-/// The host default number of newly introduced errors a batch may cause before
-/// it is auto-reverted. Conservative: a handful of new errors is a likely
-/// over-match, not a transient cross-file gap.
-const DefaultRevertThreshold : Int = 5
-
-///|
-/// The largest threshold the model may request. The model can make the guard
-/// stricter (down to 0 — revert on any new error) but never raise it past this
-/// cap, so an overconfident call cannot silently disable the safety net.
-const HostMaxRevertThreshold : Int = 10
-
-///|
-/// Resolve the model's requested threshold against the host policy: absent →
-/// the default; present → clamped to `[0, HostMaxRevertThreshold]`.
-fn effective_revert_threshold(requested : Int?) -> Int {
-  match requested {
-    Some(value) => value.clamp(min=0, max=HostMaxRevertThreshold)
-    None => DefaultRevertThreshold
-  }
-}
-
-///|
-/// Run `moon check` over the just-written batch and decide whether to keep it
-/// or roll it back. Keeps the batch (reporting honestly when sub-threshold
-/// errors remain) unless it introduced more than `threshold` NEW errors versus
-/// the pre-batch baseline; the baseline is measured lazily — only when the
-/// after-check already breaches the threshold — by restoring the originals,
-/// re-checking, then either staying reverted or re-applying.
+/// Both guards compare reported count changes over the same checked projects.
 async fn revert_guarded_response(
-  check_path : String,
+  check_paths : Array[String],
   writes : Array[PreparedWrite],
-  threshold : Int,
+  threshold : Int32,
+  baseline : Baseline?,
+  warnings_guard~ : Int32?,
   write_scope? : @write_scope.WriteScope,
 ) -> @agent_tool.ToolAction {
-  let summary = success_summary(writes)
-  let kept = @agent_tool.respond(summary, brief=success_brief(writes))
-  let after = count_errors_or_none(check_path)
-  // Not a MoonBit project, or the check could not run: keep the batch exactly
-  // as applied, just as before this guardrail existed.
-  guard after is Some(after) else { return kept }
-  if after.error_count <= threshold {
-    return @agent_tool.respond(
-      keep_response(summary, after, threshold),
-      brief=success_brief(writes),
-    )
+  guard baseline is Some(before) else {
+    return reverted_unverified(writes, "no pre-write baseline", write_scope?)
   }
-  // Suspicious: the post-batch error count is over the line. Measure the
-  // pre-batch baseline by restoring the originals and re-checking, so the guard
-  // fires on errors this batch INTRODUCED, not on ones that were already there.
-  let restore_failures = write_files(
-    writes,
-    write => write.original_content,
-    write_scope?,
-  )
-  let before = count_errors_or_none(check_path)
-  let before_count = before.map(b => b.error_count).unwrap_or(0)
-  let introduced = after.error_count - before_count
-  if introduced > threshold {
-    // Real breakage. Stay reverted (the originals are already back on disk).
-    @agent_tool.respond(
-      revert_report(writes, after, introduced~, threshold~, restore_failures~),
-      is_error=true,
-      brief="multi_edit reverted (\{introduced} new error(s))",
-    )
-  } else {
-    // False alarm: the errors were mostly pre-existing. Re-apply and keep —
-    // but claim success only when every file actually made it back. A failed
-    // restore skewed the baseline this decision used, and a failed re-apply
-    // (IO fault, or a path whose resolution fell out of scope mid-flight)
-    // leaves a mixed tree; both must reach the model, not vanish into a
-    // success summary.
-    let reapply_failures = write_files(
+  let measured = match measure_baseline(check_paths) {
+    Measured(value) => value
+    Refused(reason) => return reverted_unverified(writes, reason, write_scope?)
+    Nothing =>
+      return reverted_unverified(
+        writes,
+        "the checked project is no longer available",
+        write_scope?,
+      )
+  }
+  if measured.plan_failure is Some(reason) {
+    return reverted_unverified(
       writes,
-      write => write.new_content,
+      "the build plan fails after the batch (\{reason}); repair the build plan first, before any other edit",
       write_scope?,
     )
-    if reapply_failures.length() > 0 {
-      // Final contents are uncertain: these files may still hold their
-      // pre-batch text.
-      @agent_tool.respond(
-        "error multi_editing: the batch was kept, but re-applying it did not fully succeed — these files may not hold the batch content: \{reapply_failures.join(", ")}; re-read them before further edits",
-        is_error=true,
-        brief="multi_edit partially re-applied",
-      )
-    } else if restore_failures.length() > 0 {
-      // Every final write landed, so the tree holds the batch — but the
-      // baseline this keep decision compared against was measured with these
-      // files unrestored, so the decision itself deserves the caveat.
-      @agent_tool.respond(
-        keep_response(summary, after, threshold, introduced~) +
-        "\nnote: the pre-batch baseline was measured with \{restore_failures.length()} file(s) unrestored (\{restore_failures.join(", ")}), so the introduced-error count may be understated",
-        brief=success_brief(writes),
-      )
+  }
+  // No plan before the batch and one now: an improvement whatever the counts
+  // say, with no baseline to compare them against, so the batch is kept and
+  // the check simply reported.
+  if before.plan_failure is Some(reason) {
+    return @agent_tool.respond(
+      "\{success_summary(writes)}\nmoon check: the build plan is computable again (before this batch: \{reason}); \{measured.all.error_count} error(s), \{measured.all.warning_count} warning(s) — the guards had no baseline to compare against",
+      brief=success_brief(writes),
+      data=batch_data("applied", writes, {
+        "check": measured.first.to_json(),
+        "plan_repaired": true,
+      }),
+    )
+  }
+  let after = measured.all
+  let error_delta = after.error_count - before.all.error_count
+  let delta = @auto_check.introduced(before.all, after)
+  let removed = @auto_check.introduced(after, before.all)
+  let counts = delta_json(delta, removed)
+  if error_delta >= threshold {
+    let collected = @diagnostic_guard.gather_comparability(
+      check_paths[0],
+      Some(before.all),
+      after,
+      writes.map(write => write.path),
+    )
+    // A single package graph cannot certify attribution across modules.
+    let evidence = if check_paths.length() > 1 {
+      { ..collected, graph_available: false, }
     } else {
-      @agent_tool.respond(
-        keep_response(summary, after, threshold, introduced~),
-        brief=success_brief(writes),
-      )
+      collected
+    }
+    let restore_failures = restore_files(writes, write_scope?)
+    return reverted_by_errors(
+      writes,
+      after,
+      introduced=error_delta,
+      threshold~,
+      restore_failures~,
+      evidence~,
+      counts~,
+    )
+  }
+  if warnings_guard is Some(limit) &&
+    after.warning_count - before.all.warning_count >= limit {
+    let restore_failures = restore_files(writes, write_scope?)
+    return reverted_by_warnings(
+      writes,
+      before,
+      measured.first,
+      after,
+      delta,
+      removed,
+      limit~,
+      restore_failures~,
+    )
+  }
+  let extra : Map[String, Json] = {
+    "check": measured.first.to_json(),
+    "threshold": Json(threshold),
+    "error_delta": Json(error_delta),
+    "baseline": baseline_json(before.first),
+  }
+  for key, value in counts {
+    extra[key] = value
+  }
+  if check_paths.length() > 1 {
+    extra["check_all"] = after.to_json()
+    extra["baseline_all"] = baseline_json(before.all)
+  }
+  let caveat = if before.all.error_count > 0 {
+    "\nnote: errors can change which packages moon check reaches; a lower count does not prove no new problems."
+  } else {
+    ""
+  }
+  @agent_tool.respond(
+    keep_response(success_summary(writes), after, threshold, error_delta~) +
+    (if check_paths.length() > 1 {
+      "\nall \{check_paths.length()} project(s): \{after.error_count} error(s), \{after.warning_count} warning(s)"
+    } else {
+      ""
+    }) +
+    caveat,
+    brief=success_brief(writes),
+    data=batch_data("applied", writes, extra),
+  )
+}
+
+///|
+/// One representative per project or standalone script, in batch order.
+/// Written paths and symlink targets use canonical check identities so aliases
+/// share a check, but distinct scripts in one directory remain independent.
+async fn batch_check_paths(writes : Array[PreparedWrite]) -> Array[String] {
+  let seen : Map[String, Bool] = Map([])
+  let representatives : Array[String] = []
+  async fn consider(path : String) -> Unit {
+    guard @auto_check.check_identity(path) is Some(key) else { return }
+    if !seen.contains(key) {
+      seen[key] = true
+      representatives.push(path)
     }
   }
+
+  for write in writes {
+    consider(write.path)
+    let target = @fs.realpath(write.path) catch { _ => write.path }
+    if target != write.path {
+      consider(target)
+    }
+  }
+  representatives
 }
 
 ///|
-/// `@auto_check.count_errors`, with cancellation propagated and any other
-/// failure mapped to `None` (fail open — keep the batch unguarded).
-async fn count_errors_or_none(path : String) -> @auto_check.CheckErrors? {
-  @auto_check.count_errors(path) catch {
-    error if @async.is_being_cancelled() => raise error
-    _ => None
+/// Both guards compare the merged tally; the first-project view is retained
+/// for existing structured result consumers.
+priv struct Baseline {
+  first : @auto_check.CheckErrors
+  all : @auto_check.CheckErrors
+  // Set when moon could not compute a build plan for a checked project (with
+  // its explanation); the tallies are then moon's empty ones. A tree with no
+  // plan is the floor: a batch that makes the plan computable again is kept
+  // as an improvement, and one that leaves it broken is rolled back.
+  plan_failure : String?
+}
+
+///|
+priv enum BaselineOutcome {
+  Measured(Baseline)
+  // A check that could not run, or overflowed: a partial view is no verdict.
+  Refused(String)
+  // No project to check.
+  Nothing
+}
+
+///|
+/// moon names a diagnostic's file relative to the project it checked (or
+/// absolutely), so two projects can each report a `lib/lib.mbt`. Before two
+/// tallies are merged, each relative path is prefixed with its project's
+/// directory, so a warning that moves between projects is not the same
+/// identity in both. The first project's raw tally is retained for existing
+/// result consumers; both guards compare the merged counts.
+async fn qualified(
+  path : String,
+  tally : @auto_check.CheckErrors,
+) -> @auto_check.CheckErrors {
+  guard @auto_check.check_cwd(path) is Some(project) else { return tally }
+  fn place(site : @auto_check.ErrorSite) -> @auto_check.ErrorSite {
+    match site.path {
+      Some(file) if !file.has_prefix("/") &&
+        !file.has_prefix("\\") &&
+        !(file.length() > 1 && file[1:2] == ":") =>
+        { ..site, path: Some("\{project}/\{file}"), }
+      _ => site
+    }
+  }
+
+  {
+    ..tally,
+    errors: tally.errors.map(place),
+    warnings: tally.warnings.map(place),
   }
 }
 
 ///|
-/// Write `content(write)` to every file, returning the paths that could not be
-/// written (best effort — a restore/re-apply must not raise mid-rollback). A
+async fn measure_baseline(paths : Array[String]) -> BaselineOutcome {
+  let mut first : @auto_check.CheckErrors? = None
+  let mut all : @auto_check.CheckErrors? = None
+  let mut plan_failure : String? = None
+  for path in paths {
+    let tally = match @auto_check.check(path) {
+      Checked(tally) if tally.truncated => return Refused(TruncatedCapture)
+      Checked(tally) => tally
+      Failed(code, tally, detail) => {
+        plan_failure = Some(
+          "moon check exited \{code} without diagnostics: \{detail}",
+        )
+        tally
+      }
+      NotApplicable =>
+        return Refused("a checked project is no longer available")
+      Unavailable(reason) => return Refused(reason)
+    }
+    if first is None {
+      first = Some(tally)
+    }
+    let placed = qualified(path, tally)
+    all = Some(all.map_or(placed, sum => sum.merged(placed)))
+  }
+  match (first, all) {
+    (Some(first), Some(all)) => Measured({ first, all, plan_failure, })
+    _ => Nothing
+  }
+}
+
+///|
+/// Why a guard cannot compare an overflowed capture: the lists are then
+/// windows onto moon's output, and a site can enter one without being new.
+const TruncatedCapture : String = "moon check hid some diagnostic sites behind its diagnostic limit, so the guard cannot compare the two runs"
+
+///|
+/// How many introduced sites a warning revert lists, in text and data.
+const IntroducedDisplayLimit : Int32 = 20
+
+///|
+/// The batch is on disk but its post-batch check could not be trusted: roll
+/// everything back and say why.
+async fn reverted_unverified(
+  writes : Array[PreparedWrite],
+  reason : String,
+  write_scope? : @write_scope.WriteScope,
+) -> @agent_tool.ToolAction {
+  let restore_failures = restore_files(writes, write_scope?)
+  @agent_tool.respond(
+    "reverted: \{reason} (diagnostic guard), so all \{writes.length()} file(s) were rolled back to their pre-batch contents.\{restore_note(restore_failures)}",
+    is_error=true,
+    brief="multi_edit reverted (unverified)",
+    data=batch_data("reverted", writes, {
+      "reason": "unverified",
+      "restore_failures": string_array(restore_failures),
+    }),
+  )
+}
+
+///|
+/// The error guard fired: the existing revert report, plus the evidence as
+/// data so a script can branch on the verdict without parsing prose.
+fn reverted_by_errors(
+  writes : Array[PreparedWrite],
+  after : @auto_check.CheckErrors,
+  introduced~ : Int32,
+  threshold~ : Int32,
+  restore_failures~ : Array[String],
+  evidence~ : @diagnostic_guard.Comparability,
+  counts~ : Map[String, Json],
+) -> @agent_tool.ToolAction {
+  let extra : Map[String, Json] = {
+    "reason": "error_delta",
+    "check": after.to_json(),
+    "introduced_errors": Json(introduced),
+    "threshold": Json(threshold),
+    "restore_failures": string_array(restore_failures),
+  }
+  for key, value in counts {
+    extra[key] = value
+  }
+  for key, value in evidence.feedback(delta=introduced) {
+    extra[key] = value
+  }
+  @agent_tool.respond(
+    revert_report(
+      writes,
+      after,
+      introduced~,
+      threshold~,
+      restore_failures~,
+      evidence~,
+    ),
+    is_error=true,
+    brief="multi_edit reverted (\{introduced} new error(s))",
+    data=batch_data("reverted", writes, extra),
+  )
+}
+
+///|
+/// The warning guard fired: the batch is rolled back and the introduced
+/// warnings are listed, with the reach caveat when the baseline had errors.
+fn reverted_by_warnings(
+  writes : Array[PreparedWrite],
+  baseline : Baseline,
+  after_first : @auto_check.CheckErrors,
+  after : @auto_check.CheckErrors,
+  delta : @auto_check.Introduced,
+  removed : @auto_check.Introduced,
+  limit~ : Int32,
+  restore_failures~ : Array[String],
+) -> @agent_tool.ToolAction {
+  let before = baseline.all
+  let count = delta.warnings.length()
+  let shown = delta.warnings[:count.min(IntroducedDisplayLimit)]
+  let warning_delta = after.warning_count - before.warning_count
+  let head = "reverted: applied \{total_edit_count(writes)} edit(s) across \{writes.length()} file(s), but the warning count changed by \{warning_delta} (>= revert_if_warning_delta_greater_or_equal=\{limit}); all \{writes.length()} file(s) were rolled back to their pre-batch contents."
+  let listed = "\nintroduced:\n" +
+    [ for site in shown => site.line() ].join("\n")
+  let more = if count > shown.length() {
+    "\n… \{count - shown.length()} more"
+  } else {
+    ""
+  }
+  let reach_caveat = before.error_count > 0
+  let caveat = if reach_caveat {
+    "\nnote: the baseline already had \{before.error_count} error(s); moon skips the dependents of a failing package, so a batch that lets the build reach further can surface warnings that were always there."
+  } else {
+    ""
+  }
+  let counts = delta_json(delta, removed)
+  @agent_tool.respond(
+    "\{head}\{listed}\{more}\{caveat}\{restore_note(restore_failures)}",
+    is_error=true,
+    brief="multi_edit reverted (warning delta \{warning_delta})",
+    data=batch_data("reverted", writes, {
+      "reason": "warning_delta",
+      "check": after_first.to_json(),
+      "check_all": after.to_json(),
+      "baseline": baseline_json(baseline.first),
+      "baseline_all": baseline_json(before),
+      "introduced_count": counts["introduced_count"],
+      "removed_count": counts["removed_count"],
+      "reach_caveat": Json(reach_caveat),
+      "introduced": {
+        "errors": [],
+        "warnings": Json::array([ for site in shown => site.to_json() ]),
+        "complete": true,
+      },
+      "restore_failures": string_array(restore_failures),
+    }),
+  )
+}
+
+///|
+/// The delta a guard measured, quantified for `data`: how many diagnostics of
+/// each severity the batch introduced and how many it removed.
+fn delta_json(
+  introduced : @auto_check.Introduced,
+  removed : @auto_check.Introduced,
+) -> Map[String, Json] {
+  {
+    "introduced_count": {
+      "errors": Json(introduced.errors.length()),
+      "warnings": Json(introduced.warnings.length()),
+    },
+    "removed_count": {
+      "errors": Json(removed.errors.length()),
+      "warnings": Json(removed.warnings.length()),
+    },
+  }
+}
+
+///|
+fn restore_note(restore_failures : Array[String]) -> String {
+  if restore_failures.is_empty() {
+    ""
+  } else {
+    "\nWARNING: could not restore \{restore_failures.length()} file(s): \{restore_failures.join(", ")} — inspect them manually."
+  }
+}
+
+///|
+/// The result's machine-readable `data`: the outcome, the files the batch
+/// covers with their edit counts, and whatever the outcome adds.
+fn batch_data(
+  outcome : String,
+  writes : Array[PreparedWrite],
+  extra : Map[String, Json],
+) -> Json {
+  let fields : Map[String, Json] = {
+    "outcome": Json(outcome),
+    "files": Json::array(
+      [
+        for write in writes => {
+          { "path": Json(write.path), "edits": Json(write.edit_count) }
+        }
+      ],
+    ),
+    "edit_count": Json(total_edit_count(writes)),
+  }
+  for key, value in extra {
+    fields[key] = value
+  }
+  Json::object(fields)
+}
+
+///|
+/// Pre-write validation failed: nothing was written, and each problem names
+/// the file, the edit index (absent for a file-level problem), and the range.
+fn failures_data(failures : Array[EditFailure]) -> Json {
+  {
+    "outcome": "failed",
+    "failures": Json::array(
+      [
+        for failure in failures => {
+          let fields : Map[String, Json] = { "file": Json(failure.file) }
+          if failure.index is Some(index) {
+            fields["index"] = Json(index)
+          }
+          // A file-level problem (unreadable, write-guarded) has no range.
+          if failure.range != "" {
+            fields["range"] = Json(failure.range)
+          }
+          fields["message"] = Json(failure.message)
+          Json::object(fields)
+        }
+      ],
+    ),
+  }
+}
+
+///|
+fn string_array(items : Array[String]) -> Json {
+  Json::array([ for item in items => Json(item) ])
+}
+
+///|
+fn baseline_json(before : @auto_check.CheckErrors) -> Json {
+  {
+    "error_count": Json(before.error_count),
+    "warning_count": Json(before.warning_count),
+  }
+}
+
+///|
+/// Write `write.original_content` to every file, returning the paths that could not be
+/// written (best effort — a restore must not raise mid-rollback). A
 /// non-empty result is surfaced in the revert report so a half-restored tree is
 /// never reported as a clean rollback. The containment scope gates these
-/// restore/re-apply writes too — a path whose resolution changed since the
+/// restore writes too — a path whose resolution changed since the
 /// batch was admitted is skipped and reported rather than written blind.
-async fn write_files(
+async fn restore_files(
   writes : Array[PreparedWrite],
-  content : (PreparedWrite) -> String,
   write_scope? : @write_scope.WriteScope,
 ) -> Array[String] {
   let failures : Array[String] = []
@@ -664,8 +1127,11 @@ async fn write_files(
       failures.push(write.path)
       continue
     }
-    @fs.write_file(write.path, content(write), create_mode=CreateOrTruncate) catch {
-      error if @async.is_being_cancelled() => raise error
+    @fs.write_text(
+      write.path,
+      write.original_content,
+      create_mode=CreateOrTruncate,
+    ) catch {
       _ => failures.push(write.path)
     }
   }
@@ -674,70 +1140,46 @@ async fn write_files(
 
 ///|
 /// The kept-batch response: the success summary plus an honest `moon check`
-/// status line. A batch that still leaves errors is reported as `applied with
-/// N error(s)`, never as clean. `introduced` is `Some` only on the rare
-/// false-alarm path where the post-batch count breached the threshold but the
-/// batch turned out to add few NEW errors (most pre-existed) — then the line
-/// makes the introduced-vs-total split explicit, so a kept total above the
-/// threshold never reads as a contradiction.
+/// status line showing both the remaining errors and the measured count delta.
 fn keep_response(
   summary : String,
   after : @auto_check.CheckErrors,
-  threshold : Int,
-  introduced? : Int,
+  threshold : Int32,
+  error_delta~ : Int32,
 ) -> String {
   if after.error_count == 0 {
     return "\{summary}\nmoon check: ok — 0 errors, \{after.warning_count} warning(s)"
   }
-  let errors = error_count_label(after)
-  let header = match introduced {
-    Some(introduced) =>
-      "\{summary}\nmoon check: applied with \{errors} error(s) kept (only \{introduced} newly introduced ≤ revert_when_errors_above=\{threshold}; the rest pre-existed), \{after.warning_count} warning(s)"
-    None =>
-      "\{summary}\nmoon check: applied with \{errors} error(s) kept (≤ revert_when_errors_above=\{threshold}), \{after.warning_count} warning(s)"
-  }
-  if after.first_errors.is_empty() {
+  let header = "\{summary}\nmoon check: applied with \{after.error_count} error(s) kept (error count change \{error_delta} < revert_if_error_delta_greater_or_equal=\{threshold}), \{after.warning_count} warning(s)"
+  let first_errors = after.first_errors()
+  if first_errors.is_empty() {
     header
   } else {
-    "\{header}\n\{after.first_errors.join("\n")}"
+    "\{header}\n\{first_errors.join("\n")}"
   }
 }
 
 ///|
 /// The reverted-batch report: what was applied, how many new errors triggered
-/// the rollback, the first few of them, and how to retry.
+/// the rollback, the first few of them, the comparability verdict with its
+/// evidence, and how to proceed.
 fn revert_report(
   writes : Array[PreparedWrite],
   after : @auto_check.CheckErrors,
-  introduced~ : Int,
-  threshold~ : Int,
+  introduced~ : Int32,
+  threshold~ : Int32,
   restore_failures~ : Array[String],
+  evidence~ : @diagnostic_guard.Comparability,
 ) -> String {
   let total = total_edit_count(writes)
-  let head = "reverted: applied \{total} edit(s) across \{writes.length()} file(s), but moon check then reported \{error_count_label(after)} error(s) (\{introduced} newly introduced > revert_when_errors_above=\{threshold}); all \{writes.length()} file(s) were rolled back to their pre-batch contents."
-  let errors = if after.first_errors.is_empty() {
+  let head = "reverted: applied \{total} edit(s) across \{writes.length()} file(s), but moon check then reported \{after.error_count} error(s) (\{introduced} error count change >= revert_if_error_delta_greater_or_equal=\{threshold}); all \{writes.length()} file(s) were rolled back to their pre-batch contents."
+  let first_errors = after.first_errors()
+  let errors = if first_errors.is_empty() {
     ""
   } else {
-    "\nfirst \{after.first_errors.length()} error(s):\n\{after.first_errors.join("\n")}"
+    "\nfirst \{first_errors.length()} error(s):\n\{first_errors.join("\n")}"
   }
-  let restore_note = if restore_failures.is_empty() {
-    ""
-  } else {
-    "\nWARNING: could not restore \{restore_failures.length()} file(s): \{restore_failures.join(", ")} — inspect them manually."
-  }
-  let tail = "\nre-issue with more precise old_strings (include the receiver) and/or smaller batches so a replacement cannot stray onto unintended sites."
-  "\{head}\{errors}\{restore_note}\{tail}"
-}
-
-///|
-/// Render an error count, marking it a lower bound when moon check's output was
-/// truncated (so the true count is at least this many).
-fn error_count_label(after : @auto_check.CheckErrors) -> String {
-  if after.truncated {
-    "≥\{after.error_count}"
-  } else {
-    "\{after.error_count}"
-  }
+  "\{head}\{errors}\{restore_note(restore_failures)}\n\{@diagnostic_guard.comparability_advice(evidence, introduced~)}"
 }
 
 ///|
@@ -758,7 +1200,7 @@ fn check_contiguity(edits : Array[ResolvedEdit]) -> String? {
         )
       }
       if current is Some(path) {
-        ended.add(path)
+        ended.insert(path)
       }
       current = Some(edit.path)
     }
@@ -771,7 +1213,7 @@ fn check_contiguity(edits : Array[ResolvedEdit]) -> String? {
 /// path. `index` lets failures point the model back at `edit[index]`; `path` is
 /// the grouping key so aliased spellings of one file land together.
 priv struct ResolvedEdit {
-  index : Int
+  index : Int32
   file : String
   path : String
   item : @decode.MultiEditItem
@@ -803,7 +1245,7 @@ fn group_contiguous(edits : Array[ResolvedEdit]) -> Array[FileGroup] {
 
 ///|
 /// Total number of edits applied across a batch's writes.
-fn total_edit_count(writes : Array[PreparedWrite]) -> Int {
+fn total_edit_count(writes : Array[PreparedWrite]) -> Int32 {
   writes.fold(init=0, (total, write) => total + write.edit_count)
 }
 
@@ -834,9 +1276,9 @@ priv enum EditValidation {
 
 ///|
 priv struct PlannedEdit {
-  index : Int
-  start : Int
-  end : Int
+  index : Int32
+  start : Int32
+  end : Int32
   new_string : String
   range : String
 }
@@ -844,18 +1286,23 @@ priv struct PlannedEdit {
 ///|
 /// A rejected edit (or a file-level read/write-guard problem, when `index` is
 /// `None`). `file` lets the report point at the right file in a multi-file batch.
+/// `context` carries an optional rendered `─── file context ───` block for the
+/// human/model text report without bloating `data.failures`.
 priv struct EditFailure {
   file : String
-  index : Int?
+  index : Int32?
   range : String
   message : String
+  context : FailureContext
 }
 
 ///|
 fn validate_edit(
   content : String,
+  file_index : FileContextIndex,
+  context_budget : ContextBudget,
   item : @decode.MultiEditItem,
-  index : Int,
+  index : Int32,
   file~ : String,
 ) -> EditValidation {
   let range = line_range_label(item.start_line, item.end_line)
@@ -870,6 +1317,7 @@ fn validate_edit(
         index: Some(index),
         range,
         message: "old_string and new_string are both empty",
+        context: NoContext,
       })
     }
     let at = @line_offset.line_start_offset(content, item.start_line).clamp(
@@ -885,27 +1333,69 @@ fn validate_edit(
     })
   }
   if item.old_string == item.new_string {
+    let context = if context_budget.can_accept() {
+      let (norm_old, _) = @matching.normalize_content_for_matching(
+        item.old_string,
+      )
+      context_budget.record(
+        build_file_context(
+          file_index,
+          item.start_line,
+          item.end_line,
+          total_line_count(norm_old),
+        ),
+      )
+    } else {
+      Omitted
+    }
     return Invalid({
       file,
       index: Some(index),
       range,
       message: "old_string and new_string are identical",
+      context,
     })
   }
-  let region = select_edit_region(content, item.start_line, item.end_line)
-  guard region.body.find(item.old_string) is Some(offset) else {
-    return Invalid({
-      file,
-      index: Some(index),
-      range,
-      message: "old_string not found",
-    })
+  let (norm_old, _) = @matching.normalize_content_for_matching(item.old_string)
+  let normalized = file_index.normalized()
+  let norm_content = normalized.text
+  let offset_map = normalized.offset_map
+  let region = select_edit_region(norm_content, item.start_line, item.end_line)
+  let match_offset = match region.body.find(norm_old) {
+    Some(offset) => Some(offset)
+    None => @matching.find_quote_normalized_match(region.body, norm_old)
   }
-  let start = region.start_offset + offset
+  guard match_offset is Some(offset) else {
+    let message = match
+      find_other_match_hint(norm_content, norm_old, item.start_line) {
+      Some(hint) => "old_string not found (\{hint})"
+      None => "old_string not found"
+    }
+    let context = if context_budget.can_accept() {
+      context_budget.record(
+        build_file_context(
+          file_index,
+          item.start_line,
+          item.end_line,
+          total_line_count(norm_old),
+        ),
+      )
+    } else {
+      Omitted
+    }
+    return Invalid({ file, index: Some(index), range, message, context, })
+  }
+  let norm_global = region.start_offset + offset
+  let orig_start = offset_map[norm_global]
+  let orig_end = if norm_global + norm_old.length() < offset_map.length() {
+    offset_map[norm_global + norm_old.length()]
+  } else {
+    content.length()
+  }
   Valid({
     index,
-    start,
-    end: start + item.old_string.length(),
+    start: orig_start,
+    end: orig_end,
     new_string: item.new_string,
     range,
   })
@@ -928,6 +1418,7 @@ fn collect_overlap_failures(
         index: Some(plan.index),
         range: plan.range,
         message: "replacement overlaps edit[\{previous_index}]",
+        context: NoContext,
       })
     }
     if plan.end > previous_end {
@@ -938,12 +1429,12 @@ fn collect_overlap_failures(
 }
 
 ///|
-fn compare_plan_ascending(a : PlannedEdit, b : PlannedEdit) -> Int {
+fn compare_plan_ascending(a : PlannedEdit, b : PlannedEdit) -> Int32 {
   (a.start, a.end, a.index).compare((b.start, b.end, b.index))
 }
 
 ///|
-fn compare_plan_descending(a : PlannedEdit, b : PlannedEdit) -> Int {
+fn compare_plan_descending(a : PlannedEdit, b : PlannedEdit) -> Int32 {
   -compare_plan_ascending(a, b)
 }
 
@@ -958,8 +1449,36 @@ fn apply_plans(content : String, plans : Array[PlannedEdit]) -> String {
 
 ///|
 fn failure_report(failures : Array[EditFailure]) -> String {
-  let lines = [ for failure in failures => format_failure(failure) ]
-  "error multi_editing: \{failures.length()} problem(s); no changes applied\n\{lines.join("\n")}"
+  let sections : Array[String] = []
+  let mut shown_contexts = 0
+  let mut context_chars = 0
+  let mut omitted_contexts = 0
+  for failure in failures {
+    let header = format_failure(failure)
+    match failure.context {
+      Context(ctx) =>
+        if shown_contexts < FailureContextSiteLimit &&
+          context_chars + ctx.length() <= FailureContextBudgetChars {
+          shown_contexts += 1
+          context_chars += ctx.length()
+          sections.push("\{header}\n\{ctx}")
+        } else {
+          omitted_contexts += 1
+          sections.push(header)
+        }
+      Omitted => {
+        omitted_contexts += 1
+        sections.push(header)
+      }
+      NoContext => sections.push(header)
+    }
+  }
+  let suffix = if omitted_contexts > 0 {
+    "\n(file context omitted for \{omitted_contexts} additional failure(s) to keep output concise)"
+  } else {
+    ""
+  }
+  "error multi_editing: \{failures.length()} problem(s); no changes applied\n\{sections.join("\n")}\{suffix}"
 }
 
 ///|
@@ -974,14 +1493,14 @@ fn format_failure(failure : EditFailure) -> String {
 ///|
 priv struct EditRegion {
   body : String
-  start_offset : Int
+  start_offset : Int32
 }
 
 ///|
 fn select_edit_region(
   content : String,
-  start_line : Int,
-  end_line : Int?,
+  start_line : Int32,
+  end_line : Int32?,
 ) -> EditRegion {
   let start = @line_offset.line_start_offset(content, start_line)
   let end = match end_line {
@@ -994,7 +1513,7 @@ fn select_edit_region(
 }
 
 ///|
-fn line_range_label(start_line : Int, end_line : Int?) -> String {
+fn line_range_label(start_line : Int32, end_line : Int32?) -> String {
   match end_line {
     Some(end) => "line range \{start_line}-\{end}"
     None => "from line \{start_line}"
@@ -1007,116 +1526,6 @@ fn line_range_label(start_line : Int, end_line : Int?) -> String {
 /// `moon check`) is exercised by the A/B harness, not here.
 
 ///|
-fn sample_write(path : String, edits : Int) -> PreparedWrite {
-  { path, new_content: "new", original_content: "old", edit_count: edits, }
-}
-
-///|
-test "effective_revert_threshold defaults and clamps to the host policy" {
-  // Absent → host default.
-  assert_eq(effective_revert_threshold(None), DefaultRevertThreshold)
-  // The model may tighten the guard, down to 0 (revert on any new error).
-  assert_eq(effective_revert_threshold(Some(2)), 2)
-  assert_eq(effective_revert_threshold(Some(0)), 0)
-  // A negative request is floored at 0, not treated as "disable".
-  assert_eq(effective_revert_threshold(Some(-3)), 0)
-  // The model cannot raise the guard past the host cap.
-  assert_eq(
-    effective_revert_threshold(Some(HostMaxRevertThreshold + 50)),
-    HostMaxRevertThreshold,
-  )
-}
-
-///|
-test "keep_response is clean at zero errors and honest below threshold" {
-  let summary = "ok: applied 3 edit(s) across 1 file(s)\na.mbt: 3 edit(s)"
-  let clean : @auto_check.CheckErrors = {
-    error_count: 0,
-    warning_count: 12,
-    first_errors: [],
-    truncated: false,
-  }
-  assert_eq(
-    keep_response(summary, clean, 5),
-    "\{summary}\nmoon check: ok — 0 errors, 12 warning(s)",
-  )
-  let kept : @auto_check.CheckErrors = {
-    error_count: 2,
-    warning_count: 12,
-    first_errors: ["a.mbt:1:1-1:2: boom", "a.mbt:4:1-4:2: bang"],
-    truncated: false,
-  }
-  assert_eq(
-    keep_response(summary, kept, 5),
-    "\{summary}\nmoon check: applied with 2 error(s) kept (≤ revert_when_errors_above=5), 12 warning(s)\na.mbt:1:1-1:2: boom\na.mbt:4:1-4:2: bang",
-  )
-}
-
-///|
-test "keep_response on the false-alarm path makes the introduced split explicit" {
-  let summary = "ok: applied 3 edit(s) across 1 file(s)\na.mbt: 3 edit(s)"
-  // Baseline already had 7 errors; the batch kept it at 8 (1 newly introduced),
-  // which is ≤ threshold even though the 8 total is above it. The line must not
-  // claim "8 ≤ 5"; it states the 1 introduced instead.
-  let after : @auto_check.CheckErrors = {
-    error_count: 8,
-    warning_count: 0,
-    first_errors: ["a.mbt:1:1-1:2: boom"],
-    truncated: false,
-  }
-  assert_eq(
-    keep_response(summary, after, 5, introduced=1),
-    "\{summary}\nmoon check: applied with 8 error(s) kept (only 1 newly introduced ≤ revert_when_errors_above=5; the rest pre-existed), 0 warning(s)\na.mbt:1:1-1:2: boom",
-  )
-}
-
-///|
-test "revert_report names the introduced count and the first errors" {
-  let after : @auto_check.CheckErrors = {
-    error_count: 9,
-    warning_count: 3,
-    first_errors: ["a.mbt:1:1-1:2: boom", "b.mbt:2:1-2:2: bang"],
-    truncated: false,
-  }
-  let report = revert_report(
-    [sample_write("a.mbt", 4), sample_write("b.mbt", 2)],
-    after,
-    introduced=9,
-    threshold=5,
-    restore_failures=[],
-  )
-  assert_eq(
-    report,
-    (
-      #|reverted: applied 6 edit(s) across 2 file(s), but moon check then reported 9 error(s) (9 newly introduced > revert_when_errors_above=5); all 2 file(s) were rolled back to their pre-batch contents.
-      #|first 2 error(s):
-      #|a.mbt:1:1-1:2: boom
-      #|b.mbt:2:1-2:2: bang
-      #|re-issue with more precise old_strings (include the receiver) and/or smaller batches so a replacement cannot stray onto unintended sites.
-    ),
-  )
-}
-
-///|
-test "revert_report marks a truncated count and a failed restore" {
-  let after : @auto_check.CheckErrors = {
-    error_count: 400,
-    warning_count: 0,
-    first_errors: ["a.mbt:1:1-1:2: boom"],
-    truncated: true,
-  }
-  let report = revert_report(
-    [sample_write("a.mbt", 1)],
-    after,
-    introduced=400,
-    threshold=5,
-    restore_failures=["a.mbt"],
-  )
-  assert_true(report.contains("reported ≥400 error(s)"))
-  assert_true(report.contains("WARNING: could not restore 1 file(s): a.mbt"))
-}
-
-///|
 test "batch_reject_report caps detailed files and labels lower bounds" {
   let rejections : Array[FileRejection] = [
     for index in 0..<5 => {
@@ -1126,6 +1535,7 @@ test "batch_reject_report caps detailed files and labels lower bounds" {
           introduced: 1,
           truncated: index == 0,
           section: "lib/f\{index}.mbt: would gain 1 new parse error(s):\nlib/f\{index}.mbt:1:1: e",
+          errors: [],
         } : FileRejection)
     }
   ]

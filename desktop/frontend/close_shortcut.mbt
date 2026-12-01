@@ -8,7 +8,9 @@ fn focused_close_message() -> Msg? {
     return None
   }
   // Transient controls keep Close from reaching the content beneath them.
-  if element.closest("[role=menu], [role=dialog], [role=listbox], .dock-menu")
+  if element.closest(
+      "dialog, [role=menu], [role=dialog], [role=listbox], .dock-menu",
+    )
     is Some(_) {
     None
   } else if element.closest(".terminal-panel") is Some(_) {
@@ -32,7 +34,7 @@ fn close_focused(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
   // names its previous focus owner. Ask Proton instead of using that stale
   // element, and close the returned tab identity rather than a later active tab.
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let focused = @interop.bridge_request(
         @interop.ChannelId::Local,
         @commands.app_focused_browser,
@@ -54,6 +56,7 @@ fn close_focused(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
         )
       }
     })
+    |> ignore
   })
 }
 

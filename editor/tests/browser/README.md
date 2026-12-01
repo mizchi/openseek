@@ -28,6 +28,12 @@ the `smoke/` and `component/` directories.
   pass/fail. The shared harness records console messages and fails a passing
   test if it observed a console error, uncaught page error, failed request, or
   HTTP response at status 400 or above.
+- The `diff-editor-lifecycle` scenario exposes
+  `__diffEditorLifecycleControls.set_scroll_left` for MultiDiff host writes.
+  `horizontal-original`, `horizontal-modified`, and `horizontal-equal` select
+  unwrapped model pairs. Run `playwright test
+  tests/browser/component/diff_editor_lifecycle.spec.js --grep 'shared horizontal
+  scroll'` to check asymmetric clamping and repeated/reversed host offsets.
 - Every component case must state a browser-only contract. Headless Viewer
   tests own model, view-model, contribution, provider, cancellation, and
   event-order state. Component Playwright owns attachment, node ownership,
@@ -65,6 +71,19 @@ the `smoke/` and `component/` directories.
   invalidation, attachment counts, viewport behavior, and diagram rendering
   are covered by the five retained real-browser contracts. The browser fixture
   exposes only the source/theme/size/input controls those contracts need.
+- The `markdown-feedback` scenario mounts a public `MarkdownViewer` with the
+  host-owned feedback service. Native DOM selections inside emphasis, across
+  paragraphs, and in lists/tables/code/images are checked against persisted
+  source ranges and exact selected rendered text, including native cross-block
+  whitespace and image-only empty text. Source text is read independently to
+  verify the block mapping. Real mouse release opens the composer
+  directly without taking focus; keyboard shortcuts, draft retargeting,
+  dismissal, selection-direction positioning, and first-display sizing follow
+  the code feedback contract. It also verifies Add/Apply routing, keeps drafts
+  anchored to their original selected text while scrolling or reselecting, and
+  discards drafts after content changes or same-URI model replacement. Controls
+  only change fixture models and read host
+  feedback; tests do not provide mappings.
 - `smoke/viewer.spec.js` opens `README.md` and `src/literate.mbt.md` from the
   deterministic workspace fixture through the sidebar and native protocol.
   The host supplies unchanged URI-backed models; the Viewer alone selects

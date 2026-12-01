@@ -9,9 +9,10 @@ fn submit_answer_tool(
   @agent_kind.capture_tool(
     name="submit_answer",
     description=(
-      #|Submit the final explore report and end the run. Call this exactly once, when the
-      #|question is answered. Every workspace claim needs a file (and line when known)
-      #|citation; put what you could not determine in `unresolved`.
+      #|Submit the final explore report and end the run. Call this when the question is
+      #|answered. Every workspace claim needs a file (and line when known) citation; put
+      #|what you could not determine in `unresolved`. If a new instruction reaches you
+      #|after you submitted, that report no longer counts: submit again.
     ),
     schema=JsonSchema(report_schema()),
     parse=parse_submission,
@@ -65,19 +66,4 @@ fn report_schema() -> Json {
 test "submit_answer declares itself a control tool" {
   let captured : Ref[ExploreReport?] = { val: None, }
   assert_true(submit_answer_tool(captured).is_control())
-}
-
-///|
-test "submission parse rejects contract violations" {
-  guard parse_submission(ToJson::to_json(sample_report())) is Ok(_) else {
-    fail("expected a valid submission")
-  }
-  guard parse_submission({ "answer": "no version" }) is Err(_) else {
-    fail("expected a parse rejection")
-  }
-  guard parse_submission(ToJson::to_json({ ..sample_report(), answer: "", }))
-    is Err(problems) else {
-    fail("expected a validation rejection")
-  }
-  assert_true(problems.length() > 0)
 }

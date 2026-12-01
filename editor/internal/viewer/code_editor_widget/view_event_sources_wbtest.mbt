@@ -11,8 +11,8 @@ fn test_configuration_changed_event(
   current_options : CodeEditorOptions,
   previous_font_info : @config.FontInfo,
   current_font_info : @config.FontInfo,
-  previous_soft_wrap_column : Int,
-  current_soft_wrap_column : Int,
+  previous_soft_wrap_column : Int32,
+  current_soft_wrap_column : Int32,
   layout_info_changed~ : Bool,
 ) -> @view.ViewConfigurationChangedEvent? {
   let previous = EditorConfigurationState(previous_options, previous_font_info)
@@ -39,33 +39,34 @@ fn test_configuration_changed_event(
 /// These white-box adapters keep source-fact assertions precise without
 /// widening the consolidated view package's production API. The event payload
 /// fields remain private; JS white-box tests inspect their emitted runtime
-/// representation directly.
+/// representation directly. A MoonBit `Array` is emitted as `{ buf, len }`,
+/// where `buf` may hold spare capacity past `len`.
 extern "js" fn test_view_configuration_changed_options_length(
   event : @view.ViewConfigurationChangedEvent,
-) -> Int = "(event) => event.changed_options.length"
+) -> Int32 = "(event) => event.changed_options.len"
 
 ///|
 extern "js" fn test_view_configuration_has_changed(
   event : @view.ViewConfigurationChangedEvent,
   option : @view.ViewConfigurationOption,
-) -> Bool = "(event, option) => event.changed_options.includes(option)"
+) -> Bool = "(event, option) => event.changed_options.buf.slice(0, event.changed_options.len).includes(option)"
 
 ///|
 extern "js" fn test_view_tokens_range_count(
   event : @view.ViewTokensChangedEvent,
-) -> Int = "(event) => event.ranges.length"
+) -> Int32 = "(event) => event.ranges.len"
 
 ///|
 extern "js" fn test_view_tokens_range_from(
   event : @view.ViewTokensChangedEvent,
-  index : Int,
-) -> Int = "(event, index) => event.ranges[index].from_line_number"
+  index : Int32,
+) -> Int32 = "(event, index) => event.ranges.buf[index].from_line_number"
 
 ///|
 extern "js" fn test_view_tokens_range_to(
   event : @view.ViewTokensChangedEvent,
-  index : Int,
-) -> Int = "(event, index) => event.ranges[index].to_line_number"
+  index : Int32,
+) -> Int32 = "(event, index) => event.ranges.buf[index].to_line_number"
 
 ///|
 extern "js" fn test_view_scroll_width(
@@ -86,7 +87,7 @@ extern "js" fn test_view_scroll_flags(
 ///|
 extern "js" fn test_view_cursor_selections(
   event : @view.ViewCursorStateChangedEvent,
-) -> FixedArray[@core.Selection] = "(event) => event.selections"
+) -> FixedArray[@core.Selection] = "(event) => event.selections.buf.slice(0, event.selections.len)"
 
 ///|
 test "view configuration source preserves independent paint axes and no-op" {
@@ -427,15 +428,15 @@ test "validation option rotates the headless decoration provider" {
 ///|
 test "view-zone callback is skipped without a real model view" {
   let viewer = CodeEditorWidget::CodeEditorWidget()
-  let called = Ref(false)
-  viewer.change_view_zones(_ => called.val = true)
+  let mut called = false
+  viewer.change_view_zones(_ => called = true)
   assert_false(viewer.configuration.measure_requested)
-  assert_false(called.val)
+  assert_false(called)
   viewer.dispose()
   with_test_viewer("alpha", headless => {
     let measure_requested_before = headless.configuration.measure_requested
-    headless.change_view_zones(_ => called.val = true)
-    assert_false(called.val)
+    headless.change_view_zones(_ => called = true)
+    assert_false(called)
     assert_eq(
       headless.configuration.measure_requested,
       measure_requested_before,

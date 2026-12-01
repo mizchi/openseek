@@ -5,36 +5,46 @@
 /// overview state, and `None` disposes the current one. It derives from the
 /// same `console_gate` and `chat_column` the view places the column from, so
 /// the component exists exactly while its DOM does.
-priv struct TranscriptSlot {
-  source : @transcript_component.Source
-  channel : @interop.ChannelId
-  // The Codex page shows a transcript even before a task is selected.
-  session : String?
-} derive(Eq)
+#derive(Eq)
+priv enum TranscriptSlot {
+  HostTranscript(
+    source~ : @transcript_component.Source,
+    channel~ : @interop.ChannelId,
+    session~ : String?,
+  )
+  CloudTranscriptSlot(@interop.ConversationIdentity)
+}
 
 ///|
 fn TranscriptSlot::key(self : TranscriptSlot) -> String {
-  let key = self.source.wire() + "\u{0}" + self.channel.uri_authority()
-  match self.session {
-    Some(session) => key + "\u{0}" + session
-    None => key
+  match self {
+    CloudTranscriptSlot(identity) => "openseek\u{0}" + identity.key()
+    HostTranscript(source~, channel~, session~) => {
+      let key = source.wire() + "\u{0}" + channel.uri_authority()
+      match session {
+        Some(session) => key + "\u{0}" + session
+        None => key
+      }
+    }
   }
 }
 
 ///|
-/// A browser page is gated on both its relay session and its required
-/// query-selected device. Until both exist the view shows the gate instead of
-/// the console frame, so no transcript is on screen either.
-fn Model::console_gate(self : Model) -> ConsoleState? {
-  guard self.console is Some(console) &&
-    (
-      console.page_device is None ||
-      !(console.auth is AuthSignedIn(..)) ||
-      self.focused_device() is None
-    ) else {
-    return None
-  }
-  Some(console)
+/// A page is gated on both its account session and its page device. Until
+/// both exist the view shows the gate instead of the console frame, so no
+/// transcript is on screen either. A host built for another protocol
+/// revision gates every page the same way. The desktop window has both from
+/// the first render and is never gated.
+fn Model::is_console_gated(self : Model) -> Bool {
+  self.console.page_device is None ||
+  !(self.console.auth is AuthSignedIn(..)) ||
+  self.focused_device() is None ||
+  self.host_incompatible()
+}
+
+///|
+fn Model::host_incompatible(self : Model) -> Bool {
+  self.focused_device() is Some(dev) && dev.bridge is HostIncompatible
 }
 
 ///|
@@ -45,17 +55,45 @@ fn Model::console_gate(self : Model) -> ConsoleState? {
 /// and the transcript component's lifetime follows it, so the fork is decided
 /// once.
 priv enum ChatColumn {
-  LoadFailed(message~ : String)
+  LoadFailed(message~ : String, retry~ : Bool)
   Loading
   Onboarding
+  CloudHome
   Transcript(slot~ : TranscriptSlot, conversation~ : Conversation)
+  CloudTranscript(slot~ : TranscriptSlot)
 }
 
 ///|
 fn Model::chat_column(self : Model) -> ChatColumn {
+  if self.cloud_draft_identity() is Some(owner) {
+    return CloudTranscript(slot=CloudTranscriptSlot(owner))
+  }
+  if self.cloud_identity() is Some(owner) {
+    guard self.cloud_conversation() is Some(conversation) else {
+      return if self.cloud.notice is Some(message) {
+        LoadFailed(message=message.text(self.locale), retry=true)
+      } else {
+        Loading
+      }
+    }
+    if conversation.loading &&
+      conversation.document.events.map_or(true, events => events.is_empty()) {
+      return Loading
+    }
+    if !conversation.history_cached &&
+      conversation.history_required &&
+      conversation.notice is Some(message) {
+      return LoadFailed(message=message.text(self.locale), retry=true)
+    }
+    return CloudTranscript(slot=CloudTranscriptSlot(owner))
+  }
+  if self.cloud_selected() {
+    return CloudHome
+  }
   if self.conversation_load_failure is Some(failure) &&
-    self.selected_conversation == Some(failure.target) {
-    return LoadFailed(message=failure.message)
+    self.host_selection() is Some(selected) &&
+    selected == failure.target {
+    return LoadFailed(message=failure.message, retry=true)
   }
   if !self.selected_conversation_loaded() {
     return Loading
@@ -64,11 +102,11 @@ fn Model::chat_column(self : Model) -> ChatColumn {
     None => Onboarding
     Some(conversation) =>
       Transcript(
-        slot={
-          source: OpenSeek,
-          channel: self.focused,
-          session: Some(self.active_session),
-        },
+        slot=HostTranscript(
+          source=OpenSeek,
+          channel=self.focused,
+          session=Some(self.active_session),
+        ),
         conversation~,
       )
   }
@@ -76,20 +114,21 @@ fn Model::chat_column(self : Model) -> ChatColumn {
 
 ///|
 fn Model::transcript_slot(self : Model) -> TranscriptSlot? {
-  guard self.console_gate() is None else { return None }
+  guard self.cloud_selected() || !self.is_console_gated() else { return None }
   match self.screen {
     Codex =>
-      Some({
-        source: Codex,
-        channel: self.focused,
-        session: self.codex.active_id(),
-      })
+      Some(
+        HostTranscript(
+          source=Codex,
+          channel=self.focused,
+          session=self.codex.active_id(),
+        ),
+      )
     Chat =>
       match self.chat_column() {
-        Transcript(slot~, ..) => Some(slot)
-        LoadFailed(..) | Loading | Onboarding => None
+        Transcript(slot~, ..) | CloudTranscript(slot~) => Some(slot)
+        LoadFailed(..) | Loading | Onboarding | CloudHome => None
       }
-    Skills | Settings | WorkspaceSettings(..) => None
   }
 }
 
@@ -116,83 +155,268 @@ fn Model::transcript_projects(
 ) -> Array[@transcript_component.ProjectChoice] {
   guard self.focused_device() is Some(dev) else { return [] }
   [
-    for root in dev.projects => { root, label: @resource.label(root), }
+    for root in dev.projects if !dev.is_chat_workspace(root) => {
+      { root, label: @resource.label(root), }
+    }
   ]
 }
 
 ///|
-fn Model::transcript_input(self : Model) -> @transcript_component.Input {
-  let projects = self.transcript_projects()
-  match self.screen {
-    Codex => {
-      let placement = self.codex.active_placement(self.focused)
-      let project_label = placement
-        .bind(value => value.project_root())
-        .map(project => @resource.label(project))
-      @transcript_component.Input(
-        dark_mode=self.theme.is_dark(self.system_dark),
-        source=@transcript_component.Codex,
-        focused=self.focused,
-        active_session=self.codex.active_id().unwrap_or("none"),
-        scroll=self.remembered_scroll(),
-        project_label?,
-        current_project=placement.bind(value => value.project_root()),
-        projects~,
-        can_choose_project=false,
-        project_menu_open=false,
-        project_query="",
-        root=placement.bind(value => value.checkout_root()),
-        items=@transcript_component.VisibleRow::history(
-          self.codex.transcript_items(),
-        ),
-        streaming_response=None,
-        streaming_identity="idle",
-      )
+/// Engine-owned content normalized before the shared transcript presentation.
+priv struct TranscriptContent {
+  source : @transcript_component.Source
+  session : String
+  project : @common.Uri?
+  root : @common.Uri?
+  items : Array[@transcript_component.VisibleRow]
+  streaming_response : String?
+  streaming_reasoning : String?
+  reasoning_complete : Bool
+  streaming_identity : String
+}
+
+///|
+fn Model::transcript_content(self : Model) -> TranscriptContent {
+  if self.screen is Codex {
+    let placement = self.codex.active_placement(self.focused)
+    {
+      source: Codex,
+      session: self.codex.active_id().unwrap_or("none"),
+      project: match self.new_chat_project() {
+        Ok(Some(project)) => Some(project)
+        Ok(None) => placement.bind(value => value.project_root())
+        // The root page renders this error beside the transcript.
+        Err(_) => None
+      },
+      root: placement.bind(value => value.checkout_root()),
+      items: @transcript_component.VisibleRow::history(
+        self.codex.transcript_items(locale=self.locale),
+      ),
+      streaming_response: None,
+      streaming_reasoning: None,
+      reasoning_complete: false,
+      streaming_identity: "idle",
     }
-    _ =>
-      match self.active_conversation() {
-        None =>
-          @transcript_component.Input(
-            dark_mode=self.theme.is_dark(self.system_dark),
-            source=@transcript_component.OpenSeek,
-            focused=self.focused,
-            active_session=self.active_session,
-            current_project=None,
-            projects~,
-            can_choose_project=false,
-            project_menu_open=false,
-            project_query="",
-            root=None,
-            items=[],
-            streaming_response=None,
-            streaming_identity="",
-          )
-        Some(conversation) => {
-          let (streaming_reasoning, reasoning_complete) = conversation.reasoning_for_render()
-          let can_choose_project = self.can_choose_new_chat_project()
-          @transcript_component.Input(
-            dark_mode=self.theme.is_dark(self.system_dark),
-            source=@transcript_component.OpenSeek,
-            focused=self.focused,
-            active_session=self.active_session,
-            scroll=self.remembered_scroll(),
-            project_label=@resource.label(conversation.project()),
-            current_project=Some(conversation.project()),
-            projects~,
-            can_choose_project~,
-            project_menu_open=can_choose_project &&
-              self.select_menu == Some(ProjectMenu),
-            project_query=self.project_menu_query,
-            root=self
-              .conversation_placement(conversation)
-              .bind(value => value.checkout_root()),
-            items=conversation.visible_transcript_rows(),
-            streaming_response=conversation.turn.streaming_response,
-            streaming_reasoning?,
-            reasoning_complete~,
-            streaming_identity=conversation.streaming_render_identity(),
-          )
+  } else if self.active_conversation() is Some(conversation) {
+    let (streaming_reasoning, reasoning_complete) = conversation.reasoning_for_render()
+    {
+      source: OpenSeek,
+      session: self.active_session,
+      project: Some(conversation.project()),
+      root: self
+      .conversation_placement(conversation)
+      .bind(value => value.checkout_root()),
+      items: conversation.visible_transcript_rows(),
+      streaming_response: conversation.turn.live.response,
+      streaming_reasoning,
+      reasoning_complete,
+      streaming_identity: conversation.streaming_render_identity(),
+    }
+  } else {
+    {
+      source: OpenSeek,
+      session: self.active_session,
+      project: None,
+      root: None,
+      items: [],
+      streaming_response: None,
+      streaming_reasoning: None,
+      reasoning_complete: false,
+      streaming_identity: "",
+    }
+  }
+}
+
+///|
+fn Model::transcript_input(self : Model) -> @transcript_component.Input {
+  if self.cloud_draft_identity() is Some(owner) {
+    let conversation = self.cloud.conversations.get(owner.session())
+    let items = conversation.map_or([], conversation => {
+      conversation.items(self.locale)
+    })
+    return @transcript_component.Input(
+      locale=self.locale,
+      dark_mode=self.display.theme.is_dark(self.system_dark),
+      minimal=self.minimal_transcript_effective(),
+      source=OpenSeek,
+      identity=owner.key(),
+      active_session=owner.session(),
+      scroll=self.remembered_scroll(),
+      current_project=None,
+      projects=[],
+      can_choose_project=false,
+      project_menu_open=false,
+      project_query="",
+      root=None,
+      items=@transcript_component.VisibleRow::history(items),
+      run?=conversation.bind(conversation => cloud_transcript_run(conversation)),
+      streaming_response=None,
+      streaming_identity="idle",
+    )
+  }
+  if self.screen is Chat &&
+    self.cloud_identity() is Some(owner) &&
+    self.cloud_conversation() is Some(conversation) {
+    let items = conversation.items(self.locale)
+    let (streaming_reasoning, reasoning_complete) = conversation.visible_reasoning(
+      items,
+    )
+    return @transcript_component.Input(
+      locale=self.locale,
+      dark_mode=self.display.theme.is_dark(self.system_dark),
+      minimal=self.minimal_transcript_effective(),
+      source=OpenSeek,
+      identity=owner.key(),
+      active_session=owner.session(),
+      scroll=self.remembered_scroll(),
+      current_project=None,
+      projects=[],
+      can_choose_project=false,
+      project_menu_open=false,
+      project_query="",
+      root=None,
+      items=@transcript_component.VisibleRow::history(items),
+      older_history=conversation.can_load_older_history(),
+      loading_older_history=conversation.history_older_request is Some(_),
+      run?=if self.cloud_archived() {
+        None
+      } else {
+        cloud_transcript_run(
+          conversation,
+          awaiting_answer=self.cloud_questions.awaits_answer(owner.session()),
+        )
+      },
+      streaming_response=conversation.live.response,
+      streaming_reasoning?,
+      reasoning_complete~,
+      // Deltas do not change the committed-event count, so the live bubble
+      // keeps one identity until a semantic response/step boundary.
+      streaming_identity="\{conversation.task.unwrap_or("idle")}:\{conversation.document.events.unwrap_or([]).last().map_or(0, event => event.sequence)}",
+    )
+  }
+  let content = self.transcript_content()
+  let can_choose_project = self.can_choose_new_chat_project()
+  let conversation = if self.screen is Chat {
+    self.active_conversation()
+  } else {
+    None
+  }
+  @transcript_component.Input(
+    locale=self.locale,
+    dark_mode=self.display.theme.is_dark(self.system_dark),
+    minimal=self.minimal_transcript_effective(),
+    source=content.source,
+    focused=self.focused,
+    active_session=content.session,
+    archived=conversation
+      .map(conv => conv.is_archived_read_only())
+      .unwrap_or(false),
+    scroll=self.remembered_scroll(),
+    project_label?=content.project.bind(project => {
+      self.project_display_label(project)
+    }),
+    current_project=content.project,
+    projects=self.transcript_projects(),
+    can_choose_project~,
+    project_menu_open=can_choose_project &&
+      self.select_menu is Some(ProjectMenu),
+    project_query=self.project_menu_query,
+    root=content.root,
+    items=content.items,
+    can_fork=conversation
+      .map(conversation => conversation.can_fork())
+      .unwrap_or(false),
+    editable_users=conversation
+      .map(conv => conv.editable_messages().map(edit => edit.sequence))
+      .unwrap_or([]),
+    fork_busy=self.conversation_fork is Some(_),
+    edit_busy=conversation
+      .map(conv => self.message_edit_busy(conv))
+      .unwrap_or(false),
+    forking?=conversation.bind(conversation => {
+      self.conversation_fork.bind(pending => {
+        if pending.source.matches_record(
+            conversation.device,
+            conversation.session_id,
+            conversation.project(),
+            conversation.record,
+          ) {
+          if pending.kind is AfterAnswer(through~) {
+            Some(through)
+          } else {
+            None
+          }
+        } else {
+          None
         }
-      }
+      })
+    }),
+    run?=if content.source is Codex {
+      self.codex.run_heartbeat()
+    } else {
+      conversation.bind(conv => {
+        if conv.is_archived_read_only() ||
+          self.scheduled_session_read_only(conv) {
+          None
+        } else {
+          self.local_transcript_run(conv)
+        }
+      })
+    },
+    streaming_response=content.streaming_response,
+    streaming_reasoning?=content.streaming_reasoning,
+    reasoning_complete=content.reasoning_complete,
+    streaming_identity=content.streaming_identity,
+  )
+}
+
+///|
+fn Model::local_transcript_run(
+  self : Model,
+  conversation : Conversation,
+) -> @transcript.RunHeartbeat? {
+  @transcript.live_run_status(
+    conversation.run_heartbeat(),
+    reasoning=conversation.turn.live.reasoning is Some({ complete: false, .. }),
+    compacting=conversation.controls.is_compacting(),
+    awaiting_approval=conversation.pending_approval
+      is Some({ answered: false, .. }),
+    awaiting_answer=self
+      .device_state(conversation.device)
+      .map_or(false, device => {
+        device.questions.awaits_answer(conversation.session_id)
+      }),
+  )
+}
+
+///|
+fn cloud_transcript_run(
+  conversation : @cloud.Conversation,
+  awaiting_answer~ : Bool = false,
+) -> @transcript.RunHeartbeat? {
+  let run = if conversation.sending || conversation.generating {
+    Some(
+      conversation
+      .run_heartbeat()
+      .unwrap_or({ stage: Working, step: None, started_ms: None, tokens: 0, }),
+    )
+  } else {
+    None
+  }
+  @transcript.live_run_status(
+    run,
+    reasoning=conversation.live.reasoning is Some({ complete: false, .. }),
+    compacting=conversation.controls.is_compacting(),
+    awaiting_approval=conversation.awaits_approval(),
+    awaiting_answer~,
+  )
+}
+
+///|
+fn Model::project_display_label(self : Model, project : @common.Uri) -> String? {
+  if self.focused_device() is Some(dev) && dev.is_chat_workspace(project) {
+    None
+  } else {
+    Some(@resource.label(project))
   }
 }

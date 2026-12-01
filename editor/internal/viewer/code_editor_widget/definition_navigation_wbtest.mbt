@@ -16,7 +16,7 @@ impl @language.DefinitionProvider for DefinitionNavigationTestProvider with fn p
 ///|
 priv struct SequencedDefinitionProvider {
   responses : Array[Array[@language.Location]]
-  calls : Ref[Int]
+  calls : Ref[Int32]
 }
 
 ///|
@@ -65,7 +65,7 @@ async fn ManualDefinitionTasks::run_next(
 ///|
 fn definition_navigation_test_model(
   resource : String,
-  text? : String = "let source = target\n",
+  text~ : String = "let source = target\n",
 ) -> @model.TextModel {
   TextModel(
     try! @base_common.Uri::parse(resource),
@@ -140,6 +140,7 @@ test "definition-link cancellation callbacks cannot clobber replacement owners" 
 async test "F12 reveals a same-resource definition without calling the opener" {
   let model = definition_navigation_test_model("file:///source.mbt")
   let location : @language.Location = {
+    is_test: None,
     uri: model.uri,
     range: Range(1, 14, 1, 20),
   }
@@ -188,8 +189,8 @@ async test "headless multiple definitions retain provider-first fallback" {
   })
   let services = definition_navigation_services(
     [
-      { uri: provider_first, range: Range(8, 2, 8, 6), },
-      { uri: model.uri, range: Range(1, 14, 1, 20), },
+      { is_test: None, uri: provider_first, range: Range(8, 2, 8, 6), },
+      { is_test: None, uri: model.uri, range: Range(1, 14, 1, 20), },
     ],
     opener~,
   )
@@ -209,7 +210,11 @@ async test "headless multiple definitions retain provider-first fallback" {
 async test "F12 sends a cross-resource request and preserves rejection feedback" {
   let model = definition_navigation_test_model("file:///source.mbt")
   let target = try! @base_common.Uri::parse("file:///target.mbt")
-  let location : @language.Location = { uri: target, range: Range(4, 2, 4, 8), }
+  let location : @language.Location = {
+    is_test: None,
+    uri: target,
+    range: Range(4, 2, 4, 8),
+  }
   let requests : Array[@navigation_api.OpenLocationRequest] = []
   let opener = @navigation_api.LocationOpenerHandle(open=request => {
     requests.push(request)
@@ -241,7 +246,11 @@ async test "F12 sends a cross-resource request and preserves rejection feedback"
 async test "a superseded definition opener failure cannot overwrite a newer navigation" {
   let model = definition_navigation_test_model("file:///source.mbt")
   let target = try! @base_common.Uri::parse("file:///target.mbt")
-  let location : @language.Location = { uri: target, range: Range(4, 2, 4, 8), }
+  let location : @language.Location = {
+    is_test: None,
+    uri: target,
+    range: Range(4, 2, 4, 8),
+  }
   let calls = Ref(0)
   let first_started = @async.Semaphore(1, initial_value=0)
   let release_first = @async.Semaphore(1, initial_value=0)
@@ -250,9 +259,7 @@ async test "a superseded definition opener failure cannot overwrite a newer navi
     calls.val += 1
     if call == 0 {
       first_started.release()
-      release_first.acquire() catch {
-        _ => return false
-      }
+      release_first.acquire()
       false
     } else {
       true
@@ -289,14 +296,16 @@ async test "a superseded definition opener failure cannot overwrite a newer navi
 async test "cursor movement suppresses late definition opener failure" {
   let model = definition_navigation_test_model("file:///source.mbt")
   let target = try! @base_common.Uri::parse("file:///target.mbt")
-  let location : @language.Location = { uri: target, range: Range(4, 2, 4, 8), }
+  let location : @language.Location = {
+    is_test: None,
+    uri: target,
+    range: Range(4, 2, 4, 8),
+  }
   let started = @async.Semaphore(1, initial_value=0)
   let release = @async.Semaphore(1, initial_value=0)
   let opener = @navigation_api.LocationOpenerHandle(open=_request => {
     started.release()
-    release.acquire() catch {
-      _ => return false
-    }
+    release.acquire()
     false
   })
   let services = definition_navigation_services([location], opener~)
@@ -322,7 +331,11 @@ async test "cursor movement suppresses late definition opener failure" {
 async test "empty and stale definition actions cannot navigate" {
   let model = definition_navigation_test_model("file:///source.mbt")
   let target = try! @base_common.Uri::parse("file:///target.mbt")
-  let location : @language.Location = { uri: target, range: Range(1, 1, 1, 2), }
+  let location : @language.Location = {
+    is_test: None,
+    uri: target,
+    range: Range(1, 1, 1, 2),
+  }
   let opener_calls = Ref(0)
   let opener = @navigation_api.LocationOpenerHandle(open=_request => {
     opener_calls.val += 1
@@ -438,6 +451,7 @@ test "definition-link trigger is the exact platform CtrlCmd modifier" {
 async test "definition-link arms only a fresh token and stale content clears it" {
   let model = definition_navigation_test_model("file:///source.mbt")
   let location : @language.Location = {
+    is_test: None,
     uri: try! @base_common.Uri::parse("file:///target.mbt"),
     range: Range(3, 2, 3, 8),
   }
@@ -510,8 +524,8 @@ async test "definition-link caches by word and executes a fresh Definition actio
   let languages = @languages.Languages()
   languages.register_definition_provider(LanguageId("moonbit"), SequencedDefinitionProvider::{
     responses: [
-      [{ uri: preview_uri, range: Range(2, 1, 2, 4), }],
-      [{ uri: action_uri, range: Range(7, 3, 7, 9), }],
+      [{ is_test: None, uri: preview_uri, range: Range(2, 1, 2, 4), }],
+      [{ is_test: None, uri: action_uri, range: Range(7, 3, 7, 9), }],
     ],
     calls,
   })
@@ -603,6 +617,7 @@ async test "definition-link click does not wait for preview resolution" {
   let model = definition_navigation_test_model("file:///source.mbt")
   let target_uri = try! @base_common.Uri::parse("file:///target.mbt")
   let location : @language.Location = {
+    is_test: None,
     uri: target_uri,
     range: Range(3, 2, 3, 6),
   }
@@ -663,6 +678,7 @@ async test "drag selection cancels an unresolved definition-link click" {
   let model = definition_navigation_test_model("file:///source.mbt")
   let target_uri = try! @base_common.Uri::parse("file:///target.mbt")
   let location : @language.Location = {
+    is_test: None,
     uri: target_uri,
     range: Range(3, 2, 3, 6),
   }
@@ -759,7 +775,7 @@ async test "plain definition click cancels the previous pointer-anchored action"
     true
   })
   let services = definition_navigation_services(
-    [{ uri: target_uri, range: Range(3, 2, 3, 6), }],
+    [{ is_test: None, uri: target_uri, range: Range(3, 2, 3, 6), }],
     opener~,
   )
   let (viewer, tasks) = definition_navigation_viewer(services, model)

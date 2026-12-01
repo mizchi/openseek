@@ -12,12 +12,13 @@
 /// `tooltip` (`linesDecorationsTooltip`) is not carried by the viewer's
 /// decoration options; `z_index` is kept for parity but — like Monaco's
 /// `LinesDecorationsOverlay` — does not affect the emitted order.
+#derive(Eq, Debug)
 pub struct DecorationToRender {
-  start_line_number : Int
-  end_line_number : Int
+  start_line_number : Int32
+  end_line_number : Int32
   class_name : String
-  z_index : Int
-} derive(Eq, Debug)
+  z_index : Int32
+}
 
 ///|
 /// `LinesDecorationsOverlay._getDecorations`: the viewport decorations that
@@ -57,8 +58,8 @@ pub fn lines_decorations_to_render(
 /// the previous-decoration dedup window works; `@base_common.compare` also
 /// preserves JavaScript's UTF-16 lexicographic order for different classes.
 pub fn dedup_margin_decorations(
-  visible_start_line_number : Int,
-  visible_end_line_number : Int,
+  visible_start_line_number : Int32,
+  visible_end_line_number : Int32,
   decorations : Array[DecorationToRender],
 ) -> Array[Array[String]] {
   let output : Array[Array[String]] = []
@@ -90,7 +91,7 @@ pub fn dedup_margin_decorations(
     let end_line_index = (decoration.end_line_number - visible_start_line_number).min(
       visible_end_line_number - visible_start_line_number,
     )
-    if prev_class_name == Some(class_name) {
+    if prev_class_name is Some(prev_class) && prev_class == class_name {
       // Here we avoid rendering the same className multiple times on the
       // same line.
       start_line_index = start_line_index.max(prev_end_line_index + 1)

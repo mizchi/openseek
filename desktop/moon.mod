@@ -3,34 +3,21 @@ name = "openseek_desktop"
 version = "0.1.5"
 
 import {
-  "moonbitlang/jsonl@0.2.0",
-  "bobzhang/openseek_protocol@0.1.1",
-  "moonbit-community/cmark@0.4.5",
-  "moonbit-community/pty@0.4.1",
+  "moonbitlang/github_workspace@0.1.0",
+  "moonbitlang/openseek_connectors@0.1.0",
+  "moonbitlang/openseek_protocol@0.4.3",
   "moonbit-community/fuzzy_match@0.2.6",
-  "moonbit-community/flate@0.7.1",
-  "moonbit-community/rabbita@0.15.4",
-  "moonbitlang/x@0.4.50",
-  "moonbitlang/async@0.21.0",
-  "moonbit-community/proton@0.2.9",
-  "moonbit-community/proton_ext@0.2.9",
-  "tonyfettes/platform@0.1.1",
-  "tonyfettes/xlog@0.4.0",
-  "moonbitlang/editor@0.4.5",
-  "moonbit-community/proton_contract@0.2.9",
-  "bobzhang/openseek@0.2.2",
-  "moonbit-community/proton_cefsetup@0.2.9",
-  "moonbit-community/proton_config@0.2.9",
+  "moonbit-community/proton_contract@0.10.0",
 }
 
 readme = "README.md"
 
 license = "Apache-2.0"
 
-description = "SeekMoon — a Proton + Rabbita desktop client for the OpenSeek agent."
+description = "Shared desktop contracts, policies, and packaging tools for SeekMoon."
 
-warnings = "+implicit_impl_as_method"
+warnings = "+implicit_impl_as_method+test_unqualified_package"
 
 preferred_target = "native"
 
-supported_targets = "native+js"
+supported_targets = "native+js+wasm"

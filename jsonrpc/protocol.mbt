@@ -9,7 +9,7 @@ pub suberror ResponseError {
   /// The peer answered with a JSON-RPC error object, carrying its `code` and
   /// `message`. `data` retains the optional protocol-defined diagnostic value
   /// instead of discarding the only structured context supplied by the peer.
-  Failed(code~ : Int, message~ : String, data~ : Json?)
+  Failed(code~ : Int32, message~ : String, data~ : Json?)
   /// The transport ended before a reply to the request arrived.
   Closed
 }
@@ -30,7 +30,7 @@ pub impl Show for ResponseError with fn output(self, logger) {
 ///|
 /// Build a request envelope with a numeric id. Numeric ids let the client
 /// correlate replies by `Int` rather than carrying arbitrary id shapes.
-fn build_request(id : Int, method_ : String, params : Json) -> Json {
+fn build_request(id : Int32, method_ : String, params : Json) -> Json {
   {
     "jsonrpc": "2.0",
     "id": Json(id.to_double()),
@@ -54,11 +54,11 @@ fn build_success_reply(id : Json, result : Json) -> Json {
 
 ///|
 /// The JSON-RPC reserved code for an unimplemented method.
-const MethodNotFound : Int = -32601
+const MethodNotFound : Int32 = -32601
 
 ///|
 /// Build an error reply echoing a peer request's id.
-fn build_error_reply(id : Json, code : Int, message : String) -> Json {
+fn build_error_reply(id : Json, code : Int32, message : String) -> Json {
   {
     "jsonrpc": "2.0",
     "id": id,
@@ -82,7 +82,7 @@ struct PeerRequest {
 /// requests (carrying the outcome to deliver), a request *from* the peer we must
 /// answer, or a notification we hand to the notification handler.
 priv enum Incoming {
-  Reply(Int, Result[Json, ResponseError])
+  Reply(Int32, Result[Json, ResponseError])
   // A peer-initiated request. An installed request handler may take ownership
   // and answer it asynchronously; otherwise the client answers with an error.
   PeerRequest(PeerRequest)
@@ -104,9 +104,9 @@ fn classify_incoming(message : Json) -> Incoming {
     match message {
       { "id": id, "params": params, .. } =>
         PeerRequest({ id, method_, params, })
-      { "id": id, .. } => PeerRequest({ id, method_, params: Json::null(), })
+      { "id": id, .. } => PeerRequest({ id, method_, params: null, })
       { "params": params, .. } => Notification(method_, params)
-      _ => Notification(method_, Json::null())
+      _ => Notification(method_, null)
     }
   } else {
     match message {
@@ -117,7 +117,13 @@ fn classify_incoming(message : Json) -> Incoming {
         // saturates out-of-range, which would misroute a reply to a real
         // pending id. A non-integer id is classified `Unknown` and dropped.
         if int_reply_id(id) is Some(reply_id) {
-          Reply(reply_id, parse_outcome(message))
+          // The outcome travels to the request awaiting this reply as ordinary
+          // data — a peer error object is not a local failure — so the raise is
+          // turned back into the `Result` that `Incoming::Reply` carries.
+          let outcome : Result[Json, ResponseError] = Ok(parse_outcome(message)) catch {
+            error => Err(error)
+          }
+          Reply(reply_id, outcome)
         } else {
           Unknown
         }
@@ -129,7 +135,7 @@ fn classify_incoming(message : Json) -> Incoming {
 ///|
 /// A numeric reply id as an `Int`, but only when it round-trips exactly (no
 /// fractional part, in `Int` range). Otherwise `None`.
-fn int_reply_id(id : Double) -> Int? {
+fn int_reply_id(id : Double) -> Int32? {
   let as_int = id.to_int()
   if as_int.to_double() == id {
     Some(as_int)
@@ -143,11 +149,14 @@ fn int_reply_id(id : Double) -> Int? {
 /// is never masked as success even when a peer sends both), but an explicit
 /// `error: null` alongside a result — which many hand-rolled servers emit — is
 /// not a failure; a reply with neither is a successful empty result.
-fn parse_outcome(message : Json) -> Result[Json, ResponseError] {
+///
+/// Raises the peer's `ResponseError` for a real error object; the caller that
+/// routes the message decides to carry it as reply data.
+fn parse_outcome(message : Json) -> Json raise ResponseError {
   match message {
-    { "error": error, .. } if !(error is Null) => Err(parse_error(error))
-    { "result": value, .. } => Ok(value)
-    _ => Ok(Json::null())
+    { "error": error, .. } if !(error is Null) => raise parse_error(error)
+    { "result": value, .. } => value
+    _ => null
   }
 }
 

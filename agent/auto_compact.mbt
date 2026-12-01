@@ -27,10 +27,9 @@ let hard_context_ceiling_percent = 80
 fn AgentLoop::at_context_share(
   self : Self,
   tokens : Int64,
-  percent : Int,
+  percent : Int32,
 ) -> Bool {
-  tokens * 100 >=
-  self.client.model.context_window().to_int64() * percent.to_int64()
+  tokens * 100 >= self.client.context_window().to_int64() * percent.to_int64()
 }
 
 ///|
@@ -42,7 +41,7 @@ fn AgentLoop::at_context_share(
 fn AgentLoop::at_soft_context_ceiling(
   self : Self,
   usage : @deepseek.Usage,
-  extra_result_chars? : Int64 = 0,
+  extra_result_chars~ : Int64 = 0,
 ) -> Bool {
   self.at_context_share(
     usage.total_tokens.to_int64() + extra_result_chars,
@@ -70,7 +69,7 @@ fn AgentLoop::at_hard_context_ceiling(
 /// leave the summary no room to be written and strand the session via
 /// fail-open. Consumed by the running batch budget in
 /// `AgentLoop::handle_tool_calls`.
-let checkpoint_reserve_tokens : Int = 16_384
+let checkpoint_reserve_tokens : Int32 = 16_384
 
 ///|
 /// Whether the NEXT tool call in an executing batch provably fits:
@@ -88,7 +87,7 @@ fn AgentLoop::next_call_fits(
   usage : @deepseek.Usage,
   spent_result_chars : Int64,
 ) -> Bool {
-  let window = self.client.model.context_window().to_int64()
+  let window = self.client.context_window().to_int64()
   usage.total_tokens.to_int64() +
   spent_result_chars +
   max_tool_result_chars.to_int64() +
@@ -113,7 +112,7 @@ fn AgentLoop::next_call_fits(
 /// session is returned uncompacted — a guardrail must not strand the turn —
 /// and the next pressured step retries. The summary APPEND stays outside
 /// the catch so a durability failure propagates like every other append.
-/// Cancellation re-raises. The Bool reports whether a Summary was actually
+/// Cancellation bypasses the catch and unwinds. The Bool reports whether a Summary was actually
 /// appended, so callers never claim a checkpoint that does not exist.
 async fn AgentLoop::checkpoint_at_ceiling(
   self : Self,
@@ -129,9 +128,6 @@ async fn AgentLoop::checkpoint_at_ceiling(
     covered,
   ) catch {
     error => {
-      if @async.is_being_cancelled() || @async.is_cancellation_error(error) {
-        raise error
-      }
       @emit.emit(AutoCompactionFailed(error="\{error}"))
       return (session, false)
     }
@@ -184,20 +180,18 @@ async fn AgentLoop::yield_at_context_ceiling(
 }
 
 ///|
-/// Seal a context yield: the `Finished` terminal for replay and chaining,
-/// but `context_yield` — not `agent_finished` — on the wire, so live
-/// consumers never read a mid-task ceiling yield as task success.
+/// Seal a context yield: a `ContextYield` terminal in the log and
+/// `context_yield` — not `agent_finished` — on the wire, so neither a log
+/// reader nor a live consumer reads a mid-task ceiling yield as task success.
 async fn AgentLoop::finish_context_yield(
   self : Self,
   session : @agent_session.Session,
-  to_sequence : Int,
+  to_sequence : Int32,
   compacted~ : Bool,
 ) -> @agent_session.Session {
-  // Built FROM the shared prefix so the durable-log contract
-  // (@agent_session.ContextYieldAnswerPrefix) can never drift from the
-  // answer actually persisted — and honest about whether a checkpoint
-  // actually exists (fail-open must not promise a summary that was never
-  // appended).
+  // Starts with the shared prefix, as every yield notice does — and honest
+  // about whether a checkpoint actually exists (fail-open must not promise a
+  // summary that was never appended).
   let answer = if compacted {
     @agent_session.ContextYieldAnswerPrefix +
     " This turn reached the model's context window and was checkpointed. " +
@@ -209,7 +203,7 @@ async fn AgentLoop::finish_context_yield(
     "attempt failed, so the turn ended uncompacted. Continue in a new " +
     "turn — its pressure retries the checkpoint."
   }
-  let session = self.append(session, Terminal(Finished(answer)))
+  let session = self.append(session, Terminal(ContextYield(answer)))
   // No push_finished_message: the yield status is not an assistant message
   // — the model-facing projection skips it too (the loop ends here, but the
   // buffer must never disagree with Session::chat_messages).

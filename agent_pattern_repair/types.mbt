@@ -1,24 +1,13 @@
 ///|
-const MaxPatternChars : Int = 8000
+const MaxPatternChars : Int32 = 8000
 
 ///|
 /// A bounded candidate returned by the Pattern Repair Agent.
+#derive(Debug, Eq, ToJson, FromJson)
 struct PatternRepairReport {
   candidate_pattern : String
   message : String
-} derive(Debug, Eq, ToJson, FromJson)
-
-///|
-pub extend PatternRepairReport with Debug::{to_repr}
-
-///|
-pub extend PatternRepairReport with Eq::{equal, not_equal}
-
-///|
-pub extend PatternRepairReport with ToJson::{to_json}
-
-///|
-pub extend PatternRepairReport with FromJson::{from_json}
+}
 
 ///|
 fn PatternRepairReport::validate(self : PatternRepairReport) -> Array[String] {

@@ -15,7 +15,7 @@
 /// non-zero only when the engine itself misbehaves. Run manually:
 ///
 ///   moon run --target native eval/bgjobs_capability
-async fn main {
+fn main {
   // `DEEPSEEK` is the engine's API-key env var; blank means the engine would
   // reject it at startup, so both count as unset.
   guard @env.get_env_var("DEEPSEEK") is Some(key) && !key.is_blank() else {
@@ -57,19 +57,17 @@ async fn scenario_overlap(engine : Engine) -> Unit {
   })
   // The marker inside a plain `mbtx` result means the slow program ran
   // (and blocked) in the foreground.
-  let blocked_foreground = seen
-    .iter()
-    .any(event => {
-      event
-      is {
-        "event": String("tool_result"),
-        "tool_name": String("mbtx"),
-        "content": String(content),
-        ..
-      } &&
-      content.contains("INTEG-OK-31337") &&
-      !content.contains("moved to the background")
-    })
+  let blocked_foreground = seen.any(event => {
+    event
+    is {
+      "event": String("tool_result"),
+      "tool_name": String("mbtx"),
+      "content": String(content),
+      ..
+    } &&
+    content.contains("INTEG-OK-31337") &&
+    !content.contains("moved to the background")
+  })
   // Any tool activity strictly between the job start and the marker retrieval
   // shows the wait was actually used for work.
   let retrieved_at = seen.search_by(event => {
@@ -131,13 +129,10 @@ async fn scenario_fire_and_forget(engine : Engine) -> Unit {
     event is { "event": String("agent_finished"), .. }
   })
   let wall_s = (@env.now().reinterpret_as_int64() - started_ms) / 1000
-  let backgrounded = seen
-    .iter()
-    .any(event => {
-      event
-      is { "event": String("tool_result"), "content": String(content), .. } &&
-      content.contains("moved to the background")
-    })
+  let backgrounded = seen.any(event => {
+    event is { "event": String("tool_result"), "content": String(content), .. } &&
+    content.contains("moved to the background")
+  })
   report("S2 automatically handed off the slow run", backgrounded)
   report(
     "S2 finished well before the 45s job (did not block)",
@@ -171,10 +166,7 @@ priv struct Engine {
 }
 
 ///|
-async fn[G] Engine::spawn(group : @async.TaskGroup[G]) -> Engine {
-  let (child_stdin, writer) = @process.write_to_process()
-  let (reader, child_stdout) = @process.read_from_process()
-  let (stderr_reader, child_stderr) = @process.read_from_process()
+async fn Engine::spawn(group : @async.TaskGroup) -> Engine {
   let parent = @env.get_env_vars()
   let child_env : Map[String, String] = Map([])
   for name in ["PATH", "HOME", "TMPDIR", "DEEPSEEK"] {
@@ -183,44 +175,40 @@ async fn[G] Engine::spawn(group : @async.TaskGroup[G]) -> Engine {
     }
   }
   child_env["OPENSEEK_GLOBAL_SKILLS_DIR"] = "/nonexistent/openseek-eval-no-skills"
-  let _proc = @process.spawn(
+  let proc = @process.spawn(
     group,
     "moon",
-    ["run", "--target", "native", "cmd/openseek", "--", "serve"],
+    ["run", "--target", "native", ".", "--", "serve"],
     inherit_env=false,
     extra_env=child_env,
-    stdin=child_stdin,
-    stdout=child_stdout,
-    stderr=child_stderr,
+    stdin=FeedFromParent,
+    stdout=Collect,
+    stderr=Discard,
     no_wait=true,
   )
-  group.spawn_bg(no_wait=true, allow_failure=true) <| () => {
-    for ;; {
-      if (stderr_reader.read_some(max_len=4096) catch { _ => None }) is None {
-        break
-      }
-    }
-  }
+  let reader = proc.stdout
   let events : @async.Queue[Json] = Queue(kind=Unbounded)
   group.spawn_bg(no_wait=true, allow_failure=true) <| () => {
-    @jsonl.each(reader, json => {
-      ignore(events.try_put(json) catch { _ => false })
-    })
+    while reader.text.read_until("\n") is Some(line) {
+      for json in @jsonl.parse(line) {
+        ignore(events.try_put(json) catch { _ => false })
+      }
+    }
     ignore(events.try_put({ "event": "__engine_eof" }) catch { _ => false })
   }
-  { writer, events, }
+  { writer: proc.stdin, events, }
 }
 
 ///|
 async fn Engine::prompt(self : Engine, text : String) -> Unit {
-  let command : Json = { "command": "prompt", "text": text.to_json() }
-  self.writer.write("\{command.stringify()}\n")
+  let command : Json = { "command": "prompt", "text": Json(text) }
+  self.writer.write(@utf8.encode("\{command.stringify()}\n"))
 }
 
 ///|
 async fn Engine::wait_for(
   self : Engine,
-  timeout_ms : Int,
+  timeout_ms : Int32,
   seen : Array[Json],
   matches : (Json) -> Bool,
 ) -> Json? {
@@ -238,7 +226,7 @@ async fn Engine::wait_for(
           "event": String(
             "turn_failed"
             | "agent_aborted"
-            | "max_steps_exhausted"
+            | "max_steps_exhausted",
           ),
           ..
         } {

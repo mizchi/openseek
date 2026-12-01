@@ -6,38 +6,154 @@
 
 ///|
 /// Project the shared settings status used by both replies and broadcasts.
+/// Each provider owns its credentials independently of the active selection.
 fn HostSettings::from_status(
   payload : @protocol.SettingsStatusPayload,
 ) -> HostSettings {
+  let provider = ApiProvider::parse(payload.provider)
+  let mut providers = @sorted_map.SortedMap([])
+  for provider in [Deepseek, MoonBit365, Glm, OpenRouter, Custom] {
+    if payload.providers.get(provider.wire()) is Some(config) {
+      providers = providers.insert(provider, ProviderConfig::{
+        api_url: config.api_url,
+        has_api_key: config.has_api_key,
+      })
+    }
+  }
   {
     revision: payload.revision,
-    provider: payload.provider,
-    custom_api_url: payload.custom_api_url.unwrap_or(""),
-    has_deepseek_key: payload.has_deepseek_key,
-    has_glm_key: payload.has_glm_key,
-    has_custom_key: payload.has_custom_key,
-    followup_behavior: payload.followup_behavior,
+    endpoint: {
+      provider,
+      providers,
+      followup_behavior: FollowupBehavior::parse(payload.followup_behavior),
+    },
+    models: payload.models,
+    prompt_source: payload.prompt_source,
+    custom_prompt: payload.custom_prompt,
   }
 }
 
 ///|
-/// Seed (or refresh) the mirror from the host. A failed or malformed reply
-/// leaves the current mirror in place — the broadcast channel will correct
-/// it on the next change.
+/// The complete base prompt this host's committed default gives a new chat
+/// on `model`.
+fn HostSettings::prompt_text(
+  self : HostSettings,
+  model : @deepseek.Model,
+) -> String {
+  @prompt.Model::new()
+  .receive(self.prompt_source, self.custom_prompt)
+  .text(model)
+}
+
+///|
+fn HostEndpoint::config(
+  self : HostEndpoint,
+  provider : ApiProvider,
+) -> ProviderConfig {
+  self.providers.get(provider).unwrap_or({ api_url: None, has_api_key: false, })
+}
+
+///|
+fn HostEndpoint::key_saved(self : HostEndpoint) -> Bool {
+  self.config(self.provider).has_api_key
+}
+
+///|
+/// A connection's mirror before its first authoritative status.
+fn HostSettingsMirror::loading() -> HostSettingsMirror {
+  { current: None, saves: 0, deferred: None, error: None, }
+}
+
+///|
+/// Whether `settings` is at least as new as the accepted status. Equal is
+/// deliberately accepted so a failed optimistic edit can be restored by an
+/// authoritative `get`.
+fn HostSettingsMirror::accepts(
+  self : HostSettingsMirror,
+  settings : HostSettings,
+) -> Bool {
+  !(self.current is Some(current) && settings.revision < current.revision)
+}
+
+///|
+fn HostSettingsMirror::apply(
+  self : HostSettingsMirror,
+  settings : HostSettings,
+) -> HostSettingsMirror {
+  { ..self, current: Some(settings), deferred: None, error: None, }
+}
+
+///|
+/// Retain the highest revision observed while optimistic writes are
+/// outstanding. It is applied only when the last write settles, preventing
+/// both stale rollback and mid-edit UI clobbering.
+fn HostSettingsMirror::hold(
+  self : HostSettingsMirror,
+  settings : HostSettings,
+) -> HostSettingsMirror {
+  guard self.accepts(settings) else { return self }
+  let deferred = match self.deferred {
+    Some(current) if current.revision > settings.revision => current
+    _ => settings
+  }
+  { ..self, deferred: Some(deferred), }
+}
+
+///|
+/// One optimistic write: the edited endpoint shows at once and the write is
+/// counted until its reply settles. Nothing changes before the first
+/// snapshot.
+fn HostSettingsMirror::edit(
+  self : HostSettingsMirror,
+  endpoint : HostEndpoint,
+) -> HostSettingsMirror {
+  guard self.current is Some(current) else { return self }
+  { ..self.write_sent(), current: Some({ ..current, endpoint, }), }
+}
+
+///|
+/// One write went out; its reply settles it.
+fn HostSettingsMirror::write_sent(
+  self : HostSettingsMirror,
+) -> HostSettingsMirror {
+  { ..self, saves: self.saves + 1, }
+}
+
+///|
+/// One write's reply arrived, successful or not.
+fn HostSettingsMirror::write_settled(
+  self : HostSettingsMirror,
+) -> HostSettingsMirror {
+  { ..self, saves: if self.saves > 0 { self.saves - 1 } else { 0 }, }
+}
+
+///|
+/// Seed (or refresh) the mirror from the host. Failed reads leave the mirror
+/// intact and expose a retry, rather than silently stranding pending drafts.
 fn fetch_host_settings(
   dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
-  connection_generation : Int,
+  connection_generation : Int32,
 ) -> @cmd.Cmd {
   let dispatch = dispatch.map((msg : DeviceMsg) => FromDevice(channel, msg))
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let reply = @interop.bridge_request(
         channel,
         @commands.settings_get,
         @protocol.EmptyPayload::NoPayload,
       ) catch {
-        _ => return
+        error => {
+          scheduler.add(
+            dispatch(
+              HostSettingsLoadFailed(
+                @interop.bridge_error_text(error),
+                connection_generation~,
+              ),
+            ),
+          )
+          return
+        }
       }
       scheduler.add(
         dispatch(
@@ -48,6 +164,7 @@ fn fetch_host_settings(
         ),
       )
     })
+    |> ignore
   })
 }
 
@@ -60,12 +177,11 @@ fn push_host_settings(
   dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
   patch : @protocol.SettingsSetPayload,
-  connection_generation : Int,
-  cleans_legacy? : Bool = false,
+  connection_generation : Int32,
 ) -> @cmd.Cmd {
   let dispatch = dispatch.map((msg : DeviceMsg) => FromDevice(channel, msg))
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let reply = @interop.bridge_request(
         channel, @commands.settings_set, patch,
       ) catch {
@@ -75,7 +191,6 @@ fn push_host_settings(
               HostSettingsSaveFailed(
                 @interop.bridge_error_text(error),
                 connection_generation~,
-                cleans_legacy~,
               ),
             ),
           )
@@ -87,11 +202,11 @@ fn push_host_settings(
           HostSettingsApplied(
             HostSettings::from_status(reply),
             connection_generation~,
-            cleans_legacy~,
           ),
         ),
       )
     })
+    |> ignore
   })
 }
 
@@ -101,12 +216,11 @@ fn provider_settings_patch(
 ) -> @protocol.SettingsSetPayload {
   {
     provider: Some(provider.wire()),
-    custom_api_url: None,
-    deepseek_api_key: None,
-    glm_api_key: None,
-    custom_api_key: None,
-    legacy_migration: None,
+    providers: None,
     followup_behavior: None,
+    prompt_source: None,
+    custom_prompt: None,
+    models: None,
   }
 }
 
@@ -116,12 +230,11 @@ fn provider_settings_patch(
 fn custom_url_settings_patch(url : String) -> @protocol.SettingsSetPayload {
   {
     provider: None,
-    custom_api_url: Some(url),
-    deepseek_api_key: None,
-    glm_api_key: None,
-    custom_api_key: None,
-    legacy_migration: None,
+    providers: Some({ "custom": { api_url: Some(url), api_key: None, } }),
     followup_behavior: None,
+    prompt_source: None,
+    custom_prompt: None,
+    models: None,
   }
 }
 
@@ -132,59 +245,53 @@ fn api_key_settings_patch(
 ) -> @protocol.SettingsSetPayload {
   {
     provider: None,
-    custom_api_url: None,
-    deepseek_api_key: if provider is Deepseek {
-      Some(key)
-    } else {
-      None
-    },
-    glm_api_key: if provider is Glm {
-      Some(key)
-    } else {
-      None
-    },
-    custom_api_key: if provider is Custom {
-      Some(key)
-    } else {
-      None
-    },
-    legacy_migration: None,
+    providers: Some(
+      Map([(provider.wire(), { api_url: None, api_key: Some(key), })]),
+    ),
     followup_behavior: None,
+    prompt_source: None,
+    custom_prompt: None,
+    models: None,
   }
 }
 
 ///|
-/// The migration patch: every legacy value the page still held, in one
-/// write. Blank legacy fields are omitted (nothing stored) rather than
-/// sent as clears — the host may already hold newer values.
-fn legacy_settings_patch(
-  provider~ : String,
-  custom_url~ : String,
-  api_key~ : String,
-  custom_api_key~ : String,
-) -> @protocol.SettingsSetPayload {
-  // The host persists a one-shot fence with the first settings write.
-  // Retrying this import after a lost reply therefore acknowledges and
-  // clears localStorage without overwriting a newer host configuration.
-  fn carried(value : String) -> String? {
-    let value = value.trim().to_owned()
-    if value.is_empty() {
-      None
-    } else {
-      Some(value)
-    }
-  }
+test "MoonBit 365 proxy provider parses and projects account readiness" {
+  assert_true(ApiProvider::parse("moonbit365") is MoonBit365)
+  assert_eq(MoonBit365.wire(), "moonbit365")
+  let status = HostSettings::from_status({
+    revision: 1,
+    provider: "moonbit365",
+    providers: {
+      "moonbit365": {
+        api_url: Some("https://moonbit365.com/v1/deepseek/chat/completions"),
+        has_api_key: true,
+      },
+    },
+    models: [],
+    followup_behavior: "steer",
+    prompt_source: "builtin_moonbit_guide",
+    custom_prompt: "",
+  })
+  assert_true(status.endpoint.provider is MoonBit365)
+  assert_true(status.endpoint.key_saved())
+  assert_eq(
+    status.endpoint.config(MoonBit365).api_url,
+    Some("https://moonbit365.com/v1/deepseek/chat/completions"),
+  )
+}
 
-  {
-    provider: carried(provider),
-    custom_api_url: carried(custom_url),
-    deepseek_api_key: carried(api_key),
-    // No legacy page ever stored a GLM key; the import has nothing to carry.
-    glm_api_key: None,
-    custom_api_key: carried(custom_api_key),
-    legacy_migration: Some(true),
-    followup_behavior: None,
-  }
+///|
+test "OpenRouter has independent settings" {
+  json_inspect(provider_settings_patch(OpenRouter).to_json(), content={
+    "provider": "openrouter",
+  })
+  json_inspect(api_key_settings_patch(OpenRouter, "sk-openrouter").to_json(), content={
+    "providers": { "openrouter": { "api_key": "sk-openrouter" } },
+  })
+  json_inspect(provider_settings_patch(Custom).to_json(), content={
+    "provider": "custom",
+  })
 }
 
 ///|
@@ -193,27 +300,27 @@ fn followup_behavior_patch(
 ) -> @protocol.SettingsSetPayload {
   {
     provider: None,
-    custom_api_url: None,
-    deepseek_api_key: None,
-    glm_api_key: None,
-    custom_api_key: None,
-    legacy_migration: None,
+    providers: None,
     followup_behavior: Some(behavior.wire()),
+    prompt_source: None,
+    custom_prompt: None,
+    models: None,
   }
 }
 
 ///|
-test "legacy migration trims the values it preserves" {
-  let patch = legacy_settings_patch(
-    provider=" deepseek ",
-    custom_url=" https://example.invalid/chat ",
-    api_key=" sk-legacy ",
-    custom_api_key="",
-  ).to_json()
-  json_inspect(patch, content={
-    "legacy_migration": true,
-    "provider": "deepseek",
-    "custom_api_url": "https://example.invalid/chat",
-    "deepseek_api_key": "sk-legacy",
-  })
+/// Follow-ups once a status is `channel`'s mirror: the API-setup modal it
+/// may call for, and, for the focused host, the balance or quota query.
+fn Model::settled(
+  self : Model,
+  dispatch : @cmd.Emit[Msg],
+  channel : @interop.ChannelId,
+  was_open~ : Bool,
+) -> (@cmd.Cmd, Model) {
+  let (balance, next) = if channel == self.focused {
+    self.refresh_api_balance(dispatch, force=false)
+  } else {
+    (@cmd.none, self)
+  }
+  (@cmd.batch([next.api_setup_dialog(channel, was_open~), balance]), next)
 }

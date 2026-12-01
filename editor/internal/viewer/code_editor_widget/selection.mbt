@@ -27,10 +27,9 @@ fn CodeEditorWidget::view_selection(
   self : CodeEditorWidget,
 ) -> @core.Selection? {
   guard self.is_code_presentation() else { return None }
-  match self.get_view_model() {
-    Some(view_model) => Some(view_model.cursor.get_view_selection())
-    None => None
-  }
+  self
+  .get_view_model()
+  .map(view_model => view_model.cursor.get_view_selection())
 }
 
 ///|
@@ -43,7 +42,7 @@ fn CodeEditorWidget::view_selection(
 pub fn CodeEditorWidget::set_position(
   self : CodeEditorWidget,
   position : @base_common.Position,
-  source? : String = "api",
+  source~ : String = "api",
 ) -> Unit {
   self.apply_selection(Selection(position, position), source, NotSet)
 }
@@ -61,7 +60,7 @@ pub fn CodeEditorWidget::set_position(
 pub fn CodeEditorWidget::set_selection(
   self : CodeEditorWidget,
   selection : @core.Selection,
-  source? : String = "api",
+  source~ : String = "api",
 ) -> Unit {
   self.apply_selection(selection, source, NotSet)
 }

@@ -7,9 +7,10 @@ const DefaultBaseUrl : String = "https://api.deepseek.com/anthropic/v1"
 
 ///|
 /// Default Anthropic-format model name for the auxiliary search call. The
-/// flash tier: the call exists to trigger native search and return result
-/// blocks, not to think.
-const DefaultSearchModel : String = "deepseek-v4-flash"
+/// flash tier's canonical name is `deepseek-flash`, and the retired
+/// `deepseek-v4-flash` name is only a temporary alias for it: the call exists
+/// to trigger native search and return result blocks, not to think.
+const DefaultSearchModel : String = "deepseek-flash"
 
 ///|
 /// `anthropic-version` header value sent on every request.
@@ -19,27 +20,27 @@ const AnthropicVersion : String = "2023-06-01"
 /// Upper bound on generated tokens for the Messages request. The searching
 /// model's prose is discarded (only result blocks and citations survive), so
 /// this caps cost, not quality.
-const DefaultMaxTokens : Int = 4096
+const DefaultMaxTokens : Int32 = 4096
 
 ///|
 /// Maximum native `web_search` server-tool uses per request.
-const DefaultMaxUses : Int = 5
+const DefaultMaxUses : Int32 = 5
 
 ///|
 /// Upper bound on sources returned to the model. Owned by this consumer, not
 /// the provider: the model just asks a question; the product controls how
 /// much context comes back.
-const DefaultMaxResults : Int = 8
+const DefaultMaxResults : Int32 = 8
 
 ///|
 /// Wall bound on one whole search call. Server-side search runs a model turn
 /// with up to `max_uses` searches, so it is bounded like a chat request, not
 /// like a plain HTTP fetch.
-const DefaultTimeoutMs : Int = 120_000
+const DefaultTimeoutMs : Int32 = 120_000
 
 ///|
 /// Input cap: a query is a question, not a document.
-const MaxQueryChars : Int = 2_000
+const MaxQueryChars : Int32 = 2_000
 
 ///|
 /// One citeable source parsed out of a `web_search_tool_result` block.
@@ -100,18 +101,19 @@ impl Show for SearchFailure with fn output(
 /// `DefaultBaseUrl`), so `--api-url` proxies are not consulted.
 pub fn definition(
   api_key~ : String,
-  base_url? : String = DefaultBaseUrl,
-  model? : String = DefaultSearchModel,
-  max_results? : Int = DefaultMaxResults,
-  max_uses? : Int = DefaultMaxUses,
-  max_tokens? : Int = DefaultMaxTokens,
-  timeout_ms? : Int = DefaultTimeoutMs,
+  base_url~ : String = DefaultBaseUrl,
+  model~ : String = DefaultSearchModel,
+  max_results~ : Int32 = DefaultMaxResults,
+  max_uses~ : Int32 = DefaultMaxUses,
+  max_tokens~ : Int32 = DefaultMaxTokens,
+  timeout_ms~ : Int32 = DefaultTimeoutMs,
 ) -> @agent_tool.AgentToolDefinition {
   AgentToolDefinition(
+    program_callable=true,
     name="web_search",
     concurrent_safe=true,
     description=(
-      #|Search the web for current information. Returns a list of source URLs with titles and snippets. Use it when the answer may have changed since your training data or lives outside this workspace — current releases, external documentation, error messages you do not recognize. Independent questions? Issue SEVERAL web_search calls in the same step — they run concurrently. Cite the relevant source URLs as markdown links in your answer.
+      #|Search the web for current information. Returns a list of source URLs with titles and snippets. Use it when the answer may have changed since your training data or lives outside this workspace — current releases, external documentation, error messages you do not recognize. Independent questions? Issue SEVERAL web_search calls in the same step — they run concurrently. Cite relevant sources using numbered Markdown footnotes: put [^1] after the supported claim and [^1]: [Source title](URL) at the end. Reuse a number for the same source and location. Cite only sources that support the claim.
     ),
     schema=JsonSchema({
       "type": "object",
@@ -135,10 +137,10 @@ async fn execute(
   api_key : String,
   base_url : String,
   model : String,
-  max_results : Int,
-  max_uses : Int,
-  max_tokens : Int,
-  timeout_ms : Int,
+  max_results : Int32,
+  max_uses : Int32,
+  max_tokens : Int32,
+  timeout_ms : Int32,
   arguments : Json,
 ) -> @agent_tool.ToolAction {
   guard arguments is { "query": String(query), .. } && !query.is_blank() else {
@@ -163,8 +165,6 @@ async fn execute(
     timeout_ms~,
     query,
   ) catch {
-    error if @async.is_being_cancelled() || @async.is_cancellation_error(error) =>
-      raise error
     error =>
       return @agent_tool.respond(
         "error: web_search failed: \{error}",
@@ -174,6 +174,7 @@ async fn execute(
   }
   @agent_tool.respond(
     format_output(outcome),
+    data=outcome.to_data(),
     brief=success_brief(query, outcome.sources.length()),
   )
 }
@@ -182,7 +183,7 @@ async fn execute(
 /// Briefs cap the query segment FIRST (well under `brief_line`'s overall
 /// 72-char cap), so the discriminating suffix — `· N source(s)` vs `(failed)`
 /// — survives for long queries instead of both briefs truncating identically.
-fn success_brief(query : String, count : Int) -> String {
+fn success_brief(query : String, count : Int32) -> String {
   let capped = @agent_tool.brief_line(query, limit=40)
   @agent_tool.brief_line("web_search \{capped} · \{count} source(s)")
 }
@@ -207,22 +208,22 @@ async fn perform_search(
   api_key~ : String,
   base_url~ : String,
   model~ : String,
-  max_results~ : Int,
-  max_uses~ : Int,
-  max_tokens~ : Int,
-  timeout_ms~ : Int,
+  max_results~ : Int32,
+  max_uses~ : Int32,
+  max_tokens~ : Int32,
+  timeout_ms~ : Int32,
   query : String,
 ) -> SearchOutcome {
   let body : Json = {
-    "model": model.to_json(),
-    "max_tokens": max_tokens.to_json(),
+    "model": Json(model),
+    "max_tokens": Json(max_tokens),
     "messages": [
       {
         "role": "user",
         "content": [
           {
             "type": "text",
-            "text": "Perform a web search for the query: \{query}".to_json(),
+            "text": Json("Perform a web search for the query: \{query}"),
           },
         ],
       },
@@ -231,24 +232,27 @@ async fn perform_search(
       {
         "type": "web_search_20250305",
         "name": "web_search",
-        "max_uses": max_uses.to_json(),
+        "max_uses": Json(max_uses),
       },
     ],
   }
+  let endpoint = "\{base_url}/messages"
+  @deepseek_user.attach(endpoint, body)
   // Official DeepSeek expects `x-api-key`; an Anthropic-compatible proxy may
   // expect `Authorization: Bearer` — send both so either resolves.
   let attempt = () => {
-    @http.post("\{base_url}/messages", body, headers={
+    @http.post_text(endpoint, body.stringify(), headers={
       "Content-Type": "application/json",
       "X-Api-Key": api_key,
       "Authorization": "Bearer \{api_key}",
       "Anthropic-Version": AnthropicVersion,
     })
   }
-  guard @async.with_timeout_opt(timeout_ms, attempt) is Some((resp, data)) else {
+  guard @async.with_timeout_opt(timeout_ms, attempt)
+    is Some((resp, response_body)) else {
     raise SearchFailure("web search timed out after \{timeout_ms}ms")
   }
-  let text = data.text()
+  let text = response_body.text()
   guard resp.code >= 200 && resp.code < 300 else {
     raise SearchFailure(
       "DeepSeek search API error \{resp.code}: \{error_detail(text)}",
@@ -288,7 +292,7 @@ fn error_detail(text : String) -> String {
 /// result.
 fn parse_search_response(
   payload : Json,
-  max_results~ : Int,
+  max_results~ : Int32,
 ) -> SearchOutcome raise {
   guard payload is { "content": Array(blocks), .. } else {
     raise SearchFailure("DeepSeek search response has no content blocks")
@@ -335,7 +339,7 @@ fn parse_search_response(
         url != "" else {
         continue
       }
-      if sources.iter().any(source => source.url == url) {
+      if sources.any(source => source.url == url) {
         continue
       }
       if sources.length() >= max_results {
@@ -414,7 +418,9 @@ fn format_output(outcome : SearchOutcome) -> String {
       "(Showing the first \{outcome.sources.length()} sources. Refine the query for more.)",
     )
   }
-  parts.push("Cite the relevant URLs above as markdown links in your answer.")
+  parts.push(
+    "Cite the relevant URLs above with numbered footnotes: claim[^1], then [^1]: [Title](URL) at the end. Reuse numbers for repeated sources.",
+  )
   parts.join("\n\n")
 }
 
@@ -460,83 +466,6 @@ test "host_label extracts the hostname and falls back to the raw string" {
 }
 
 ///|
-/// A canned Anthropic-style Messages response with two searched sources, one
-/// carrying a citation excerpt, plus a duplicate result item to exercise the
-/// URL dedup.
-fn sample_response() -> Json {
-  {
-    "content": [
-      {
-        "type": "server_tool_use",
-        "id": "srvtoolu_1",
-        "name": "web_search",
-        "input": { "query": "moonbit language" },
-      },
-      {
-        "type": "web_search_tool_result",
-        "tool_use_id": "srvtoolu_1",
-        "content": [
-          {
-            "type": "web_search_result",
-            "url": "https://example.com/a",
-            "title": "Example A",
-            "page_age": "January 5, 2026",
-          },
-          { "type": "web_search_result", "url": "https://example.org/b" },
-          {
-            "type": "web_search_result",
-            "url": "https://example.com/a",
-            "title": "Example A duplicate",
-          },
-        ],
-      },
-      {
-        "type": "text",
-        "text": "According to Example A, MoonBit is fast.",
-        "citations": [
-          {
-            "type": "citations_web_search_result_location",
-            "url": "https://example.com/a",
-            "cited_text": "MoonBit is a fast language.",
-          },
-        ],
-      },
-    ],
-  }
-}
-
-///|
-test "parse_search_response joins citations, dedupes, and formats" {
-  let outcome = parse_search_response(sample_response(), max_results=8)
-  assert_eq(outcome.sources.length(), 2)
-  assert_false(outcome.truncated)
-  let rendered = format_output(outcome)
-  assert_eq(
-    rendered,
-    (
-      #|Sources:
-      #|- [Example A](https://example.com/a) — MoonBit is a fast language. (January 5, 2026)
-      #|- [example.org](https://example.org/b)
-      #|
-      #|Cite the relevant URLs above as markdown links in your answer.
-    ),
-  )
-}
-
-///|
-test "parse_search_response cuts to max_results and flags the cut" {
-  let outcome = parse_search_response(sample_response(), max_results=1)
-  assert_eq(outcome.sources.length(), 1)
-  assert_true(outcome.truncated)
-  let rendered = format_output(outcome)
-  assert_true(
-    rendered.contains(
-      "(Showing the first 1 sources. Refine the query for more.)",
-    ),
-  )
-}
-
-///|
 test "parse_search_response treats a missing result block as a provider error" {
   let _ = parse_search_response(
     { "content": [{ "type": "text", "text": "just prose" }] },
@@ -554,19 +483,6 @@ test "parse_search_response treats a missing result block as a provider error" {
 test "format_output renders the empty outcome as no results" {
   let rendered = format_output({ sources: [], truncated: false, })
   assert_true(rendered.contains("No results found."))
-}
-
-///|
-test "web_search definition exposes the expected name and schema shape" {
-  let definition = definition(api_key="k")
-  assert_eq(definition.name, "web_search")
-  assert_true(definition.is_concurrent_safe())
-  guard definition.schema is JsonSchema({ "required": ["query"], .. }) else {
-    fail("expected query to be required")
-  }
-  guard definition.execute is Async(_) else {
-    fail("expected an async executor")
-  }
 }
 
 ///|

@@ -22,8 +22,8 @@ fn marker_model_decorations(
 ///|
 fn lifecycle_marker(
   message : String,
-  start_column? : Int = 1,
-  end_column? : Int = 2,
+  start_column~ : Int32 = 1,
+  end_column~ : Int32 = 2,
 ) -> MarkerData {
   MarkerData(
     severity=Error,
@@ -42,7 +42,7 @@ test "preloaded markers seed once and same-identity leases refcount" {
   markers.change_one("host", uri, [lifecycle_marker("preloaded")])
   let service = MarkerDecorationsService(markers.marker_service_handle())
   let model = lifecycle_model(uri, "preload.mbt", "alpha")
-  let changed : Array[Int] = []
+  let changed : Array[Int32] = []
   let changed_subscription = service.on_did_change_marker_decorations(m => {
     changed.push(m.identity())
   })
@@ -101,7 +101,7 @@ test "set_value refreshes one owner once without acquiring another lease" {
   let first = service.acquire_model(model)
   let second = service.acquire_model(model)
   let old_id = marker_model_decorations(model)[0].id
-  let events : Array[Int] = []
+  let events : Array[Int32] = []
   let event_subscription = service.on_did_change_marker_decorations(changed => {
     events.push(changed.identity())
   })
@@ -162,10 +162,10 @@ test "reentrant marker updates drain after the active decoration delta" {
   let service = MarkerDecorationsService(markers.marker_service_handle())
   let model = lifecycle_model(uri, "nested-update.mbt", "alpha")
   let lease = service.acquire_model(model)
-  let reentered = Ref(false)
+  let mut reentered = false
   let model_subscription = model.on_did_change_decorations(_ => {
-    if !reentered.val {
-      reentered.val = true
+    if !reentered {
+      reentered = true
       markers.change_one("host", uri, [lifecycle_marker("nested")])
       // MicrotaskEmitter deliberately drops an event re-fired during its own
       // flush. Invoke the same service ingress directly to exercise the
@@ -173,14 +173,14 @@ test "reentrant marker updates drain after the active decoration delta" {
       service.handle_marker_change([uri])
     }
   })
-  let outward_events = Ref(0)
+  let mut outward_events = 0
   let outward_subscription = service.on_did_change_marker_decorations(_ => {
-    outward_events.val += 1
+    outward_events += 1
   })
 
   markers.change_one("host", uri, [lifecycle_marker("outer")])
-  assert_true(reentered.val)
-  assert_eq(outward_events.val, 2)
+  assert_true(reentered)
+  assert_eq(outward_events, 2)
   assert_eq(marker_model_decorations(model).length(), 1)
   let live = service.get_live_markers_for_model(model)
   assert_eq(live.length(), 1)

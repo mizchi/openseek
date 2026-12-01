@@ -1,7 +1,7 @@
 ///|
 /// Native filesystem host for the reference remote server.
 struct NativeServerHost {
-  poll_interval_ms : Int
+  poll_interval_ms : Int32
 }
 
 ///|
@@ -13,7 +13,7 @@ fn new_native_server_host() -> NativeServerHost {
 ///|
 /// Creates the native host with a clamped polling interval.
 fn native_server_host_with_poll_interval(
-  poll_interval_ms : Int,
+  poll_interval_ms : Int32,
 ) -> NativeServerHost {
   { poll_interval_ms: poll_interval_ms.max(10), }
 }
@@ -93,7 +93,7 @@ async fn read_native_directory(
 async fn poll_native_file_watch(
   root : String,
   path : @workspace.SourcePath,
-  poll_interval_ms : Int,
+  poll_interval_ms : Int32,
   disposed : Ref[Bool],
   listener : async (@workspace.FileChangeType) -> Unit,
 ) -> Unit {
@@ -123,7 +123,7 @@ async fn native_file_signature(path : String) -> String {
     return "missing"
   }
   match (Some(@fs.mtime(path)) catch { _ => None }) {
-    Some((seconds, nanos)) => "exists:\{seconds}:\{nanos}"
+    Some(mtime) => "exists:\{mtime.sec()}:\{mtime.subsec_nanos()}"
     None => "missing"
   }
 }
@@ -132,11 +132,12 @@ async fn native_file_signature(path : String) -> String {
 /// One coherent native-file observation used by semantic providers. Text is
 /// normalized exactly as a TextModel snapshot, while the signature remains the
 /// provider revision exposed on the wire.
+#derive(Eq)
 priv struct NativeDiskSnapshot {
   signature : String
   text : String
   normalized_text : String
-} derive(Eq)
+}
 
 ///|
 /// Reads a validated file only when its signature stays stable across the
@@ -149,10 +150,7 @@ async fn read_native_disk_snapshot(
   guard validate_native_file(root, target) is None else { return None }
   let before = native_file_signature(target)
   guard before != "missing" else { return None }
-  guard (Some(@fs.read_file(target)) catch { _ => None }) is Some(data) else {
-    return None
-  }
-  guard (Some(data.text()) catch { _ => None }) is Some(text) else {
+  guard (Some(@fs.read_text(target)) catch { _ => None }) is Some(text) else {
     return None
   }
   guard !text.contains("\u{0}") else { return None }
@@ -224,10 +222,9 @@ fn workspace_file_path(root : String, path : @workspace.SourcePath) -> String {
 ///|
 fn normalize_host_path(path : String) -> String {
   let normalized = path.replace_all(old="\\", new="/")
-  if normalized.has_suffix("/") && normalized.length() > 1 {
-    normalized[0:normalized.length() - 1].to_owned()
-  } else {
-    normalized
+  match normalized.strip_suffix("/") {
+    Some(rest) if normalized.length() > 1 => rest.to_owned()
+    _ => normalized
   }
 }
 
@@ -250,8 +247,8 @@ fn skip_workspace_entry(path~ : String, name~ : String) -> Bool {
 /// Live protocol websocket outboxes, keyed by session id. Server-initiated
 /// pushes (diagnostics) broadcast one encoded frame to every session.
 priv struct ProtocolSessions {
-  next_session_id : Ref[Int]
-  outboxes : Map[Int, @aqueue.Queue[String]]
+  next_session_id : Ref[Int32]
+  outboxes : Map[Int32, @aqueue.Queue[String]]
 }
 
 ///|
@@ -263,14 +260,14 @@ fn ProtocolSessions::ProtocolSessions() -> ProtocolSessions {
 fn ProtocolSessions::attach(
   self : ProtocolSessions,
   outbox : @aqueue.Queue[String],
-) -> Int {
+) -> Int32 {
   self.next_session_id.val += 1
   self.outboxes.set(self.next_session_id.val, outbox)
   self.next_session_id.val
 }
 
 ///|
-fn ProtocolSessions::detach(self : ProtocolSessions, session : Int) -> Unit {
+fn ProtocolSessions::detach(self : ProtocolSessions, session : Int32) -> Unit {
   self.outboxes.remove(session)
 }
 
@@ -286,7 +283,7 @@ fn ProtocolSessions::broadcast(self : ProtocolSessions, raw : String) -> Unit {
 /// session already received a correlated response.
 fn ProtocolSessions::broadcast_except(
   self : ProtocolSessions,
-  excluded : Int,
+  excluded : Int32,
   raw : String,
 ) -> Unit {
   for session, outbox in self.outboxes {
@@ -309,12 +306,12 @@ fn enqueue(queue : @aqueue.Queue[String], message : String) -> Unit {
 /// `host="0.0.0.0"` opts into every IPv4 interface and LAN URL discovery.
 pub async fn run_native_editor_server(
   root : String,
-  host? : String = "127.0.0.1",
-  port? : Int = 5173,
-  asset_dir? : String = "web/dist",
-  moon_command? : String = "moon",
-  browse_root? : String = "",
-  log? : (String) -> Unit = println,
+  host~ : String = "127.0.0.1",
+  port~ : Int32 = 5173,
+  asset_dir~ : String = "web/dist",
+  moon_command~ : String = "moon",
+  browse_root~ : String = "",
+  log~ : (String) -> Unit = println,
 ) -> Unit {
   let server_host = NativeServerHost::NativeServerHost()
   let root : Ref[String] = Ref(realpath_or_normalized(root))
@@ -339,7 +336,7 @@ pub async fn run_native_editor_server(
     for message in editor_server_listening_messages(host, port, network_host) {
       log(message)
     }
-    http_server.run_forever() <| ((request, _body, conn) => {
+    http_server.run_forever() <| ((request, conn) => {
       handle_native_editor_request(workspace, asset_dir, request, conn)
     })
   }
@@ -450,7 +447,7 @@ fn diagnostics_push_packet(
 async fn handle_native_editor_request(
   workspace : NativeWorkspace,
   asset_dir : String,
-  request : @http.Request,
+  request : @http.RequestHeader,
   conn : @http.ServerConnection,
 ) -> Unit {
   if request.path == "/protocol" {
@@ -463,11 +460,11 @@ async fn handle_native_editor_request(
 ///|
 async fn handle_protocol_connection(
   workspace : NativeWorkspace,
-  request : @http.Request,
+  request : @http.RequestHeader,
   conn : @http.ServerConnection,
 ) -> Unit {
   let session_server = workspace.remote_server.new_session()
-  let ws = @websocket.from_http_server(request, conn)
+  let ws = @websocket.Conn::from_http_server(request, conn)
   defer ws.close()
   // Watch tasks emit packets concurrently with request handling, and the
   // websocket connection rejects interleaved sends; one writer task owns
@@ -493,12 +490,12 @@ async fn handle_protocol_connection(
         let message = ws.recv()
         match message.kind {
           Text => {
-            let raw = message.read_all().text()
+            let raw = message.text.read_all()
             handle_protocol_message(
               workspace, session_server, session, outbox, raw, spawn_watch,
             )
           }
-          Binary => ignore(message.read_all().binary())
+          Binary => ignore(message.drop_all())
         }
       }
     } catch {
@@ -516,7 +513,7 @@ async fn handle_protocol_connection(
 async fn handle_protocol_message(
   workspace : NativeWorkspace,
   session_server : @server.RemoteServer,
-  session : Int,
+  session : Int32,
   outbox : @aqueue.Queue[String],
   raw : String,
   spawn_watch : (async () -> Unit) -> Unit,
@@ -544,7 +541,7 @@ async fn handle_protocol_message(
 ///|
 async fn serve_static_route(
   asset_dir : String,
-  request : @http.Request,
+  request : @http.RequestHeader,
   conn : @http.ServerConnection,
 ) -> Unit {
   guard request.meth is Get else {
@@ -568,7 +565,7 @@ async fn serve_static_file(
     serve_not_found(conn)
     return
   }
-  let content = Some(@fs.read_file(file_path).binary()) catch { _ => None }
+  let content = Some(@fs.read_binary(file_path)) catch { _ => None }
   match content {
     Some(content) => {
       conn.send_response(200, "OK", extra_headers={
@@ -598,13 +595,12 @@ async fn write_static_response_body(
 ///|
 async fn serve_not_found(conn : @http.ServerConnection) -> Unit {
   let body = "Not found"
-  conn
-  ..send_response(404, "Not Found", extra_headers={
+  conn.send_response(404, "Not Found", extra_headers={
     "Content-Type": "text/plain; charset=utf-8",
     "Content-Length": body.length().to_string(),
   })
-  ..write_string(body)
-  .end_response()
+  conn.text.write(body)
+  conn.end_response()
 }
 
 ///|
@@ -613,6 +609,12 @@ fn static_route(path : String) -> (String, String)? {
   match path {
     "/" | "/index.html" => Some(("index.html", "text/html; charset=utf-8"))
     "/embed.html" => Some(("embed.html", "text/html; charset=utf-8"))
+    "/diff-preview.html" =>
+      Some(("diff-preview.html", "text/html; charset=utf-8"))
+    "/diff-preview.mjs" =>
+      Some(("diff-preview.mjs", "text/javascript; charset=utf-8"))
+    "/diff-preview.mjs.map" =>
+      Some(("diff-preview.mjs.map", "application/json; charset=utf-8"))
     "/style.css" => Some(("style.css", "text/css; charset=utf-8"))
     "/codicon.ttf" => Some(("codicon.ttf", "font/ttf"))
     "/editor.mjs" => Some(("editor.mjs", "text/javascript; charset=utf-8"))
@@ -640,12 +642,13 @@ fn mermaid_static_route(path : String) -> (String, String)? {
     return Some(("mermaid/LICENSE", "text/plain; charset=utf-8"))
   }
   let prefix = "/mermaid/chunks/mermaid.esm.min/"
-  guard path.has_prefix(prefix) && path.has_suffix(".mjs") else { return None }
-  let name = path[prefix.length():]
+  let name = match path.strip_prefix(prefix) {
+    Some(rest) => rest
+    None => return None
+  }
+  guard name.has_suffix(".mjs") else { return None }
   guard !name.is_empty() &&
-    name
-    .iter()
-    .all(char => {
+    name.all(char => {
       char.is_ascii_alphabetic() ||
       char.is_ascii_digit() ||
       char == '-' ||

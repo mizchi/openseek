@@ -90,7 +90,7 @@ whole.
 ///|
 test "rejections name one field, outermost problem first" {
   // Not an object at all.
-  inspect(decode_error_says(Json::null(), "object arguments"), content="true")
+  inspect(decode_error_says(null, "object arguments"), content="true")
   inspect(decode_error_says(["a.txt"], "object arguments"), content="true")
   // An object whose `path` is missing or the wrong type.
   inspect(
@@ -120,7 +120,7 @@ Note the ordering consequence: a payload with *both* fields wrong reports
 `arguments.path`, never `arguments.reason`. The model fixes one field per
 retry.
 
-Unlike `read`, an empty-string `path` is not rejected here — the pattern only
+Unlike the read workflow, an empty-string `path` is not rejected here — the pattern only
 requires a string. A path that is empty, absent from disk, or outside the
 workspace is the parent package's problem, because answering those questions
 needs the filesystem.

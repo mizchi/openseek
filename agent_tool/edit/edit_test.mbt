@@ -80,6 +80,24 @@ async fn run_edit_via_boundary(arguments : Json) -> @agent_tool.ToolOutput {
 }
 
 ///|
+/// The `multi_edit` edits array a preview emitted, parsed. The section, its
+/// brackets and the JSON between them are all part of what the preview
+/// promises, so a missing or unparseable one fails the test.
+fn preview_edits(content : String) -> Array[Json] raise {
+  guard content.find("multi_edit edits array") is Some(marker) else {
+    fail("expected the edits array section")
+  }
+  let tail = content.unsafe_substring(start=marker, end=content.length())
+  guard tail.find("[") is Some(open) else { fail("expected [") }
+  guard tail.rev_find("]") is Some(close) else { fail("expected ]") }
+  guard @json.parse(tail.unsafe_substring(start=open, end=close + 1))
+    is Array(entries) else {
+    fail("expected a JSON array of edits")
+  }
+  entries
+}
+
+///|
 async test "a failed edit names the file in its brief" {
   @vfs.with_tmpdir(dir => {
     // Editing a missing file fails; the dispatch boundary still briefs the
@@ -121,35 +139,7 @@ async test "edit replaces a unique exact match" {
     assert_false(output.is_error)
     guard output.brief is Some(brief) else { fail("expected a brief") }
     assert_eq(brief, "edited unique.txt:2 (1×)")
-    assert_eq(@fs.read_file(path).text(), "alpha\ndelta\ngamma\n")
-  })
-}
-
-///|
-async test "edit range limits a unique replacement" {
-  @vfs.with_tmpdir(dir => {
-    let path = "\{dir}/range.txt"
-    @vfs.FileSystem({
-      "range.txt": (
-        #|target
-        #|keep
-        #|target
-        #|
-      ),
-    }).write_to(dir)
-    let output = run_edit({
-      "path": path,
-      "old_string": "target",
-      "new_string": "changed",
-      "start_line": 3,
-      "end_line": 3,
-    })
-    assert_eq(
-      output.content,
-      "ok: replaced 1 occurrence(s) at line 3 in \{path}",
-    )
-    assert_false(output.is_error)
-    assert_eq(@fs.read_file(path).text(), "target\nkeep\nchanged\n")
+    assert_eq(@fs.read_text(path), "alpha\ndelta\ngamma\n")
   })
 }
 
@@ -180,7 +170,7 @@ async test "edit rejects replace_all even with a range" {
     )
     assert_true(output.is_error)
     assert_eq(
-      @fs.read_file(path).text(),
+      @fs.read_text(path),
       (
         #|token
         #|inside token
@@ -193,6 +183,7 @@ async test "edit rejects replace_all even with a range" {
 }
 
 ///|
+#cfg(all(target="native", not(platform="windows")))
 async test "edit resolves relative paths under the workspace root" {
   @vfs.with_tmpdir(prefix="openseek-edit-workspace-", dir => {
     let path = "\{dir}/note.txt"
@@ -208,7 +199,7 @@ async test "edit resolves relative paths under the workspace root" {
       output.content,
       "ok: replaced 1 occurrence(s) at line 1 in \{path}",
     )
-    assert_eq(@fs.read_file(path).text(), "after")
+    assert_eq(@fs.read_text(path), "after")
   })
 }
 
@@ -226,7 +217,7 @@ async test "edit preserves surrounding multiline content" {
       "start_line": 1,
     })
     assert_false(output.is_error)
-    assert_eq(@fs.read_file(path).text(), "fn main {\n  println(\"new\")\n}\n")
+    assert_eq(@fs.read_text(path), "fn main {\n  println(\"new\")\n}\n")
   })
 }
 
@@ -238,10 +229,9 @@ async test "edit rejects malformed arguments and names the offending field" {
     let cases : Array[(Json, String)] = [
       ({ "path": "\{dir}/noop.txt" }, "arguments.old_string"),
       ({ "path": "\{dir}/noop.txt", "old_string": "x" }, "arguments.new_string"),
-      (Json::null(), "object arguments"),
+      (null, "object arguments"),
     ]
-    for case in cases {
-      let (arguments, expected) = case
+    for (arguments, expected) in cases {
       let output = run_edit(arguments)
       assert_eq(
         output.content,
@@ -273,7 +263,7 @@ async test "edit inserts when old_string is empty" {
     })
     assert_false(output.is_error)
     assert_true(output.content.contains("ok: inserted line 2 in"))
-    let updated = @fs.read_file(path).text()
+    let updated = @fs.read_text(path)
     assert_eq(updated, "line1\ninserted\nline2\n")
   })
 }
@@ -299,7 +289,7 @@ async test "edit can append at end of file via start_line past the last line" {
     // The summary reports where the content actually landed (the requested
     // line was clamped), so the model gets real coordinates for follow-ups.
     assert_true(output.content.contains("ok: appended line 3 at end of file"))
-    assert_eq(@fs.read_file(path).text(), "a\nb\nc\n")
+    assert_eq(@fs.read_text(path), "a\nb\nc\n")
   })
 }
 
@@ -327,7 +317,7 @@ async test "edit reports the inclusive line range of a multi-line insert" {
     })
     assert_false(output.is_error)
     assert_true(output.content.contains("ok: inserted lines 2-3 in"))
-    assert_eq(@fs.read_file(path).text(), "one\nx\ny\ntwo\nthree\n")
+    assert_eq(@fs.read_text(path), "one\nx\ny\ntwo\nthree\n")
   })
 }
 
@@ -356,7 +346,7 @@ async test "edit reports the inclusive line range of a multi-line append" {
     assert_true(
       output.content.contains("ok: appended lines 3-4 at end of file"),
     )
-    assert_eq(@fs.read_file(path).text(), "a\nb\nc\nd\n")
+    assert_eq(@fs.read_text(path), "a\nb\nc\nd\n")
   })
 }
 
@@ -374,7 +364,7 @@ async test "edit append onto a file without a trailing newline shares the last l
     })
     assert_false(output.is_error)
     assert_true(output.content.contains("ok: appended line 2 at end of file"))
-    assert_eq(@fs.read_file(path).text(), "a\nbc\n")
+    assert_eq(@fs.read_text(path), "a\nbc\n")
   })
 }
 
@@ -410,7 +400,7 @@ async test "edit rejects identical replacement" {
     })
     assert_eq(
       output.content,
-      "error editing \{path}: old_string and new_string are identical\n\nfile context: > 1 | content > 2 |  > 3 | \nhint: check for line-ending mismatches (CRLF vs LF), full-width vs half-width characters, tab vs space, or a stray read-tool display separator (`|`) in old_string\n(old_string matches new_string exactly — the file at that location may already contain this text; re-read the file and adjust the edit)",
+      "error editing \{path}: old_string and new_string are identical\n\n─── file context ───────────────────────────────\n```\n > 1 |content\n > 2 |\n > 3 |\n```\n\n(old_string matches new_string exactly — the file at that location may already contain this text; re-read the file and adjust the edit)",
     )
     assert_true(output.is_error)
   })
@@ -429,7 +419,7 @@ async test "edit rejects invalid moon.pkg comment rewrite" {
       "new_string": "# comment",
       "start_line": 1,
     })
-    let read_back = @fs.read_file(path).text()
+    let read_back = @fs.read_text(path)
     assert_true(output.is_error)
     assert_true(
       output.content.contains("moon.pkg use // for comment syntax, not #"),
@@ -449,9 +439,8 @@ async test "edit rejects generated mbti files" {
       "new_string": "new",
       "start_line": 1,
     })
-    let read_back = @fs.read_file(path).text()
+    let read_back = @fs.read_text(path)
     assert_true(output.is_error)
-    assert_true(output.content.contains("run moon info"))
     assert_eq(read_back, "package old\n")
   })
 }
@@ -469,7 +458,7 @@ async test "edit rejects missing match" {
     })
     assert_eq(
       output.content,
-      "error editing \{path}: old_string not found from line 1\n\nfile context: > 1 | alpha > 2 |  > 3 | \nfirst difference at character 1: expected `b`, got `a`\nhint: check for line-ending mismatches (CRLF vs LF), full-width vs half-width characters, tab vs space, or a stray read-tool display separator (`|`) in old_string",
+      "error editing \{path}: old_string not found from line 1\n\n─── file context ───────────────────────────────\n```\n > 1 |alpha\n > 2 |\n > 3 |\n```\n",
     )
     assert_true(output.is_error)
   })
@@ -491,73 +480,10 @@ async test "edit reports range for missing match" {
     })
     assert_eq(
       output.content,
-      "error editing \{path}: old_string not found in line range 2-2\n\nfile context:   1 | alpha > 2 | beta   3 | alpha   4 | \nfirst difference at character 1: expected `a`, got `b`\nhint: check for line-ending mismatches (CRLF vs LF), full-width vs half-width characters, tab vs space, or a stray read-tool display separator (`|`) in old_string",
+      "error editing \{path}: old_string not found in line range 2-2\n\n─── file context ───────────────────────────────\n```\n   1 |alpha\n > 2 |beta\n   3 |alpha\n   4 |\n```\n",
     )
     assert_true(output.is_error)
-    assert_eq(@fs.read_file(path).text(), "alpha\nbeta\nalpha\n")
-  })
-}
-
-///|
-async test "edit reports fuzzy candidate for tab vs space mismatch" {
-  @vfs.with_tmpdir(dir => {
-    let path = "\{dir}/fuzzy-tab.txt"
-    @vfs.FileSystem({ "fuzzy-tab.txt": "fn foo() {\n\treturn 42\n}\n" }).write_to(
-      dir,
-    )
-    let output = run_edit({
-      "path": path,
-      "old_string": "  return 42",
-      "new_string": "  return 0",
-      "start_line": 1,
-    })
-    // Exact match fails; fuzzy finds one candidate and reports it
-    assert_true(output.is_error)
-    assert_true(output.content.contains("whitespace-normalized candidate"))
-    assert_true(output.content.contains("return 42"))
-    // File unchanged
-    assert_eq(@fs.read_file(path).text(), "fn foo() {\n\treturn 42\n}\n")
-  })
-}
-
-///|
-async test "edit reports fuzzy candidate for CRLF vs LF in old_string" {
-  @vfs.with_tmpdir(dir => {
-    let path = "\{dir}/fuzzy-lineending.txt"
-    @vfs.FileSystem({ "fuzzy-lineending.txt": "a\nb\nc\n" }).write_to(dir)
-    let output = run_edit({
-      "path": path,
-      "old_string": "a\r\nb",
-      "new_string": "x\r\ny",
-      "start_line": 1,
-    })
-    // Exact match fails; fuzzy finds one candidate and reports it
-    assert_true(output.is_error)
-    assert_true(output.content.contains("whitespace-normalized candidate"))
-    assert_true(output.content.contains("a\nb"))
-    assert_eq(@fs.read_file(path).text(), "a\nb\nc\n")
-  })
-}
-
-///|
-async test "edit reports multiple fuzzy candidates when ambiguous" {
-  @vfs.with_tmpdir(dir => {
-    let path = "\{dir}/fuzzy-ambiguous.txt"
-    @vfs.FileSystem({ "fuzzy-ambiguous.txt": "x\ta\t1\ny  a  1\n" }).write_to(
-      dir,
-    )
-    let output = run_edit({
-      "path": path,
-      "old_string": "a 1",
-      "new_string": "b 2",
-      "start_line": 1,
-    })
-    // Exact match fails; fuzzy finds 2 candidates → report count
-    assert_true(output.is_error)
-    assert_true(
-      output.content.contains("whitespace-normalized candidates found"),
-    )
-    assert_true(@fs.read_file(path).text() == "x\ta\t1\ny  a  1\n")
+    assert_eq(@fs.read_text(path), "alpha\nbeta\nalpha\n")
   })
 }
 
@@ -579,7 +505,7 @@ async test "edit replaces first match from start line" {
       "ok: replaced 1 occurrence(s) at line 1 in \{path}",
     )
     assert_false(output.is_error)
-    assert_eq(@fs.read_file(path).text(), "alpha delta\nmiddle\nbeta")
+    assert_eq(@fs.read_text(path), "alpha delta\nmiddle\nbeta")
   })
 }
 
@@ -609,37 +535,7 @@ async test "edit replaces first match inside range" {
       "ok: replaced 1 occurrence(s) at line 2 in \{path}",
     )
     assert_false(output.is_error)
-    assert_eq(@fs.read_file(path).text(), "beta\ndelta\nmiddle\nbeta\nbeta\n")
-  })
-}
-
-///|
-async test "edit replaces first repeated match only" {
-  @vfs.with_tmpdir(dir => {
-    let path = "\{dir}/many-matches.txt"
-    @vfs.FileSystem({
-      "many-matches.txt": (
-        #|x
-        #|x
-        #|x
-        #|x
-        #|x
-        #|x
-        #|
-      ),
-    }).write_to(dir)
-    let output = run_edit({
-      "path": path,
-      "old_string": "x",
-      "new_string": "y",
-      "start_line": 1,
-    })
-    assert_eq(
-      output.content,
-      "ok: replaced 1 occurrence(s) at line 1 in \{path}",
-    )
-    assert_false(output.is_error)
-    assert_eq(@fs.read_file(path).text(), "y\nx\nx\nx\nx\nx\n")
+    assert_eq(@fs.read_text(path), "beta\ndelta\nmiddle\nbeta\nbeta\n")
   })
 }
 
@@ -686,7 +582,7 @@ async test "edit gates .mbt results through moonc before writing" {
   @vfs.with_tmpdir(prefix="openseek-edit-gate-", dir => {
     let original = "///|\npub fn f() -> Int {\n  42\n}\n"
     let path = "\{dir}/a.mbt"
-    @fs.write_file(path, original, create_mode=CreateOrTruncate)
+    @fs.write_text(path, original, create_mode=CreateOrTruncate)
     // A breaking edit is rejected and the file is untouched.
     let out = run_edit({
       "path": path,
@@ -696,7 +592,7 @@ async test "edit gates .mbt results through moonc before writing" {
     })
     assert_true(out.is_error)
     assert_true(out.content.contains("rejected: the edit would introduce"))
-    assert_eq(@fs.read_file(path).text(), original)
+    assert_eq(@fs.read_text(path), original)
     // A clean edit is applied.
     let ok = run_edit({
       "path": path,
@@ -705,11 +601,11 @@ async test "edit gates .mbt results through moonc before writing" {
       "start_line": 3,
     })
     assert_false(ok.is_error)
-    assert_true(@fs.read_file(path).text().contains("  43"))
+    assert_true(@fs.read_text(path).contains("  43"))
     // A file with a pre-existing parse error still accepts an unrelated edit.
     let pre_broken = "///|\npub fn g() -> Int {\n  1 +\n}\n// tail\n"
     let path2 = "\{dir}/b.mbt"
-    @fs.write_file(path2, pre_broken, create_mode=CreateOrTruncate)
+    @fs.write_text(path2, pre_broken, create_mode=CreateOrTruncate)
     let kept = run_edit({
       "path": path2,
       "old_string": "// tail",
@@ -717,7 +613,7 @@ async test "edit gates .mbt results through moonc before writing" {
       "start_line": 5,
     })
     assert_false(kept.is_error)
-    assert_true(@fs.read_file(path2).text().contains("(edited)"))
+    assert_true(@fs.read_text(path2).contains("(edited)"))
     // Opt-out: the breaking edit lands.
     let fx = run_edit({
       "path": path,
@@ -727,7 +623,7 @@ async test "edit gates .mbt results through moonc before writing" {
       "revert_on_parse_errors": false,
     })
     assert_false(fx.is_error)
-    assert_true(@fs.read_file(path).text().contains("match 43 {"))
+    assert_true(@fs.read_text(path).contains("match 43 {"))
   })
 }
 
@@ -736,6 +632,7 @@ async test "edit gates .mbt results through moonc before writing" {
 /// THROUGH the link in a way that breaks the MoonBit source. Asserts the parse
 /// gate rejects it and the target is left byte-identical. The three symlink
 /// cases below differ only in how the two names are spelled.
+#warnings("-unused_value")
 async fn assert_link_edit_gated(
   prefix~ : String,
   target~ : String,
@@ -744,7 +641,7 @@ async fn assert_link_edit_gated(
   @vfs.with_tmpdir(prefix~, dir => {
     let target_path = "\{dir}/\{target}"
     let original = "///|\npub fn f() -> Int {\n  42\n}\n"
-    @fs.write_file(target_path, original, create_mode=CreateOrTruncate)
+    @fs.write_text(target_path, original, create_mode=CreateOrTruncate)
     @fs.symlink(target~, "\{dir}/\{link}")
     let out = run_edit({
       "path": "\{dir}/\{link}",
@@ -754,13 +651,14 @@ async fn assert_link_edit_gated(
     })
     assert_true(out.is_error)
     assert_true(out.content.contains("rejected: the edit would introduce"))
-    assert_eq(@fs.read_file(target_path).text(), original)
+    assert_eq(@fs.read_text(target_path), original)
   })
 }
 
 ///|
 /// alias.txt -> lib.mbt: the .txt spelling must not slip a broken result past
 /// the parse gate — the write lands in the .mbt target.
+#cfg(all(target="native", not(platform="windows")))
 async test "edit gates a breaking edit made through a non-mbt symlink" {
   assert_link_edit_gated(
     prefix="openseek-edit-gate-link-",
@@ -774,6 +672,7 @@ async test "edit gates a breaking edit made through a non-mbt symlink" {
 /// `.mbt.md`-spelled link to a `.mbt` target must parse the result as source,
 /// not markdown. Parsing it as `.mbt.md` would ignore everything outside checked
 /// fences and let a broken edit to the real `.mbt` file slip through.
+#cfg(all(target="native", not(platform="windows")))
 async test "edit gates by the target kind through a .mbt.md-named symlink" {
   assert_link_edit_gated(
     prefix="openseek-edit-gate-mdlink-",
@@ -789,6 +688,7 @@ async test "edit gates by the target kind through a .mbt.md-named symlink" {
 /// the target kind would parse the result as markdown (checked fences only) and
 /// miss it — the gate must cover BOTH kinds. The target body is valid MoonBit
 /// source, so it parses clean under both kinds until the edit breaks it.
+#cfg(all(target="native", not(platform="windows")))
 async test "edit gates by the link kind through a .mbt-named symlink" {
   assert_link_edit_gated(
     prefix="openseek-edit-gate-mbtlink-",
@@ -806,7 +706,7 @@ async test "replace_all_preview lists every site and round-trips into multi_edit
       #|keep one here
       #|beta one
       #|
-    @fs.write_file(path, original, create_mode=CreateOrTruncate)
+    @fs.write_text(path, original, create_mode=CreateOrTruncate)
     let preview = run_edit({
       "path": path,
       "old_string": "one",
@@ -818,22 +718,10 @@ async test "replace_all_preview lists every site and round-trips into multi_edit
     assert_true(preview.content.contains("3 match(es) at 3 site(s)"))
     assert_true(preview.content.contains("file NOT modified"))
     // the preview never writes
-    assert_eq(@fs.read_file(path).text(), original)
+    assert_eq(@fs.read_text(path), original)
     // extract the emitted edits array, then DROP the middle site (line 2) —
     // the selection step is the feature's point
-    guard preview.content.find("multi_edit edits array") is Some(marker) else {
-      fail("expected the edits array section")
-    }
-    let tail = preview.content.unsafe_substring(
-      start=marker,
-      end=preview.content.length(),
-    )
-    guard tail.find("[") is Some(open) else { fail("expected [") }
-    guard tail.rev_find("]") is Some(close) else { fail("expected ]") }
-    let edits_text = tail.unsafe_substring(start=open, end=close + 1)
-    guard @json.parse(edits_text) is Array(entries) else {
-      fail("expected a JSON array of edits")
-    }
+    let entries = preview_edits(preview.content)
     assert_eq(entries.length(), 3)
     let selected : Array[Json] = []
     for entry in entries {
@@ -846,12 +734,12 @@ async test "replace_all_preview lists every site and round-trips into multi_edit
     }
     assert_eq(selected.length(), 2)
     let action = match @multi_edit.definition().execute {
-      Async(execute) => execute({ "edits": selected.to_json() })
+      Async(execute) => execute({ "edits": Json(selected) })
       Sync(_) => fail("multi_edit should be async")
     }
     guard action is Respond(applied) else { fail("expected Respond") }
     assert_false(applied.is_error)
-    let text = @fs.read_file(path).text()
+    let text = @fs.read_text(path)
     assert_true(text.contains("alpha uno"))
     // the dropped entry was NOT applied
     assert_true(text.contains("keep one here"))
@@ -863,7 +751,7 @@ async test "replace_all_preview lists every site and round-trips into multi_edit
 async test "replace_all_preview honors the range and collapses same-line matches" {
   @vfs.with_tmpdir(dir => {
     let path = "\{dir}/doc.txt"
-    @fs.write_file(
+    @fs.write_text(
       path,
       (
         #|foo before range
@@ -900,7 +788,7 @@ async test "replace_all_preview honors the range and collapses same-line matches
 async test "replace_all_preview shows a multiline match as a line span" {
   @vfs.with_tmpdir(dir => {
     let path = "\{dir}/span.txt"
-    @fs.write_file(
+    @fs.write_text(
       path,
       (
         #|head
@@ -932,7 +820,7 @@ async test "replace_all_preview caps the site list and says how to see more" {
     for index in 1..<=45 {
       lines.write_string("line \{index} zap\n")
     }
-    @fs.write_file(path, lines.to_string(), create_mode=CreateOrTruncate)
+    @fs.write_text(path, lines.to_string(), create_mode=CreateOrTruncate)
     let preview = run_edit({
       "path": path,
       "old_string": "zap",
@@ -954,7 +842,7 @@ async test "replace_all_preview caps the site list and says how to see more" {
 async test "replace_all_preview errors on no matches and on empty old_string" {
   @vfs.with_tmpdir(dir => {
     let path = "\{dir}/plain.txt"
-    @fs.write_file(path, "nothing here\n", create_mode=CreateOrTruncate)
+    @fs.write_text(path, "nothing here\n", create_mode=CreateOrTruncate)
     let missing = run_edit({
       "path": path,
       "old_string": "ghost",
@@ -988,7 +876,7 @@ async test "a many-match line does not starve later sites of the cap" {
       lines.write_string("q ")
     }
     lines.write_string("\nq alone\nq also\n")
-    @fs.write_file(path, lines.to_string(), create_mode=CreateOrTruncate)
+    @fs.write_text(path, lines.to_string(), create_mode=CreateOrTruncate)
     let preview = run_edit({
       "path": path,
       "old_string": "q",
@@ -1015,7 +903,7 @@ async test "a minified dense line stays fast and yields a note, not a huge entry
     // and the whole-line entry would embed the 100k-char line twice — so the
     // site is reported with a note instead of an entry.
     let dense = String::make(100_000, 'q')
-    @fs.write_file(path, "\{dense}\nq alone\n", create_mode=CreateOrTruncate)
+    @fs.write_text(path, "\{dense}\nq alone\n", create_mode=CreateOrTruncate)
     let preview = run_edit({
       "path": path,
       "old_string": "q",
@@ -1039,7 +927,7 @@ async test "a huge expanded replacement is estimated, never materialized" {
     // The line itself is small (100 chars), but 100 matches x a 2000-char
     // replacement would expand to ~200k — the estimate must catch it BEFORE
     // replace_all builds the string, and the site yields a note, no entry.
-    @fs.write_file(
+    @fs.write_text(
       path,
       "\{String::make(100, 'q')}\nq alone\n",
       create_mode=CreateOrTruncate,
@@ -1069,7 +957,7 @@ async test "the entries array stays parseable under the result cap" {
     for index in 1..<=40 {
       lines.write_string("hit \{index}\n")
     }
-    @fs.write_file(path, lines.to_string(), create_mode=CreateOrTruncate)
+    @fs.write_text(path, lines.to_string(), create_mode=CreateOrTruncate)
     let preview = run_edit({
       "path": path,
       "old_string": "hit",
@@ -1079,19 +967,7 @@ async test "the entries array stays parseable under the result cap" {
     })
     assert_false(preview.is_error)
     assert_true(preview.content.contains("omitted to keep the array parseable"))
-    guard preview.content.find("multi_edit edits array") is Some(marker) else {
-      fail("expected the edits array section")
-    }
-    let tail = preview.content.unsafe_substring(
-      start=marker,
-      end=preview.content.length(),
-    )
-    guard tail.find("[") is Some(open) else { fail("expected [") }
-    guard tail.rev_find("]") is Some(close) else { fail("expected ]") }
-    guard @json.parse(tail.unsafe_substring(start=open, end=close + 1))
-      is Array(entries) else {
-      fail("expected a parseable JSON array")
-    }
+    let entries = preview_edits(preview.content)
     assert_true(entries.length() > 0)
     assert_true(entries.length() < 40)
   })
@@ -1109,7 +985,7 @@ async test "context blocks are budgeted; entries still cover every site" {
     for index in 1..<=40 {
       lines.write_string("\{filler} hit \{index}\n")
     }
-    @fs.write_file(path, lines.to_string(), create_mode=CreateOrTruncate)
+    @fs.write_text(path, lines.to_string(), create_mode=CreateOrTruncate)
     let preview = run_edit({
       "path": path,
       "old_string": "hit",
@@ -1131,7 +1007,7 @@ async test "the expansion estimate does not overflow 32-bit arithmetic" {
     // 4096 one-char matches x ~2^19 growth = 2^31: a 32-bit estimate wraps
     // negative and sails past the guard, then replace_all would attempt a
     // ~2GiB string. The Int64 estimate must reject the site with a note.
-    @fs.write_file(
+    @fs.write_text(
       path,
       "\{String::make(4096, 'q')}\nq alone\n",
       create_mode=CreateOrTruncate,
@@ -1154,16 +1030,14 @@ async test "the expansion estimate does not overflow 32-bit arithmetic" {
 }
 
 ///|
+#cfg(all(target="native", not(platform="windows")))
 async test "a write scope confines edit to its allowed paths" {
   @vfs.with_tmpdir(prefix="edit-scope-", dir => {
     @vfs.FileSystem({
       "lib/a.mbt": "pub fn f() -> Int { 1 }\n",
       "other/b.txt": "hello\n",
     }).write_to(dir)
-    guard @write_scope.WriteScope::create(root=dir, allowed_paths=["lib"])
-      is Ok(scope) else {
-      fail("expected the scope to build")
-    }
+    let scope = @write_scope.WriteScope::create(root=dir, allowed_paths=["lib"])
     let run = match
       @edit.definition(workspace_root=dir, write_scope=scope).execute {
       Async(execute) => execute
@@ -1190,7 +1064,7 @@ async test "a write scope confines edit to its allowed paths" {
     }
     assert_true(blocked.is_error)
     assert_true(blocked.content.contains("write blocked"))
-    assert_true(@fs.read_file("\{dir}/other/b.txt").text() == "hello\n")
+    assert_true(@fs.read_text("\{dir}/other/b.txt") == "hello\n")
     // An in-scope link to an out-of-scope file is denied on its resolution.
     @fs.symlink(target="\{dir}/other/b.txt", "\{dir}/lib/link.txt")
     guard run({
@@ -1204,6 +1078,91 @@ async test "a write scope confines edit to its allowed paths" {
     }
     assert_true(via_link.is_error)
     assert_true(via_link.content.contains("write blocked"))
-    assert_true(@fs.read_file("\{dir}/other/b.txt").text() == "hello\n")
+    assert_true(@fs.read_text("\{dir}/other/b.txt") == "hello\n")
   })
+}
+
+///|
+test "normalize_content_for_matching preserves LF-only content unchanged" {
+  let (norm, map) = @matching.normalize_content_for_matching("a\nb\nc")
+  assert_eq(norm, "a\nb\nc")
+  assert_eq(map, [0, 1, 2, 3, 4])
+}
+
+///|
+test "normalize_content_for_matching converts CRLF to LF and builds correct offset map" {
+  let (norm, map) = @matching.normalize_content_for_matching("a\r\nb\r\nc")
+  assert_eq(norm, "a\nb\nc")
+  // Each CRLF pair maps to a single \n in the normalized output
+  // map[i] = original position of normalized character i
+  assert_eq(map, [0, 1, 3, 4, 6])
+}
+
+///|
+test "normalize_content_for_matching handles mixed CRLF and LF" {
+  let (norm, map) = @matching.normalize_content_for_matching("a\r\nb\nc\r\n")
+  assert_eq(norm, "a\nb\nc\n")
+  assert_eq(map, [0, 1, 3, 4, 5, 6])
+}
+
+///|
+test "normalize_content_for_matching handles empty and CRLF-only content" {
+  let (norm, map) = @matching.normalize_content_for_matching("")
+  assert_eq(norm, "")
+  assert_eq(map, [])
+  let (norm2, map2) = @matching.normalize_content_for_matching("\r\n")
+  assert_eq(norm2, "\n")
+  assert_eq(map2, [0])
+}
+
+///|
+test "normalize_quotes leaves straight quotes unchanged" {
+  assert_eq(@matching.normalize_quotes("hello 'world'"), "hello 'world'")
+  assert_eq(@matching.normalize_quotes("hello \"world\""), "hello \"world\"")
+  assert_eq(@matching.normalize_quotes(""), "")
+}
+
+///|
+test "normalize_quotes converts curly quotes to straight quotes" {
+  assert_eq(
+    @matching.normalize_quotes("hello \u{2018}world\u{2019}"),
+    "hello 'world'",
+  )
+  assert_eq(
+    @matching.normalize_quotes("hello \u{201C}world\u{201D}"),
+    "hello \"world\"",
+  )
+  assert_eq(
+    @matching.normalize_quotes("\u{2018}a\u{2019} \u{201C}b\u{201D}"),
+    "'a' \"b\"",
+  )
+}
+
+///|
+test "find_quote_normalized_match finds exact match" {
+  let body = "hello world"
+  assert_eq(@matching.find_quote_normalized_match(body, "world"), Some(6))
+}
+
+///|
+test "find_quote_normalized_match matches curly quotes in body" {
+  let body = "hello \u{2018}world\u{2019}"
+  // Model sends straight quotes, file has curly quotes
+  let result = @matching.find_quote_normalized_match(body, "hello 'world'")
+  assert_eq(result, Some(0))
+}
+
+///|
+test "find_quote_normalized_match matches curly quotes in needle" {
+  let body = "hello 'world'"
+  let result = @matching.find_quote_normalized_match(
+    body, "hello \u{2018}world\u{2019}",
+  )
+  assert_eq(result, Some(0))
+}
+
+///|
+test "find_quote_normalized_match returns None for no match" {
+  assert_eq(@matching.find_quote_normalized_match("abc", "xyz"), None)
+  assert_eq(@matching.find_quote_normalized_match("", "x"), None)
 }

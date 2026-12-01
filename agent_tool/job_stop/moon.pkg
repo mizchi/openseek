@@ -1,12 +1,15 @@
 import {
-  "bobzhang/openseek/agent_tool",
-  "bobzhang/openseek/agent_tool/bgjobs",
-  "moonbitlang/core/json",
+  "moonbitlang/openseek/agent_tool",
+  "moonbitlang/openseek/agent_tool/bgjobs",
 }
 
 import {
-  "bobzhang/openseek/agent_runtime",
-  "moonbitlang/async",
+  "moonbitlang/openseek/agent_runtime",
+  "moonbitlang/core/async",
 } for "test"
 
 supported_targets = "+wasm+native"
+
+options(
+  "allow-experimental-packages": [ "moonbitlang/core/async" ],
+)

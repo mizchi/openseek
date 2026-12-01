@@ -1,7 +1,7 @@
 ///|
 /// Mock-endpoint harness for the CHILD-side worker execution (`run_child`
-/// runs the worker's turn in this process, exactly as `openseek subrun
-/// worker` will in a child process). The parent-side spawn/reap path is
+/// runs the worker's turn in this process, exactly as `openseek run --kind
+/// worker` does in a child process). The parent-side spawn/reap path is
 /// covered by the runner's own tests with scripted children.
 async fn bind_test_server(skip_message : String) -> @http.Server? {
   let server = @http.Server(@socket.Addr::parse("127.0.0.1:0")) catch {
@@ -16,7 +16,7 @@ async fn bind_test_server(skip_message : String) -> @http.Server? {
 
 ///|
 async fn worker_test_server(
-  group : @async.TaskGroup[Unit],
+  group : @async.TaskGroup,
   handle : (Json) -> String raise,
 ) -> String? {
   guard bind_test_server("local TCP bind unavailable; skipping worker test")
@@ -25,23 +25,27 @@ async fn worker_test_server(
   }
   group.spawn_bg(no_wait=true, allow_failure=true) <| () => {
     server.run_forever(
-      (request, body, conn) => {
+      (request, conn) => {
         assert_eq(request.path, "/chat/completions")
-        let payload = handle(@json.parse(body.read_all().text()))
+        let payload = handle(@json.parse(conn.text.read_all()))
         conn.send_response(200, "OK", extra_headers={
           "Content-Type": "text/event-stream",
         })
-        conn.write("data: \{payload}\n\n")
-        conn.write("data: [DONE]\n\n")
+        conn.text.write("data: \{payload}\n\n")
+        conn.text.write("data: [DONE]\n\n")
       },
       max_connections=8,
     )
   }
-  Some("http://127.0.0.1:\{server.addr.port()}/chat/completions")
+  Some("http://127.0.0.1:\{server.local_addr().port}/chat/completions")
 }
 
 ///|
-fn sse_tool_call(name : String, arguments : Json, total_tokens : Int) -> String {
+fn sse_tool_call(
+  name : String,
+  arguments : Json,
+  total_tokens : Int32,
+) -> String {
   (
     {
       "choices": [
@@ -89,6 +93,7 @@ async fn with_worker_fixture(body : async (Json) -> Unit) -> Unit {
     @fs.mkdir("\{root}/gitadmin")
     let input : Json = {
       "task": "Fix the placeholder in lib/a.txt.",
+      "mode": "worktree",
       "worker_root": "\{root}/w",
       "worker_admin_dir": "\{root}/gitadmin",
       "deny_roots": [root],
@@ -134,11 +139,14 @@ async test "run_child runs a confined worker to a captured report" {
         fail("expected a captured report")
       }
       assert_eq(report.status, "done")
+      assert_true(
+        ToJson::to_json(report) is { "post_edit_check_timeouts": 0, .. },
+      )
       // The in-scope edit really landed.
       guard input is { "worker_root": String(worker_root), .. } else {
         fail("fixture input")
       }
-      assert_eq(@fs.read_file("\{worker_root}/lib/a.txt").text(), "fixed\n")
+      assert_eq(@fs.read_text("\{worker_root}/lib/a.txt"), "fixed\n")
     }
   })
 }
@@ -198,7 +206,7 @@ async test "run_child wires the write scope into the file tools" {
       guard input is { "worker_root": String(worker_root), .. } else {
         fail("fixture input")
       }
-      assert_eq(@fs.read_file("\{worker_root}/outside.txt").text(), "keep\n")
+      assert_eq(@fs.read_text("\{worker_root}/outside.txt"), "keep\n")
     }
   })
 }
@@ -220,15 +228,7 @@ async test "run_child refuses malformed input without a model call" {
 
 ///|
 test "worker input parse validates every field" {
-  let good : Json = {
-    "task": "t",
-    "worker_root": "/w",
-    "worker_admin_dir": "/g/a",
-    "deny_roots": ["/g"],
-    "allowed_paths": ["lib"],
-    "base_oid": "abc",
-  }
-  guard @agent_worker.WorkerInput::parse(good) is Ok(parsed) else {
+  guard @agent_worker.WorkerInput::parse(variant()) is Ok(parsed) else {
     fail("expected a valid input")
   }
   assert_eq(parsed.allowed_paths, ["lib"])
@@ -241,6 +241,39 @@ test "worker input parse validates every field" {
         variant(deny_roots=[]),
         variant(allowed_paths=[]),
         variant(base_oid=""),
+        // No mode: neither a worktree's nor a directory's scope is assumed.
+        { "task": "t", "worker_root": "/w", "deny_roots": ["/g"] },
+      ] : Array[Json]) {
+    guard @agent_worker.WorkerInput::parse(bad) is Err(_) else {
+      fail("expected a rejection for \{bad.stringify()}")
+    }
+  }
+}
+
+///|
+/// A worker that works in place is given its directory and what is denied,
+/// and nothing a worktree has: the whole directory is its to change.
+test "a directory worker's input needs no worktree geometry" {
+  let input : Json = {
+    "task": "t",
+    "mode": "directory",
+    "worker_root": "/work/a",
+    "deny_roots": ["/work"],
+  }
+  guard @agent_worker.WorkerInput::parse(input) is Ok(parsed) else {
+    fail("expected a valid directory input")
+  }
+  assert_eq(parsed.allowed_paths, [])
+  for
+    bad in (
+      [
+        { "task": "t", "mode": "directory", "worker_root": "/work/a" },
+        {
+          "task": "t",
+          "mode": "directory",
+          "worker_root": "a",
+          "deny_roots": ["/work"],
+        },
       ] : Array[Json]) {
     guard @agent_worker.WorkerInput::parse(bad) is Err(_) else {
       fail("expected a rejection for \{bad.stringify()}")
@@ -250,14 +283,15 @@ test "worker input parse validates every field" {
 
 ///|
 fn variant(
-  task? : String = "t",
-  worker_root? : String = "/w",
-  deny_roots? : Array[Json] = ["/g"],
-  allowed_paths? : Array[Json] = ["lib"],
-  base_oid? : String = "abc",
+  task~ : String = "t",
+  worker_root~ : String = "/w",
+  deny_roots~ : Array[Json] = ["/g"],
+  allowed_paths~ : Array[Json] = ["lib"],
+  base_oid~ : String = "abc",
 ) -> Json {
   {
     "task": task,
+    "mode": "worktree",
     "worker_root": worker_root,
     "worker_admin_dir": "/g/a",
     "deny_roots": deny_roots,

@@ -1,5 +1,6 @@
 ///|
 /// Log threshold and entry severity. `Off` disables emission.
+#derive(Eq, Debug)
 pub(all) enum LogLevel {
   Off
   Trace
@@ -7,22 +8,23 @@ pub(all) enum LogLevel {
   Info
   Warning
   Error
-} derive(Eq, Debug)
+}
 
 ///|
 /// Structured log event emitted by app and viewer services.
+#derive(Eq, Debug)
 pub(all) struct LogEntry {
   level : LogLevel
   category : String
   message : String
   details : Array[(String, String)]
-} derive(Eq, Debug)
+}
 
 ///|
 /// In-memory logger used by tests and harness-facing diagnostics.
 struct MemoryLogger {
   entries : Array[LogEntry]
-  flush_count : Ref[Int]
+  flush_count : Ref[Int32]
 }
 
 ///|
@@ -57,8 +59,8 @@ struct LogHandle {
 ///|
 /// Creates a log service with an optional threshold and sink.
 fn LogService::new_impl(
-  level? : LogLevel = Info,
-  logger? : &Logger = NullLogger(),
+  level~ : LogLevel = Info,
+  logger~ : &Logger = NullLogger(),
 ) -> LogService {
   { level, logger, }
 }
@@ -66,8 +68,8 @@ fn LogService::new_impl(
 ///|
 /// Creates a thresholded logging service.
 pub fn LogService::LogService(
-  level? : LogLevel = Info,
-  logger? : &Logger = NullLogger(),
+  level~ : LogLevel = Info,
+  logger~ : &Logger = NullLogger(),
 ) -> LogService {
   LogService::new_impl(level~, logger~)
 }
@@ -93,7 +95,7 @@ pub fn LogHandle::warn(
   self : LogHandle,
   category : String,
   message : String,
-  details? : Array[(String, String)] = [],
+  details~ : Array[(String, String)] = [],
 ) -> Unit {
   (self.warn_callback)(category, message, details)
 }
@@ -104,7 +106,7 @@ pub fn LogService::warn(
   self : LogService,
   category : String,
   message : String,
-  details? : Array[(String, String)] = [],
+  details~ : Array[(String, String)] = [],
 ) -> Unit {
   self.log({ level: Warning, category, message, details, })
 }
@@ -115,7 +117,7 @@ fn LogHandle::error_impl(
   self : LogHandle,
   category : String,
   message : String,
-  details? : Array[(String, String)] = [],
+  details~ : Array[(String, String)] = [],
 ) -> Unit {
   (self.error_callback)(category, message, details)
 }
@@ -126,7 +128,7 @@ pub fn LogHandle::error(
   self : LogHandle,
   category : String,
   message : String,
-  details? : Array[(String, String)] = [],
+  details~ : Array[(String, String)] = [],
 ) -> Unit {
   self.error_impl(category, message, details~)
 }
@@ -137,7 +139,7 @@ fn LogService::error_impl(
   self : LogService,
   category : String,
   message : String,
-  details? : Array[(String, String)] = [],
+  details~ : Array[(String, String)] = [],
 ) -> Unit {
   self.log({ level: Error, category, message, details, })
 }
@@ -148,7 +150,7 @@ pub fn LogService::error(
   self : LogService,
   category : String,
   message : String,
-  details? : Array[(String, String)] = [],
+  details~ : Array[(String, String)] = [],
 ) -> Unit {
   self.error_impl(category, message, details~)
 }
@@ -204,7 +206,7 @@ fn should_log(configured : LogLevel, entry : LogLevel) -> Bool {
 }
 
 ///|
-fn level_rank(level : LogLevel) -> Int {
+fn level_rank(level : LogLevel) -> Int32 {
   match level {
     Off => 99
     Trace => 0

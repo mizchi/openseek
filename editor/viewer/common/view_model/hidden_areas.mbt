@@ -227,8 +227,8 @@ fn ViewModel::capture_stable_viewport(self : ViewModel) -> StableViewport {
 pub fn ViewModel::set_hidden_areas(
   self : ViewModel,
   ranges : Array[@base_common.Range],
-  source? : String = "",
-  force_update? : Bool = false,
+  source~ : String = "",
+  force_update~ : Bool = false,
   with_event_batch? : (() -> Bool) -> Bool,
   on_line_mapping_changed? : (() -> Unit) -> Unit,
 ) -> Bool {
@@ -263,9 +263,7 @@ pub fn ViewModel::set_hidden_areas(
     let first_model_line_is_hidden = match
       stable_viewport.viewport_start_model_position {
       Some(position) =>
-        merged_ranges
-        .iter()
-        .any(range => {
+        merged_ranges.any(range => {
           range.start_line_number <= position.line_number &&
           position.line_number <= range.end_line_number
         })

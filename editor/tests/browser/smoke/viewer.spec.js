@@ -132,8 +132,13 @@ test('opens MoonBit models as a top-level outline without enforcing later folds'
   expect((await functionLine.innerText()).replaceAll('\u00a0', ' ').trim()).toBe(
     'pub fn startup_event() -> StartupEvent {',
   );
-  // The struct remains an ordinary fold with Monaco's trailing ellipsis.
-  await expect(editor.locator('.inline-folded')).toHaveCount(1);
+  // A brace-bodied struct folds like a function: its header completes the
+  // hidden body inline as `{ … }` instead of Monaco's trailing ellipsis.
+  const structLine = editor.locator('.view-line', {
+    hasText: 'pub struct StartupEvent',
+  });
+  await expect(structLine.locator('.inline-folded-body')).toHaveCount(1);
+  await expect(editor.locator('.inline-folded')).toHaveCount(0);
 
   // The policy is initial, not enforced: an ordinary chevron click leaves the
   // selected top-level declaration expanded for the rest of this model.
@@ -265,7 +270,62 @@ test('renders MoonBit documentation comments through the real workbench', async 
   );
 });
 
-test('renders undocumented MoonBit item anchors as quiet spacing', async ({
+test('blends documentation into the editor across themes and folding states', async ({ page }, testInfo) => {
+  await page.goto('/');
+  await openWorkspaceFile(page, 'src/documentation.mbt');
+  const comments = page.locator('.moonbit-viewer-markdown-comment');
+  await expect(comments).toHaveCount(3);
+  const multiline = comments.nth(0);
+  const single = comments.nth(1);
+  const separator = comments.nth(2);
+  const preview = multiline.locator('.moonbit-viewer-markdown-comment-preview > p');
+  const full = multiline.locator('.moonbit-viewer-markdown-comment-full > p').first();
+  const singleText = single.locator('.moonbit-viewer-markdown-comment-full > p');
+  await expect(preview).toBeVisible();
+  await expect(singleText).toBeVisible();
+  // A foldable block reserves extra trailing space for its toggle; its item
+  // divider still ends where every other divider does.
+  const dividerRight = async (block) => {
+    const box = await block
+      .locator('.moonbit-viewer-markdown-comment-body:visible > hr:first-child')
+      .boundingBox();
+    expect(box).not.toBeNull();
+    return box.x + box.width;
+  };
+  expect(Math.abs((await dividerRight(multiline)) - (await dividerRight(single))))
+    .toBeLessThanOrEqual(1);
+  for (const theme of ['dark', 'light']) {
+    if (theme === 'light') {
+      await page.getByRole('button', { name: 'Toggle color theme' }).click();
+    }
+    await expect(page.locator('.editor-shell')).toHaveAttribute('data-theme', theme);
+    const background = await page.locator('.overflow-guard').evaluate(
+      (node) => getComputedStyle(node).backgroundColor,
+    );
+    const foreground = await singleText.evaluate(
+      (node) => getComputedStyle(node).color,
+    );
+    const screenshot = testInfo.outputPath(`documentation-${theme}.png`);
+    await page.screenshot({ path: screenshot });
+    await testInfo.attach(`documentation-${theme}`, {
+      path: screenshot,
+      contentType: 'image/png',
+    });
+    await expect(single).toHaveCSS('background-color', background);
+    await expect(multiline).toHaveCSS('background-color', background);
+    await expect(preview).toHaveCSS('color', foreground);
+    await multiline.getByRole('button', { name: 'Expand API documentation' }).click();
+    await expect(full).toBeVisible();
+    await expect(full).toHaveCSS('color', foreground);
+    await expect(multiline).toHaveCSS('background-color', background);
+    await multiline.getByRole('button', { name: 'Collapse API documentation' }).click();
+    await expect(preview).toHaveCSS('color', foreground);
+    await expect(multiline).toHaveCSS('background-color', background);
+    await expect(separator).toHaveCSS('background-color', background);
+  }
+});
+
+test('renders undocumented MoonBit item anchors as compact dividers', async ({
   page,
 }) => {
   await page.goto('/');
@@ -275,12 +335,13 @@ test('renders undocumented MoonBit item anchors as quiet spacing', async ({
     '.moonbit-viewer-markdown-comment[data-start-line="1"][data-end-line="2"]',
   );
   const second = page.locator(
-    '.moonbit-viewer-markdown-comment[data-start-line="6"][data-end-line="7"]',
+    // The blank line above the marker belongs to the block.
+    '.moonbit-viewer-markdown-comment[data-start-line="5"][data-end-line="7"]',
   );
   await expect(first.locator('hr')).toBeVisible();
   await expect(second.locator('hr')).toBeVisible();
-  await expect(first.locator('hr')).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
-  await expect(second.locator('hr')).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+  await expect(first.locator('hr')).not.toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
+  await expect(second.locator('hr')).not.toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
   await expect(first).toHaveAttribute('data-documentation-foldable', 'false');
   await expect(second).toHaveAttribute('data-documentation-foldable', 'false');
   await expect(first.locator('.moonbit-viewer-markdown-comment-toggle')).toBeHidden();
@@ -309,7 +370,9 @@ test('renders undocumented MoonBit item anchors as quiet spacing', async ({
   const firstCodeLineBox = await page
     .locator('.view-line[data-line="2"]')
     .boundingBox();
-  expect(firstBox?.height).toBe(firstCodeLineBox?.height);
+  // The divider is shorter than the source line and blank line it replaces.
+  expect(firstBox?.height).toBeGreaterThan(0);
+  expect(firstBox?.height).toBeLessThan(firstCodeLineBox?.height);
   await expect(page.locator('.view-lines')).not.toContainText('///|');
   expect(await page.evaluate(() => globalThis.__readonlyEditorSource)).toContain(
     '///|\npub struct StartupEvent',

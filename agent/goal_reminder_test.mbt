@@ -5,9 +5,9 @@
 /// happen in the test after the run, so a client retry shows up as a hard
 /// request-count mismatch instead of silently shifting the cadence.
 async fn goal_test_server(
-  group : @async.TaskGroup[Unit],
+  group : @async.TaskGroup,
   bodies : Array[String],
-  probe_calls~ : Int,
+  probe_calls~ : Int32,
 ) -> String? {
   serve_chat_completions(
     group,
@@ -19,15 +19,15 @@ async fn goal_test_server(
         "Content-Type": "text/event-stream",
       })
       if bodies.length() <= probe_calls {
-        conn.write(
+        conn.text.write(
           "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_\{bodies.length()}\",\"function\":{\"name\":\"probe\",\"arguments\":\"{}\"}}]}}]}\n\n",
         )
       } else {
-        conn.write(
+        conn.text.write(
           "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n",
         )
       }
-      conn.write("data: [DONE]\n\n")
+      conn.text.write("data: [DONE]\n\n")
     },
   )
 }
@@ -36,7 +36,7 @@ async fn goal_test_server(
 /// A no-op probe tool answering `result`: the filler call scripted turns use
 /// to keep a batch or a turn alive.
 fn probe_definition(
-  result? : String = "probe-result",
+  result~ : String = "probe-result",
 ) -> @agent_tool.AgentToolDefinition {
   AgentToolDefinition(
     name="probe",
@@ -57,7 +57,7 @@ fn goal_set_marker(text : String) -> @agent_session.SessionItem {
 }
 
 ///|
-fn count_reminders(body : String) -> Int {
+fn count_reminders(body : String) -> Int32 {
   body.split("[goal reminder]").count() - 1
 }
 
@@ -73,7 +73,7 @@ async test "a standing goal from a prior turn is re-surfaced at turn start" {
         system_prompt="system",
       )
       .append(goal_set_marker("GOAL-MARKER port the decoder"))
-      .append(User(UserMessage("earlier task")))
+      .append(User(UserMessage(Content([Text("earlier task")]))))
       .append(Terminal(Finished("earlier answer")))
     let result = @agent.run_turn_in_scope(
       runtime=AgentRuntime(),
@@ -81,7 +81,7 @@ async test "a standing goal from a prior turn is re-surfaced at turn start" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="next chunk",
+      content=Content([Text("next chunk")]),
       append_item=(session, item) => session.append(item),
       max_steps=3,
       api_url=url,
@@ -93,9 +93,10 @@ async test "a standing goal from a prior turn is re-surfaced at turn start" {
     assert_true(bodies[0].contains("GOAL-MARKER port the decoder"))
     assert_true(bodies[1].contains(@agent_session.GoalCheckPrefix))
     // Durable exactly once, after the task.
+    let prefix = @agent_session.GoalReminderPrefix
     let reminders = [
       for event in result.events() if event.item() is Runtime(notice) &&
-      notice.content().has_prefix(@agent_session.GoalReminderPrefix) => notice
+      notice.content().has_prefix(prefix) => notice
     ]
     assert_eq(reminders.length(), 1)
   }
@@ -115,7 +116,7 @@ async test "a freshly set goal is not double-announced" {
         SessionId("goal-fresh-set"),
         system_prompt="system",
       )
-      .append(User(UserMessage("earlier task")))
+      .append(User(UserMessage(Content([Text("earlier task")]))))
       .append(Terminal(Finished("earlier answer")))
       .append(goal_set_marker("GOAL-MARKER fresh objective"))
     let _ = @agent.run_turn_in_scope(
@@ -124,7 +125,7 @@ async test "a freshly set goal is not double-announced" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="get started",
+      content=Content([Text("get started")]),
       append_item=(session, item) => session.append(item),
       max_steps=3,
       api_url=url,
@@ -158,7 +159,7 @@ async test "a long turn is reminded exactly once, at the start" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="keep going",
+      content=Content([Text("keep going")]),
       append_item=(session, item) => session.append(item),
       max_steps=40,
       api_url=url,
@@ -199,7 +200,7 @@ async test "a goal steered in mid-turn is announced once, not reminded" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="start",
+      content=Content([Text("start")]),
       append_item=(session, item) => session.append(item),
       max_steps=4,
       api_url=url,
@@ -238,7 +239,7 @@ async test "a cleared goal produces no reminders" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="just answer",
+      content=Content([Text("just answer")]),
       append_item=(session, item) => session.append(item),
       max_steps=2,
       api_url=url,

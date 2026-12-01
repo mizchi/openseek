@@ -2,14 +2,14 @@
 priv struct MermaidDiagram {
   wrapper : @rdom.Element
   source : String
-  mut epoch : Int
+  mut epoch : Int32
 }
 
 ///|
 priv struct MermaidRenderRequest {
   lifetime : MarkdownDomLifetime
   diagram : MermaidDiagram
-  epoch : Int
+  epoch : Int32
   theme : String
   loader : MermaidModuleLoader
 }
@@ -23,7 +23,7 @@ priv struct MermaidRuntime {
   mut module_api : MermaidApi?
   mut running : Bool
   mut id_nonce : String
-  mut next_diagram_id : Int
+  mut next_diagram_id : Int32
 }
 
 ///|
@@ -37,7 +37,16 @@ let mermaid_runtime : MermaidRuntime = get_or_create_shared_mermaid_runtime(() =
 })
 
 ///|
-let mermaid_module_path = "mermaid/mermaid.esm.min.mjs"
+/// Resolved against the document base unless the host sets a root-absolute or
+/// absolute URL, for pages whose route is not their resource directory.
+let mermaid_module_url : Ref[String] = Ref("mermaid/mermaid.esm.min.mjs")
+
+///|
+/// Where the realm's Mermaid module is loaded from. Set it before the first
+/// diagram renders; a module that already loaded is kept.
+pub fn set_mermaid_module_url(url : String) -> Unit {
+  mermaid_module_url.val = url
+}
 
 ///|
 fn MermaidRuntime::enqueue(
@@ -67,7 +76,7 @@ fn MermaidRuntime::enqueue(
 ///   H --> I
 /// ```
 fn MermaidRuntime::pump(self : MermaidRuntime) -> Unit {
-  if self.running || self.requests.length() == 0 {
+  if self.running || self.requests.is_empty() {
     return
   }
   self.running = true
@@ -80,7 +89,7 @@ fn MermaidRuntime::pump(self : MermaidRuntime) -> Unit {
       self.module_api = None
       start_mermaid_module_load(
         request.loader,
-        mermaid_module_path,
+        mermaid_module_url.val,
         api => {
           if self.module_loader is Some(loader) &&
             same_mermaid_loader(loader, request.loader) {
@@ -158,21 +167,18 @@ fn MermaidRenderRequest::commit(
   result : MermaidRenderResult,
 ) -> Unit {
   guard self.is_current() else { return }
-  let committed = Ref(false)
+  let mut committed = false
   with_mermaid_render_svg(result, svg => {
     if self.is_current() {
       self.diagram.wrapper.set_inner_html(svg)
       self.diagram.wrapper.set_attribute("data-mermaid-state", "rendered")
-      committed.val = true
+      committed = true
     }
   })
   |> ignore
-  guard committed.val else { return }
+  guard committed else { return }
   try_bind_mermaid_result(result, self.diagram.wrapper)
-  if self.is_current() {
-    match self.lifetime.on_size_changed {
-      Some(on_size_changed) => on_size_changed()
-      None => ()
-    }
+  if self.is_current() && self.lifetime.on_size_changed is Some(on_size_changed) {
+    on_size_changed()
   }
 }

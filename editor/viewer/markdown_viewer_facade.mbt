@@ -1,8 +1,9 @@
 ///|
+#derive(Eq, Debug)
 pub(all) enum MarkdownResourceKind {
   OrdinaryMarkdown
   MoonBitMarkdown
-} derive(Eq, Debug)
+}
 
 ///|
 pub(all) struct MarkdownViewerModel {
@@ -19,17 +20,18 @@ pub fn MarkdownViewerModel::MarkdownViewerModel(
 }
 
 ///|
+#derive(Eq, Debug)
 struct MarkdownViewerOptions {
   theme : String
   placeholder : String
   show_unused : Bool
-} derive(Eq, Debug)
+}
 
 ///|
 pub fn MarkdownViewerOptions::MarkdownViewerOptions(
-  theme? : String = "dark",
-  placeholder? : String = "",
-  show_unused? : Bool = true,
+  theme~ : String = "dark",
+  placeholder~ : String = "",
+  show_unused~ : Bool = true,
 ) -> MarkdownViewerOptions {
   { theme, placeholder, show_unused, }
 }
@@ -64,9 +66,10 @@ pub fn MarkdownViewerOptions::with_show_unused(
 }
 
 ///|
+#derive(Debug)
 struct MarkdownViewerViewState {
   inner : @markdown_viewer.MarkdownViewerWidgetViewState
-} derive(Debug)
+}
 
 ///|
 struct MarkdownViewer {
@@ -101,10 +104,13 @@ fn ViewerServices::markdown_services(
   options : MarkdownViewerOptions,
 ) -> @markdown_viewer.MarkdownViewerServices {
   MarkdownViewerServices(
+    localization=self.code_services().localization(),
     languages=self.languages(),
     markers=Decorations(self.marker_decorations()),
+    agent_feedback=self.code_services().agent_feedback(),
     location_opener?=self.location_opener(),
     text_model_resolver?=self.text_model_resolver(),
+    resource_path_label=self.inner.resource_path_label(),
     preview_factory=@code_widget.code_editor_references_preview_factory(
       self.code_services(),
       CodeEditorOptions(theme=options.theme),
@@ -117,7 +123,7 @@ fn ViewerServices::markdown_services(
 pub fn MarkdownViewer::create(
   host : @rdom.Element,
   services? : ViewerServices,
-  options? : MarkdownViewerOptions = MarkdownViewerOptions::default(),
+  options~ : MarkdownViewerOptions = MarkdownViewerOptions::default(),
 ) -> MarkdownViewer {
   let markdown_services = services.map(services => {
     services.markdown_services(options)
@@ -253,14 +259,16 @@ pub fn MarkdownViewer::reveal_range_in_center(
 }
 
 ///|
-pub fn MarkdownViewer::collapsed_sections(self : MarkdownViewer) -> Array[Int] {
+pub fn MarkdownViewer::collapsed_sections(
+  self : MarkdownViewer,
+) -> Array[Int32] {
   self.widget.collapsed_sections()
 }
 
 ///|
 pub fn MarkdownViewer::toggle_section_at(
   self : MarkdownViewer,
-  section_index : Int,
+  section_index : Int32,
 ) -> Bool {
   self.widget.toggle_section_at(section_index)
 }

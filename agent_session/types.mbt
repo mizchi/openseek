@@ -1,19 +1,16 @@
 ///|
-/// The answer prefix every context-yield terminal carries. A turn that ends
-/// at the model's context ceiling is persisted as `Terminal(Finished(...))`
-/// — a distinct terminal kind would break old readers (the decoder is
-/// strict) and continuation machinery chains finished turns — so this
-/// prefix is how durable-log consumers distinguish a ceiling yield from
-/// task success. Lives here, next to the session model, because it is a
-/// raw-log contract: analyzers, fleet classification, and replay tooling
-/// all match on it.
-///
-/// Known, accepted limitation: a real answer that happens to START with
-/// this text (e.g. a task asking the model to echo it) classifies as a
-/// yield. The collision fails toward NOT-success — never false success —
-/// and the durable format has no terminal-metadata side channel, so a
-/// spoof-proof sentinel is not worth the format change.
+/// The text every context-yield notice starts with. New logs record a yield
+/// as its own `TurnTerminal::ContextYield`; older logs saved it as a
+/// `finished` terminal whose answer starts with this prefix, and the decoder
+/// still reads those as `ContextYield`.
 pub const ContextYieldAnswerPrefix : String = "[context ceiling]"
+
+///|
+/// The status text for a `TurnTerminal::MaxStepsExhausted`, wherever a
+/// terminal is shown as a status and message. Older logs saved step
+/// exhaustion as a `failed` terminal with exactly this message, and the
+/// decoder still reads those as `MaxStepsExhausted`.
+pub const MaxStepsExhaustedMessage : String = "max steps exhausted"
 
 ///|
 /// Stable identifier for one OpenSeek conversation.
@@ -23,9 +20,10 @@ pub const ContextYieldAnswerPrefix : String = "[context ceiling]"
 /// This type deliberately stores the raw string without normalizing or
 /// validating it; store APIs validate filesystem safety before constructing
 /// paths. Use `generated` for ids created by OpenSeek itself.
+#derive(Eq, Debug)
 struct SessionId {
   value : String
-} derive(Eq, Debug)
+}
 
 ///|
 /// Wrap a raw id string exactly as supplied.
@@ -70,13 +68,13 @@ pub fn SessionId::value(self : SessionId) -> String {
 pub fn SessionId::generated(
   prefix~ : String,
   now_ms~ : Int64,
-  salt? : String = "",
+  salt~ : String = "",
 ) -> SessionId {
-  fn pad2(value : Int) -> String {
+  fn pad2(value : Int32) -> String {
     value.to_string().pad_start(2, '0')
   }
 
-  fn pad3(value : Int) -> String {
+  fn pad3(value : Int32) -> String {
     value.to_string().pad_start(3, '0')
   }
 
@@ -95,27 +93,29 @@ pub fn SessionId::generated(
 /// User-authored model input for one conversational event.
 ///
 /// A `UserMessage` is durable data, not a UI transcript item. It records the
-/// exact text that should be replayed as a user-role message in
+/// ordered content that should be replayed as a user-role message in
 /// `Session::chat_messages`.
 ///
-/// `submission_id` is the submitting controller's tag for this prompt,
-/// echoed from the serve `prompt` command so a delivery can be reconciled by
-/// exact id rather than by matching text (two clients can submit identical
-/// text into one session). None for untagged input: steers, TUI and one-shot
-/// prompts, and every record written before the field existed. Encoding
-/// omits it when absent, so untagged lines are byte for byte what this store
-/// has always written.
+/// `submission_id` is the submitting controller's tag for this input,
+/// echoed from a serve `prompt` or `steer` command so a delivery can be
+/// reconciled by exact id rather than by matching text (two clients can submit
+/// identical text into one session). None for untagged input, including TUI
+/// and one-shot prompts, and older records without a tag. Encoding
+/// omits it when absent. Single text content is written as a string; mixed
+/// content is written as an ordered array. Both forms are accepted on read.
+#derive(Eq, Debug, ToJson, FromJson)
 struct UserMessage {
-  content : String
+  content : Content
   submission_id : String?
-} derive(Eq, Debug, ToJson, FromJson)
+}
 
 ///|
+#derive(Eq, Debug, ToJson, FromJson)
 priv struct SessionToolCall {
   id : String
   name : String
   arguments : String
-} derive(Eq, Debug, ToJson, FromJson)
+}
 
 ///|
 fn SessionToolCall::from_deepseek(call : @deepseek.ToolCall) -> SessionToolCall {
@@ -128,28 +128,21 @@ fn SessionToolCall::to_deepseek(self : SessionToolCall) -> @deepseek.ToolCall {
 }
 
 ///|
-/// Wrap one user prompt exactly as supplied.
+/// Wrap ordered user content exactly as supplied.
 ///
 /// The constructor does not trim, normalize, or reject empty content. Empty
 /// messages are preserved because they may be meaningful to a caller or test.
 pub fn UserMessage::UserMessage(
-  content : String,
+  content : Content,
   submission_id? : String,
 ) -> UserMessage {
   { content, submission_id, }
 }
 
 ///|
-/// Return the prompt text exactly as stored.
-pub fn UserMessage::content(self : UserMessage) -> String {
+/// Return the stored prompt parts; use `.text()` for text extraction.
+pub fn UserMessage::content(self : UserMessage) -> Content {
   self.content
-}
-
-///|
-/// Return the submitting controller's tag, exactly as stored; None for
-/// untagged input.
-pub fn UserMessage::submission_id(self : UserMessage) -> String? {
-  self.submission_id
 }
 
 ///|
@@ -158,6 +151,7 @@ pub fn UserMessage::submission_id(self : UserMessage) -> String? {
 /// This stores visible assistant text, requested tool calls, and optional
 /// reasoning content. Tool calls are durable because later `ToolResult` events
 /// must match their call ids during `Session::chat_messages` projection.
+#derive(Eq, Debug, ToJson, FromJson)
 struct AssistantMessage {
   content : String
   tool_calls : Array[SessionToolCall]
@@ -165,7 +159,35 @@ struct AssistantMessage {
   // True only when a checkpoint re-appends an answer that an earlier durable
   // provider step already owns. Absent on ordinary messages.
   is_replay : Bool?
-} derive(Eq, Debug, ToJson, FromJson)
+  // The provider response's token usage, on the first durable record of that
+  // response only. Absent on replays and on logs written before it existed.
+  usage : TokenUsage?
+}
+
+///|
+/// Token counts for one provider response, as its durable `AssistantMessage`
+/// records them. The fields and JSON match the `usage` event, so a reader of
+/// the session log can account for a run without its event stream: summed
+/// over a turn's messages, they equal the turn's `usage` events.
+#derive(Eq, Debug, ToJson, FromJson)
+pub(all) struct TokenUsage {
+  prompt_tokens : Int32
+  completion_tokens : Int32
+  total_tokens : Int32
+  prompt_cache_hit_tokens : Int32
+  prompt_cache_miss_tokens : Int32
+}
+
+///|
+fn TokenUsage::from_deepseek(usage : @deepseek.Usage) -> TokenUsage {
+  {
+    prompt_tokens: usage.prompt_tokens,
+    completion_tokens: usage.completion_tokens,
+    total_tokens: usage.total_tokens,
+    prompt_cache_hit_tokens: usage.prompt_cache_hit_tokens,
+    prompt_cache_miss_tokens: usage.prompt_cache_miss_tokens,
+  }
+}
 
 ///|
 /// Build an assistant event payload from model response parts.
@@ -178,9 +200,9 @@ struct AssistantMessage {
 /// answer; ordinary messages omit that field from the stored JSON.
 pub fn AssistantMessage::AssistantMessage(
   content : String,
-  tool_calls? : Array[@deepseek.ToolCall] = [],
+  tool_calls~ : Array[@deepseek.ToolCall] = [],
   reasoning_content? : String,
-  is_replay? : Bool = false,
+  is_replay~ : Bool = false,
 ) -> AssistantMessage {
   {
     content,
@@ -193,7 +215,25 @@ pub fn AssistantMessage::AssistantMessage(
     } else {
       None
     },
+    usage: None,
   }
+}
+
+///|
+/// The same message, recording the token usage of the provider response it
+/// is the first durable record of.
+pub fn AssistantMessage::with_usage(
+  self : AssistantMessage,
+  usage : @deepseek.Usage,
+) -> AssistantMessage {
+  { ..self, usage: Some(TokenUsage::from_deepseek(usage)), }
+}
+
+///|
+/// The provider response's token usage, when this message is its first
+/// durable record. `None` on replays and on messages from older logs.
+pub fn AssistantMessage::usage(self : AssistantMessage) -> TokenUsage? {
+  self.usage
 }
 
 ///|
@@ -232,7 +272,7 @@ pub fn AssistantMessage::reasoning_content(self : AssistantMessage) -> String? {
 /// Whether this event only restores an already durable answer after a
 /// checkpoint. It remains model-visible but is not a new provider step.
 pub fn AssistantMessage::is_replay(self : AssistantMessage) -> Bool {
-  self.is_replay == Some(true)
+  self.is_replay is Some(true)
 }
 
 ///|
@@ -241,13 +281,16 @@ pub fn AssistantMessage::is_replay(self : AssistantMessage) -> Bool {
 /// During model projection, a `ToolResult` is emitted only when its
 /// `tool_call_id` matches a pending assistant tool call. Unmatched results are
 /// ignored to keep replay protocol-valid.
+#derive(Eq, Debug, ToJson, FromJson)
 struct ToolResult {
   tool_call_id : String
   tool_name : String
-  content : String
+  content : Content
   is_error : Bool
   brief : String?
-} derive(Eq, Debug, ToJson, FromJson)
+  /// Machine-readable output and nested PTC trace, excluded from model projection.
+  data : Json?
+}
 
 ///|
 /// Record the outcome of one tool execution.
@@ -256,7 +299,7 @@ struct ToolResult {
 /// answers. `tool_name` is retained for diagnostics and listing/debug output.
 /// `content` is exactly what will be replayed to the model. `is_error`
 /// classifies the content for callers, but the DeepSeek projection currently
-/// sends the same text shape either way.
+/// preserves the same ordered content either way.
 ///
 /// `brief` is an optional one-line, human-readable summary of what the call did
 /// (e.g. `ran ls → 12 files`), for display only — it is never replayed to the
@@ -266,11 +309,12 @@ struct ToolResult {
 pub fn ToolResult::ToolResult(
   tool_call_id~ : String,
   tool_name~ : String,
-  content~ : String,
-  is_error? : Bool = false,
+  content~ : Array[@protocol.ContentPart],
+  is_error~ : Bool = false,
   brief? : String,
+  data? : Json,
 ) -> ToolResult {
-  { tool_call_id, tool_name, content, is_error, brief, }
+  { tool_call_id, tool_name, content: Content(content), is_error, brief, data, }
 }
 
 ///|
@@ -284,9 +328,9 @@ pub fn ToolResult::tool_name(self : ToolResult) -> String {
 ///|
 /// Return the tool output that will be replayed to the model.
 ///
-/// When `is_error` is true, this string is the error report rather than a
+/// When `is_error` is true, this content is the error report rather than a
 /// successful result.
-pub fn ToolResult::content(self : ToolResult) -> String {
+pub fn ToolResult::content(self : ToolResult) -> Content {
   self.content
 }
 
@@ -302,9 +346,10 @@ pub fn ToolResult::is_error(self : ToolResult) -> Bool {
 /// Runtime notices are projected as user-role messages. They are intended for
 /// loop-injected context such as plan reminders or other text that did not
 /// originate from the user's prompt.
+#derive(Eq, Debug, ToJson, FromJson)
 struct RuntimeNotice {
   content : String
-} derive(Eq, Debug, ToJson, FromJson)
+}
 
 ///|
 /// First line of the runtime notices the agent loop injects as plan-cadence
@@ -331,11 +376,12 @@ pub fn RuntimeNotice::content(self : RuntimeNotice) -> String {
 /// A summary does not delete the covered raw events. It records that
 /// `from_sequence..to_sequence` can be replaced by `content` when projecting
 /// model context. The durable event log remains append-only.
+#derive(Eq, Debug, ToJson, FromJson)
 struct SessionSummary {
   content : String
-  from_sequence : Int
-  to_sequence : Int
-} derive(Eq, Debug, ToJson, FromJson)
+  from_sequence : Int32
+  to_sequence : Int32
+}
 
 ///|
 /// Return the summary text used in model-facing projection.
@@ -345,28 +391,31 @@ pub fn SessionSummary::content(self : SessionSummary) -> String {
 
 ///|
 /// Return the first covered event sequence, inclusive.
-pub fn SessionSummary::from_sequence(self : SessionSummary) -> Int {
+pub fn SessionSummary::from_sequence(self : SessionSummary) -> Int32 {
   self.from_sequence
 }
 
 ///|
 /// Return the last covered event sequence, inclusive.
-pub fn SessionSummary::to_sequence(self : SessionSummary) -> Int {
+pub fn SessionSummary::to_sequence(self : SessionSummary) -> Int32 {
   self.to_sequence
 }
 
 ///|
 /// How an agent turn ended.
 ///
-/// `Finished` carries the final assistant answer. `Aborted` carries the
-/// agent's own abort reason. `Interrupted` carries an external cancellation
-/// reason. `Failed` carries the failure message. In a complete turn, the last
-/// event is exactly one `Terminal`; if a session ends without one, replay is
-/// seeing a turn that was cut off mid-flight.
+/// Only `Finished` means the task ran to completion. In a complete turn, the
+/// last event is exactly one `Terminal`; if a session ends without one,
+/// replay is seeing a turn that was cut off mid-flight.
+#derive(Eq, Debug)
 pub(all) enum TurnTerminal {
   /// The agent completed normally and produced a final assistant answer.
   /// Non-blank text projects as an assistant message for later turns.
   Finished(String)
+  /// The turn reached the model's context window and was checkpointed; the
+  /// work is not necessarily complete, and a new turn continues it. Carries
+  /// the yield notice, which never projects to the model.
+  ContextYield(String)
   /// The agent intentionally stopped before normal completion, usually because
   /// a control tool requested abort. The reason projects as an assistant status
   /// message.
@@ -374,10 +423,13 @@ pub(all) enum TurnTerminal {
   /// The turn was externally cancelled, for example by task cancellation or
   /// user interruption. The reason projects as an assistant status message.
   Interrupted(String)
+  /// The step budget ran out before the model finished. Projects as the
+  /// same assistant status message as a `Failed("max steps exhausted")`.
+  MaxStepsExhausted
   /// The turn ended because an unexpected error escaped the agent loop. The
   /// failure message projects as an assistant status message.
   Failed(String)
-} derive(Eq, Debug)
+}
 
 ///|
 /// Payload vocabulary for one `SessionEvent`.
@@ -388,6 +440,7 @@ pub(all) enum TurnTerminal {
 /// metadata that can replace older events during projection. `Terminal`
 /// records turn completion status and may project as a final assistant/status
 /// message.
+#derive(Eq, Debug)
 pub(all) enum SessionItem {
   /// User-authored model input, including the initial task and any steering
   /// text. JSON tag: `user`. Projection replays it as a user-role message.
@@ -412,7 +465,7 @@ pub(all) enum SessionItem {
   /// `Finished(text)` can project as a final assistant message; aborted,
   /// interrupted, and failed terminals project assistant status messages.
   Terminal(TurnTerminal)
-} derive(Eq, Debug)
+}
 
 ///|
 /// One append-only event in a session log.
@@ -422,8 +475,9 @@ pub(all) enum SessionItem {
 /// when loading from disk. The timestamp is unix milliseconds; in-memory
 /// appends default to `0`, while `SessionStore::append` stamps with the current
 /// wall clock.
+#derive(Eq, Debug, ToJson, FromJson)
 struct SessionEvent {
-  sequence : Int
+  sequence : Int32
   // Wall-clock stamp (unix milliseconds) of when the event was appended; 0
   // for purely in-memory sessions appended without a clock (the durable
   // store always stamps). The field is named for its wire key, and typed
@@ -431,20 +485,20 @@ struct SessionEvent {
   // string); milliseconds are exactly representable until year ~2255.
   ts : Double
   item : SessionItem
-} derive(Eq, Debug, ToJson, FromJson)
+}
 
 ///|
 fn SessionEvent::SessionEvent(
-  sequence~ : Int,
+  sequence~ : Int32,
   item~ : SessionItem,
-  unix_ms? : Int64 = 0,
+  unix_ms~ : Int64 = 0,
 ) -> SessionEvent {
   { sequence, ts: unix_ms.to_double(), item, }
 }
 
 ///|
 /// Return this event's one-based position in the session log.
-pub fn SessionEvent::sequence(self : SessionEvent) -> Int {
+pub fn SessionEvent::sequence(self : SessionEvent) -> Int32 {
   self.sequence
 }
 
@@ -479,12 +533,13 @@ pub fn SessionEvent::is_agent_step(self : SessionEvent) -> Bool {
 /// `append`/`append_event` preserve it by construction; the `Session::Session`
 /// constructor trusts callers to supply a log that already satisfies it — see
 /// that constructor for the full contract.
+#derive(Eq, Debug)
 struct Session {
   id : SessionId
   system_prompt : String
   events : @vector.Vector[SessionEvent]
-  last_sequence : Int
-} derive(Eq, Debug)
+  last_sequence : Int32
+}
 
 ///|
 /// Build a session from identity, system prompt, and an optional event log.
@@ -515,7 +570,7 @@ struct Session {
 pub fn Session::Session(
   id : SessionId,
   system_prompt~ : String,
-  events? : @vector.Vector[SessionEvent] = @vector.new(),
+  events~ : @vector.Vector[SessionEvent] = @vector.Vector::empty(),
 ) -> Session {
   let last_sequence = events.fold(init=0, (last_sequence, event) => {
     last_sequence.max(event.sequence)
@@ -550,12 +605,29 @@ pub fn Session::events(self : Session) -> @vector.Vector[SessionEvent] {
 /// This is the highest event sequence present, or `0` when the session has no
 /// events. It is the value used by `SessionStore` to detect stale in-memory
 /// snapshots before appending.
-pub fn Session::last_sequence(self : Session) -> Int {
+pub fn Session::last_sequence(self : Session) -> Int32 {
   self.last_sequence
 }
 
 ///|
-fn Session::next_sequence(self : Session) -> Int {
+/// How the session's latest turn ended: its last `Terminal`, unless a later
+/// `User` item opened a turn that has not been sealed yet. `None` when the
+/// latest turn has no terminal (it was cut off, or is still running), so a
+/// cut-off turn never reports the previous turn's ending.
+pub fn Session::last_terminal(self : Session) -> TurnTerminal? {
+  let events = self.events
+  for i in (events.length() - 1)>=..0 {
+    match events[i].item {
+      Terminal(terminal) => return Some(terminal)
+      User(_) => return None
+      _ => ()
+    }
+  }
+  None
+}
+
+///|
+fn Session::next_sequence(self : Session) -> Int32 {
   self.last_sequence() + 1
 }
 
@@ -569,7 +641,7 @@ fn Session::next_sequence(self : Session) -> Int {
 pub fn Session::append(
   self : Session,
   item : SessionItem,
-  unix_ms? : Int64 = 0,
+  unix_ms~ : Int64 = 0,
 ) -> Session {
   let (next, _) = self.append_event(item, unix_ms~)
   next
@@ -584,7 +656,7 @@ pub fn Session::append(
 pub fn Session::append_event(
   self : Session,
   item : SessionItem,
-  unix_ms? : Int64 = 0,
+  unix_ms~ : Int64 = 0,
 ) -> (Session, SessionEvent) {
   let event = SessionEvent(sequence=self.next_sequence(), item~, unix_ms~)
   (
@@ -610,8 +682,8 @@ pub fn Session::append_event(
 pub fn Session::summary_item(
   self : Session,
   content~ : String,
-  from_sequence~ : Int,
-  to_sequence~ : Int,
+  from_sequence~ : Int32,
+  to_sequence~ : Int32,
 ) -> SessionItem raise {
   if content.is_blank() {
     fail("summary content must not be empty")
@@ -642,9 +714,9 @@ pub fn Session::summary_item(
 pub fn Session::compact(
   self : Session,
   content~ : String,
-  from_sequence~ : Int,
-  to_sequence~ : Int,
-  unix_ms? : Int64 = 0,
+  from_sequence~ : Int32,
+  to_sequence~ : Int32,
+  unix_ms~ : Int64 = 0,
 ) -> Session raise {
   self.append(
     self.summary_item(content~, from_sequence~, to_sequence~),
@@ -653,161 +725,57 @@ pub fn Session::compact(
 }
 
 ///|
-#doc(hidden)
-#deprecated
-pub extend AssistantMessage with Debug::{to_repr}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend AssistantMessage with FromJson::{from_json}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend AssistantMessage with Eq::{equal, not_equal}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend AssistantMessage with ToJson::{to_json}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend RuntimeNotice with Debug::{to_repr}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend RuntimeNotice with FromJson::{from_json}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend RuntimeNotice with Eq::{equal, not_equal}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend RuntimeNotice with ToJson::{to_json}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend Session with Debug::{to_repr}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend Session with Eq::{equal, not_equal}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend SessionEvent with Debug::{to_repr}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend SessionEvent with FromJson::{from_json}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend SessionEvent with Eq::{equal, not_equal}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend SessionEvent with ToJson::{to_json}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend SessionId with Debug::{to_repr}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend SessionId with Eq::{equal, not_equal}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend SessionItem with Debug::{to_repr}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend SessionItem with Eq::{equal, not_equal}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend SessionSummary with Debug::{to_repr}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend SessionSummary with FromJson::{from_json}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend SessionSummary with Eq::{equal, not_equal}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend SessionSummary with ToJson::{to_json}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend ToolResult with Debug::{to_repr}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend ToolResult with FromJson::{from_json}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend ToolResult with Eq::{equal, not_equal}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend ToolResult with ToJson::{to_json}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend TurnTerminal with Debug::{to_repr}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend TurnTerminal with Eq::{equal, not_equal}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend UserMessage with Debug::{to_repr}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend UserMessage with FromJson::{from_json}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend UserMessage with Eq::{equal, not_equal}
-
-///|
-#doc(hidden)
-#deprecated
-pub extend UserMessage with ToJson::{to_json}
+/// Start a new conversation `id` from a state this one really stood in.
+///
+/// At the moment each turn ended, the log was exactly its events up to that
+/// turn's `Terminal`, so such a prefix resumes like the original did then.
+/// `through` names one by that terminal's sequence. Without it the fork
+/// carries everything short of a turn still in flight: the turns that ended,
+/// plus whatever was recorded between turns since — a goal marker, a
+/// compaction summary. A turn opens with a `User` item, so the first one
+/// after the last terminal is where an unfinished turn begins.
+///
+/// Events keep their sequences and timestamps. The id and the system prompt
+/// are the fork's own: a prompt records the environment a session works in —
+/// its scratch directory at the least — and the fork's is a different one, so
+/// the caller states it instead of inheriting the source's. Raises when
+/// `through` is not the sequence of a `Terminal`, and when nothing precedes
+/// the unfinished turn.
+pub fn Session::fork(
+  self : Session,
+  id : SessionId,
+  system_prompt~ : String,
+  through? : Int32,
+) -> Session raise {
+  let copied : Array[SessionEvent] = []
+  let mut settled = 0
+  let mut in_turn = false
+  for event in self.events {
+    copied.push(event)
+    match event.item {
+      User(_) => in_turn = true
+      Terminal(_) => {
+        if through == Some(event.sequence) {
+          return Session(id, system_prompt~, events=@vector.from_array(copied))
+        }
+        in_turn = false
+        settled = copied.length()
+      }
+      Assistant(_) | Tool(_) | Runtime(_) | Summary(_) =>
+        if !in_turn {
+          settled = copied.length()
+        }
+    }
+  }
+  if through is Some(sequence) {
+    fail("no turn of session \{self.id.value()} ends at sequence \{sequence}")
+  }
+  guard settled > 0 else {
+    fail("session \{self.id.value()} has no finished turn to fork from")
+  }
+  Session(
+    id,
+    system_prompt~,
+    events=@vector.from_array(copied[:settled].to_owned()),
+  )
+}

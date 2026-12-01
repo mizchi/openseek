@@ -2,13 +2,14 @@
 /// One exact replacement requested by `multi_edit`. Each edit names its own
 /// `file`, so a single call can span several files. All edits for a given file
 /// must be listed contiguously (enforced by the tool, not the decoder).
+#derive(Debug)
 pub struct MultiEditItem {
   file : String
   old_string : String
   new_string : String
-  start_line : Int
-  end_line : Int?
-} derive(Debug)
+  start_line : Int32
+  end_line : Int32?
+}
 
 ///|
 /// Decoded `multi_edit` arguments: edits provided inline, plus an optional path
@@ -16,17 +17,19 @@ pub struct MultiEditItem {
 /// fields (no `oneOf`); the tool concatenates them — inline first, then the
 /// file's contents — so a call may set either, both, or (rejected later as a
 /// combined-empty batch) neither.
+#derive(Debug)
 pub struct MultiEditArgs {
   inline : Array[MultiEditItem]
   edits_file : String?
-  // The model's requested auto-revert threshold (`None` = host default). The
-  // tool clamps it to a host-enforced range, so the model can tighten the
-  // guardrail but not raise it past the cap.
-  revert_when_errors_above : Int?
+  // Requested auto-revert threshold (`None` = host default).
+  revert_if_error_delta_greater_or_equal : Int32?
   // Pre-write syntax gate (default true): reject the batch when any edited
   // `.mbt` file would gain new lex/parse errors.
   revert_on_parse_errors : Bool
-} derive(Debug)
+  // Post-write warning guard (absent = off): roll the batch back when it
+  // its reported warning-count change is >= this threshold.
+  revert_if_warning_delta_greater_or_equal : Int32?
+}
 
 ///|
 /// Decode `multi_edit` tool-call arguments.
@@ -51,26 +54,47 @@ pub fn decode_args(arguments : Json) -> MultiEditArgs raise {
         { "edits_file"? : Some(Null) | None, .. } => None
         _ => fail("arguments.edits_file to be a string path")
       }
-      let revert_when_errors_above = match fields {
-        { "revert_when_errors_above": Number(value, ..), .. } => {
-          let int_value = value.to_int()
-          if int_value.to_double() != value {
-            fail("arguments.revert_when_errors_above to be an integer")
-          }
-          Some(int_value)
-        }
-        { "revert_when_errors_above"? : Some(Null) | None, .. } => None
-        _ => fail("arguments.revert_when_errors_above to be an integer")
-      }
+      let revert_if_error_delta_greater_or_equal = optional_threshold(
+        fields, "revert_if_error_delta_greater_or_equal",
+      )
       let revert_on_parse_errors = match fields {
-        { "revert_on_parse_errors"? : Some(True) | Some(Null) | None, .. } =>
+        { "revert_on_parse_errors"? : Some(true) | Some(Null) | None, .. } =>
           true
-        { "revert_on_parse_errors": False, .. } => false
+        { "revert_on_parse_errors": false, .. } => false
         _ => fail("arguments.revert_on_parse_errors to be a boolean")
       }
-      { inline, edits_file, revert_when_errors_above, revert_on_parse_errors, }
+      let revert_if_warning_delta_greater_or_equal = optional_threshold(
+        fields, "revert_if_warning_delta_greater_or_equal",
+      )
+      {
+        inline,
+        edits_file,
+        revert_if_error_delta_greater_or_equal,
+        revert_on_parse_errors,
+        revert_if_warning_delta_greater_or_equal,
+      }
     }
     _ => fail("object arguments")
+  }
+}
+
+///|
+/// An optional guard threshold: a non-negative integer, or absent (`null` or
+/// missing) for a guard that is off.
+fn optional_threshold(
+  fields : Map[String, Json],
+  name : String,
+) -> Int32? raise {
+  match fields.get(name) {
+    Some(Number(value, ..)) => {
+      let int_value = value.to_int()
+      if int_value.to_double() != value || int_value < 0 {
+        fail("arguments.\{name} to be a non-negative integer")
+      }
+      Some(int_value)
+    }
+    Some(Null) | None => None
+    _ => fail("arguments.\{name} to be a non-negative integer")
   }
 }
 
@@ -94,7 +118,7 @@ fn decode_edit_array(items : Array[Json]) -> Array[MultiEditItem] raise {
 }
 
 ///|
-fn decode_edit_item(item : Json, index : Int) -> MultiEditItem raise {
+fn decode_edit_item(item : Json, index : Int32) -> MultiEditItem raise {
   match item {
     Object(fields) => {
       let prefix = "arguments.edits[\{index}]"
@@ -148,7 +172,7 @@ fn positive_int_of_number(
   value : Double,
   name : String,
   prefix : String,
-) -> Int raise {
+) -> Int32 raise {
   let int_value = value.to_int()
   if int_value.to_double() != value {
     fail("\{prefix}.\{name} to be an integer")
@@ -164,7 +188,7 @@ fn required_positive_int(
   fields : Map[String, Json],
   name : String,
   prefix : String,
-) -> Int raise {
+) -> Int32 raise {
   match fields.get(name) {
     Some(Number(value, ..)) => positive_int_of_number(value, name, prefix)
     Some(Null) | None => fail(missing_field(fields, name, prefix))
@@ -177,16 +201,10 @@ fn optional_positive_int(
   fields : Map[String, Json],
   name : String,
   prefix : String,
-) -> Int? raise {
+) -> Int32? raise {
   match fields.get(name) {
     Some(Number(value, ..)) => Some(positive_int_of_number(value, name, prefix))
     Some(Null) | None => None
     _ => fail("\{prefix}.\{name} to be an integer")
   }
 }
-
-///|
-pub extend MultiEditArgs with Debug::{to_repr}
-
-///|
-pub extend MultiEditItem with Debug::{to_repr}

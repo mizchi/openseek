@@ -6,12 +6,63 @@
 
 ///|
 /// One live (or connecting) WebSocket session.
-priv struct RpcSession {
+pub struct RpcSession {
   socket : @js.Value
   // id → the promise/resolve/reject record of the awaiting request.
-  pending : Map[Int, @js.Value]
-  mut next_id : Int
+  pending : Map[Int32, @js.Value]
+  mut next_id : Int32
   mut open_ : Bool
+}
+
+///|
+/// A JSON-RPC peer over an existing socket. The owner controls authentication
+/// and connection lifetime; request correlation and notification decoding are shared.
+pub fn RpcSession::RpcSession(socket : @js.Value) -> RpcSession {
+  { socket, pending: Map([]), next_id: 1, open_: false, }
+}
+
+///|
+pub fn RpcSession::authenticated(self : RpcSession) -> Unit {
+  self.open_ = true
+}
+
+///|
+pub fn RpcSession::receive(
+  self : RpcSession,
+  event : @js.Value,
+  notification : (@protocol.Notification) -> Unit,
+) -> Unit {
+  handle_message(self, event, notification)
+}
+
+///|
+pub fn RpcSession::close(self : RpcSession) -> Unit {
+  self.open_ = false
+  reject_all(self, Closed)
+  self.socket.set_with_string(
+    "onmessage",
+    (@js.Optional::undefined() : @js.Optional[Unit]),
+  )
+  self.socket.set_with_string(
+    "onopen",
+    (@js.Optional::undefined() : @js.Optional[Unit]),
+  )
+  let _ : @js.Value = self.socket.apply_with_string(
+    "close",
+    ([] : FixedArray[@js.Value]),
+  )
+}
+
+///|
+pub async fn[Payload : ToJson, Reply : @json.FromJson] RpcSession::request(
+  self : RpcSession,
+  command : @commands.Command[Payload, Reply],
+  payload : Payload,
+) -> Reply {
+  decode_reply(
+    command.name(),
+    self.request_raw(command.name(), @js.Value::from_json(payload.to_json())),
+  )
 }
 
 ///|
@@ -24,7 +75,7 @@ let channels : Map[ChannelId, RpcSession] = Map([])
 /// Build a deferred promise without `Promise.withResolvers`, which older
 /// WebKit versions (including mobile Safari before 17.4) do not provide.
 /// The Promise constructor itself is available on every browser we support.
-extern "js" fn new_deferred() -> @js.Value =
+pub extern "js" fn new_deferred() -> @js.Value =
   #| () => {
   #|   let resolve;
   #|   let reject;
@@ -57,10 +108,18 @@ pub fn page_ws_origin() -> String? {
 
 ///|
 /// A device's protocol WebSocket URL: same origin, the relay's
-/// `/v1/devices/<device>/ws` route.
-fn ws_url(device : String) -> String? {
+/// `/v2/devices/<device>/ws` ticket route. The local Dev console
+/// connects directly to its v1 route without credentials or a ticket.
+fn ws_url(device : String, ticket? : String) -> String? {
   guard page_ws_origin() is Some(origin) else { return None }
-  Some("\{origin}/v1/devices/\{device}/ws")
+  let version = if ticket is Some(_) { "v2" } else { "v1" }
+  let url = "\{origin}/\{version}/devices/\{device}/ws"
+  Some(
+    match ticket {
+      Some(ticket) => url + "?ticket=" + @uri.encode_component(ticket)
+      None => url
+    },
+  )
 }
 
 ///|
@@ -71,10 +130,11 @@ fn ws_url(device : String) -> String? {
 /// user-facing message.
 pub fn ws_connect(
   device : String,
+  ticket? : String,
   on_notification~ : (@protocol.Notification) -> Unit,
   on_down~ : () -> Unit,
 ) -> Unit {
-  guard ws_url(device) is Some(url) else {
+  guard ws_url(device, ticket?) is Some(url) else {
     on_down()
     return
   }
@@ -85,12 +145,7 @@ pub fn ws_connect(
   ws_close(channel)
   let ctor : @js.Value = @js.globalThis.get_with_string("WebSocket")
   let socket : @js.Value = ctor.new([url])
-  let session : RpcSession = {
-    socket,
-    pending: Map([]),
-    next_id: 1,
-    open_: false,
-  }
+  let session = RpcSession(socket)
   channels[channel] = session
   socket.set_with_string("onopen", (_event : @js.Value) => session.open_ = true)
   socket.set_with_string("onmessage", (event : @js.Value) => {
@@ -98,7 +153,7 @@ pub fn ws_connect(
   })
   socket.set_with_string("onclose", (_event : @js.Value) => {
     session.open_ = false
-    reject_all(session, "SeekMoon connection lost")
+    reject_all(session, Lost)
     // Only the channel's current session reports down — a replaced socket's
     // late close must not double-trigger that channel's reconnect loop.
     if channels.get(channel) is Some(current) &&
@@ -119,10 +174,10 @@ pub fn ws_close(channel : ChannelId) -> Unit {
   guard channels.get(channel) is Some(session) else { return }
   channels.remove(channel)
   session.open_ = false
-  reject_all(session, "SeekMoon connection closed")
+  reject_all(session, Closed)
   let _ : @js.Value = session.socket.apply_with_string(
     "close",
-    ([] : Array[@js.Value]),
+    ([] : FixedArray[@js.Value]),
   )
 }
 
@@ -134,8 +189,18 @@ async fn ws_request(
   payload : @js.Value,
 ) -> @js.Value {
   guard channels.get(channel) is Some(session) && session.open_ else {
-    raise BridgeUnsent("SeekMoon connection is down")
+    raise BridgeConnectionDown
   }
+  session.request_raw(op, payload)
+}
+
+///|
+async fn RpcSession::request_raw(
+  session : RpcSession,
+  op : String,
+  payload : @js.Value,
+) -> @js.Value {
+  guard session.open_ else { raise BridgeConnectionDown }
   let id = session.next_id
   session.next_id += 1
   let frame = @js.Object::new()
@@ -164,11 +229,29 @@ async fn ws_request(
       raise BridgeUnsent(bridge_error_text(error))
     }
   }
-  let promise : @js.Promise = @js.Value::cast(
+  let promise : @js.Promise[@js.Value] = @js.Value::cast(
     (deferred.get_with_string("promise") : @js.Value),
   )
-  promise.wait() catch {
+  wait_bridge_promise(promise) catch {
     error => raise ws_reply_failure(error)
+  }
+}
+
+///|
+fn local_bridge_error(error : Error) -> Error? {
+  guard error is @js.Error_(value) &&
+    js_prop(value, "__openseek_bridge_problem") is Some(tag_value) &&
+    (@js.Cast::into(tag_value) : String?) is Some(tag) else {
+    return None
+  }
+  let lost = js_prop(value, "__openseek_connection_lost") is Some(marker) &&
+    (@js.Cast::into(marker) : Bool?) is Some(true)
+  match tag {
+    "connection-closed" if lost => Some(BridgeConnectionClosed)
+    "connection-lost" if lost => Some(BridgeConnectionLost)
+    "request-failed" if browser_rpc_error_is_definite(value) =>
+      Some(BridgeRequestFailed)
+    _ => None
   }
 }
 
@@ -180,6 +263,23 @@ async fn ws_request(
 /// page drives remote channels too, so "this page has an embedded host" says
 /// nothing about a request that went out over a socket.
 fn ws_reply_failure(error : Error) -> Error {
+  let error = local_bridge_error(error).unwrap_or(error)
+  match error {
+    BridgeUnavailable
+    | BridgeMalformedReply(_)
+    | BridgeSshUnavailable
+    | BridgeSshReplyRetired
+    | BridgeConnectionDown
+    | BridgeConnectionClosed
+    | BridgeConnectionLost
+    | BridgeRequestFailed => return error
+    _ => ()
+  }
+  if error is @js.Error_(value) &&
+    js_prop(value, "__openseek_connection_lost") is Some(marker) &&
+    (@js.Cast::into(marker) : Bool?) is Some(true) {
+    return BridgeDisconnected(bridge_error_text(error))
+  }
   guard error is @js.Error_(value) && browser_rpc_error_is_definite(value) else {
     return BridgeError(bridge_error_text(error))
   }
@@ -189,7 +289,7 @@ fn ws_reply_failure(error : Error) -> Error {
 ///|
 fn remove_pending_if_same(
   session : RpcSession,
-  id : Int,
+  id : Int32,
   deferred : @js.Value,
 ) -> Unit {
   if session.pending.get(id) is Some(current) &&
@@ -229,7 +329,7 @@ fn handle_message(
     return
   }
   guard js_prop(envelope, "id") is Some(id_value) &&
-    (@js.Cast::into(id_value) : Int?) is Some(id) else {
+    (@js.Cast::into(id_value) : Int32?) is Some(id) else {
     return
   }
   // A reply for a request this session no longer tracks (settled twice, or
@@ -238,14 +338,20 @@ fn handle_message(
   session.pending.remove(id)
   match js_prop(envelope, "error") {
     Some(error_value) => {
-      let message = match (error_value.to_json() catch { _ => Json::null() }) {
-        { "message": String(message), .. } => message
-        _ => "request failed"
+      let (message, problem_tag) = match
+        (error_value.to_json() catch { _ => null }) {
+        { "message": String(message), .. } => (message, None)
+        _ =>
+          (BridgeProblem::RequestFailed.text(English), Some("request-failed"))
       }
       // Mark a peer JSON-RPC error separately from a socket loss. Both reject
       // the same JS promise, but submission recovery must restore a draft only
       // when the host definitively answered this exact request.
-      settle(deferred, "reject", js_error(message, rpc_rejection=true))
+      settle(
+        deferred,
+        "reject",
+        js_error(message, rpc_rejection=true, problem_tag?),
+      )
     }
     None => {
       let result = match js_prop(envelope, "result") {
@@ -260,11 +366,30 @@ fn handle_message(
 }
 
 ///|
+priv enum SocketEnd {
+  Closed
+  Lost
+}
+
+///|
 /// Fail every in-flight request — the socket is gone; callers surface the
 /// message wherever the op's error lands.
-fn reject_all(session : RpcSession, message : String) -> Unit {
+fn reject_all(session : RpcSession, end : SocketEnd) -> Unit {
+  let (problem, problem_tag) = match end {
+    Closed => (BridgeProblem::ConnectionClosed, "connection-closed")
+    Lost => (BridgeProblem::ConnectionLost, "connection-lost")
+  }
   for _, deferred in session.pending {
-    settle(deferred, "reject", js_error(message, rpc_rejection=false))
+    settle(
+      deferred,
+      "reject",
+      js_error(
+        problem.text(English),
+        rpc_rejection=false,
+        connection_lost=true,
+        problem_tag~,
+      ),
+    )
   }
   session.pending.clear()
 }
@@ -275,11 +400,22 @@ fn settle(deferred : @js.Value, way : String, value : @js.Value) -> Unit {
 }
 
 ///|
-fn js_error(message : String, rpc_rejection~ : Bool) -> @js.Value {
+fn js_error(
+  message : String,
+  rpc_rejection~ : Bool,
+  connection_lost~ : Bool = false,
+  problem_tag? : String,
+) -> @js.Value {
   let ctor : @js.Value = @js.globalThis.get_with_string("Error")
   let error : @js.Value = ctor.new([message])
   if rpc_rejection {
     error.set_with_string("__openseek_rpc_rejection", true)
+  }
+  if connection_lost {
+    error.set_with_string("__openseek_connection_lost", true)
+  }
+  if problem_tag is Some(tag) {
+    error.set_with_string("__openseek_bridge_problem", tag)
   }
   error
 }
@@ -325,8 +461,7 @@ test "only marked browser RPC errors are definitive refusals" {
 }
 
 ///|
-/// Throw a JS value — test-only. `@js.Error_` is read-only, so the error a
-/// rejected promise raises can only be obtained by producing one for real.
+/// Throw the original JS value so Error_::wrap preserves its rejection metadata.
 extern "js" fn js_throw(value : @js.Value) -> @js.Value =
   #| (value) => { throw value; }
 
@@ -340,7 +475,7 @@ fn js_raised(value : @js.Value) -> Error {
 
 ///|
 test "a socket that dies under a sent request is not a refusal" {
-  // `reject_all` rejects with an unmarked error, and the classifier's "this
+  // `reject_all` rejects with a connection-loss marker, and the classifier's "this
   // page has an embedded host" shortcut would otherwise read that as the
   // host's own answer — a proton page drives remote channels too, and under
   // that reading a lost socket would hand a goal's draft back while the
@@ -356,15 +491,29 @@ test "a socket that dies under a sent request is not a refusal" {
   defer @js.globalThis.set_with_string("__MoonBit__", previous)
   assert_true(openseek_api() is Some(_))
   let lost = ws_reply_failure(
-    js_raised(js_error("SeekMoon connection lost", rpc_rejection=false)),
+    js_raised(
+      js_error(
+        "MoonBit 365 connection lost",
+        rpc_rejection=false,
+        connection_lost=true,
+      ),
+    ),
   )
   assert_true(bridge_failure(lost) is Unknown)
+  assert_true(bridge_connection_lost(Remote("device"), lost))
+  assert_false(bridge_connection_lost(Local, lost))
+  assert_true(bridge_connection_lost(Remote("device"), BridgeUnsent("down")))
+  assert_false(bridge_connection_lost(Local, BridgeUnsent("missing bridge")))
+  assert_false(
+    bridge_connection_lost(Remote("device"), BridgeError("Malformed reply")),
+  )
   // A peer's own JSON-RPC error is the one remote failure that *is* an
   // answer, and it stays one.
   let refused = ws_reply_failure(
     js_raised(js_error("host refused", rpc_rejection=true)),
   )
   assert_true(bridge_failure(refused) is Refused)
+  assert_false(bridge_connection_lost(Remote("device"), refused))
 }
 
 ///|
@@ -373,24 +522,30 @@ test "a call that never left is not the same as one that went unanswered" {
   // two-state view says the same thing about them — and a caller holding
   // optimistic state then has to keep waiting on a command that provably
   // never reached anything.
-  assert_true(
-    bridge_failure(BridgeUnsent("SeekMoon bridge unavailable")) is Unsent,
-  )
-  assert_true(
-    bridge_failure(BridgeUnsent("SeekMoon connection is down")) is Unsent,
-  )
+  assert_true(bridge_failure(BridgeUnavailable) is Unsent)
+  assert_true(bridge_failure(BridgeConnectionDown) is Unsent)
   // A reply that arrived and could not be decoded went out: the host acted,
   // and it is its answer that was lost.
-  assert_true(
-    bridge_failure(BridgeError("Malformed reply from agent.goal")) is Unknown,
-  )
+  assert_true(bridge_failure(BridgeMalformedReply("agent.command")) is Unknown)
   // Neither is a refusal, which is what keeps the start and steer paths
   // behaving exactly as before.
-  for
-    error in [
-      BridgeUnsent("SeekMoon bridge unavailable"),
-      BridgeError("Malformed reply from agent.goal"),
-    ] {
+  for error in [BridgeUnavailable, BridgeMalformedReply("agent.command")] {
     assert_false(bridge_error_is_definite(error))
   }
+}
+
+///|
+test "account tickets use v2 while the local Dev console keeps its v1 socket" {
+  let previous : @js.Value = @js.globalThis.get_with_string("location")
+  defer @js.globalThis.set_with_string("location", previous)
+  let location = @js.Value::from_json({
+    "host": "relay.test",
+    "protocol": "https:",
+  })
+  @js.globalThis.set_with_string("location", location)
+  assert_eq(
+    ws_url("device-a", ticket="wst_+/="),
+    Some("wss://relay.test/v2/devices/device-a/ws?ticket=wst_%2B%2F%3D"),
+  )
+  assert_eq(ws_url("host"), Some("wss://relay.test/v1/devices/host/ws"))
 }

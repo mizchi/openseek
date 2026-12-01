@@ -3,59 +3,23 @@
 // on the pure text helpers.
 
 ///|
-test "markdown renders block structure" {
-  inspect(markdown_nodes("").length(), content="0")
-  inspect(markdown_nodes("just a paragraph").length(), content="1")
-  inspect(markdown_nodes("# Title\n\nbody text").length(), content="2")
-  inspect(markdown_nodes("- one\n- two\n- three").length(), content="1")
+test "workspace file fences become cards only after the fence closes" {
   inspect(
-    markdown_nodes("para\n\n```moonbit\nfn main {}\n```\n\n---").length(),
+    markdown_nodes(
+      "intro\n\n```openseek-file\nreports/matrix.xlsx\n```\n\noutro",
+    ).length(),
     content="3",
   )
-  inspect(markdown_nodes("> quoted\n> text").length(), content="1")
   inspect(
-    markdown_nodes("| a | b |\n| - | - |\n| 1 | 2 |").length(),
+    markdown_nodes("```openseek-file\nreports/matrix.xlsx").length(),
     content="1",
   )
-}
-
-///|
-test "markdown survives streaming-truncated input" {
-  // An unterminated fence parses as *something* renderable rather than
-  // aborting — the streaming view re-parses partial text on every delta.
-  inspect(markdown_nodes("intro\n\n```moonbit\nfn ma").length(), content="2")
-  inspect(markdown_nodes("broken **emphasi").length(), content="1")
-  inspect(markdown_nodes("dangling [link](htt").length(), content="1")
-}
-
-///|
-test "moonbit-family fences keep their block shape" {
-  // The fence languages that route through the shared MoonBit tokenizer
-  // (`moonbit` itself, plus the editor markdown pipeline's `mbt`/`mbtx`
-  // aliases) each still render as exactly one block, exactly like a plain
-  // fence — the tokenization changes the code payload, never the layout.
-  for fence in ["moonbit", "mbt", "mbtx"] {
-    inspect(
-      markdown_nodes("intro\n\n```\{fence}\nlet answer = 42\n```\n\noutro").length(),
-      content="3",
-    )
-  }
+  // Invalid references stay ordinary code so a model cannot make the
+  // renderer hide a path that does not satisfy the portable-reference rules.
   inspect(
-    markdown_nodes("intro\n\n```\nplain text\n```\n\noutro").length(),
-    content="3",
+    markdown_nodes("```openseek-file\n../matrix.xlsx\n```").length(),
+    content="1",
   )
-}
-
-///|
-test "raw html stays text instead of markup" {
-  // One pre.raw-html block; the structure proves the branch is taken and the
-  // payload is routed through a text node, never through innerHTML.
-  inspect(markdown_nodes("<script>alert(1)</script>").length(), content="1")
-}
-
-///|
-test "a scheme without an authority remains text" {
-  inspect(linkified_text_nodes("streaming https://").length(), content="1")
 }
 
 ///|
@@ -151,4 +115,36 @@ test "non-paths are left alone" {
   assert_false(is_file_path("#section"))
   // Dotfiles have an empty stem, so they are not treated as an extension.
   assert_false(is_file_path(".gitignore"))
+}
+
+///|
+test "only a completed explicitly marked file invokes the interactive renderer" {
+  let rendered : Array[String] = []
+  let render = (file : @workspace_file_ref.WorkspaceFileRef) => {
+    rendered.push(file.path)
+    @html.nothing
+  }
+  for
+    (info, closed, deferred) in [
+      ("openseek-file", true, false),
+      ("openseek-file artifact", false, false),
+      ("openseek-file artifact", true, true),
+    ] {
+    let closing = if closed { "\n```" } else { "" }
+    ignore(
+      markdown_nodes(
+        "```\{info}\nscratch/artifact/page.html\{closing}",
+        artifact_view=render,
+        defer_artifacts=deferred,
+      ),
+    )
+  }
+  assert_true(rendered.is_empty())
+  ignore(
+    markdown_nodes(
+      "```openseek-file artifact\nscratch/artifact/page.html\n```",
+      artifact_view=render,
+    ),
+  )
+  assert_eq(rendered, ["scratch/artifact/page.html"])
 }

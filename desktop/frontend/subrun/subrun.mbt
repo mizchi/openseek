@@ -11,14 +11,15 @@
 /// it is doing right now. Progress is absent until the child has written a
 /// durable record; `run` prevents a lane stranded by a lost finish
 /// notification from leaking into a later turn.
+#derive(Eq, @debug.Debug)
 pub(all) struct Lane {
   id : String
   kind : String
   label : String
-  steps : Int
+  steps : Int32
   activity : String
   run : String?
-} derive(Eq, @debug.Debug)
+}
 
 ///|
 /// The sub-run dock, above the composer: every child this turn is waiting on.
@@ -64,7 +65,7 @@ fn lane_view(lane : Lane) -> @html.Html {
     detail.push(@html.span(class="subrun-activity", text))
   }
   @html.div(
-    class="subrun-lane",
+    class="composer-context-row subrun-lane",
     title="\{lane.kind} \{lane.id}: \{lane.label}",
     [
       @html.span(class="subrun-mark", ""),

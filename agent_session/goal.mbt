@@ -44,19 +44,20 @@ pub const GoalCheckPrefix : String = "[goal check]"
 /// model has to read it as one — but no human typed it. Readers that tell
 /// the user's own words apart from engine-injected input (the visualizer)
 /// need the exact text, so it lives here with the goal vocabulary where the
-/// producer (`cmd/openseek` serve) and its readers cannot drift.
+/// producer (`openseek serve`) and its readers cannot drift.
 pub const GoalContinuePrompt : String =
   #|Continue working toward the standing goal. When it is fully met, record
   #|that by calling the goal tool with status "met".
 
 ///|
 /// A standing goal derived from the durable event log.
+#derive(Debug)
 struct StandingGoal {
   text : String
   answered_since_set : Bool
-  set_sequence : Int
+  set_sequence : Int32
   blocked : Bool
-} derive(Debug)
+}
 
 ///|
 /// The goal text as it was set (may span lines when set over the wire).
@@ -68,7 +69,7 @@ pub fn StandingGoal::text(self : StandingGoal) -> String {
 /// Sequence of the set marker event that established this goal. Marker
 /// identity for consumers that must distinguish "this exact set persisted"
 /// from "an identical-text goal was already standing" — text alone cannot.
-pub fn StandingGoal::set_sequence(self : StandingGoal) -> Int {
+pub fn StandingGoal::set_sequence(self : StandingGoal) -> Int32 {
   self.set_sequence
 }
 
@@ -90,12 +91,13 @@ pub fn StandingGoal::blocked(self : StandingGoal) -> Bool {
 
 ///|
 /// A goal marker recognized in a runtime notice.
+#derive(Debug)
 pub enum GoalMarker {
   GoalSet(String)
   GoalCleared
   GoalBlocked(String)
   GoalUnblocked
-} derive(Debug)
+}
 
 ///|
 /// Parse a runtime-notice content as a goal marker, if it is one. The set
@@ -134,7 +136,7 @@ pub fn Session::current_goal(self : Session) -> StandingGoal? {
   // first one encountered before the set marker decides `blocked`, and
   // `blocked_decided` freezes it so an older transition cannot override it.
   let mut blocked_decided = false
-  let covered : Array[(Int, Int)] = []
+  let covered : Array[(Int32, Int32)] = []
   for index in (events.length() - 1)>=..0 {
     let event = events[index]
     match event.item() {
@@ -194,10 +196,11 @@ const GoalBaselinePrefix : String = "[goal baseline]"
 /// The workspace snapshot recorded when a goal was set: the commit the
 /// worktree sat on, and whether the worktree was already dirty — the
 /// review gate's audit anchor and its attribution caveat.
+#derive(Debug, Eq)
 pub(all) struct GoalBaseline {
   sha : String
   dirty : Bool
-} derive(Debug, Eq)
+}
 
 ///|
 /// Render the baseline notice content for `sha`/`dirty`.
@@ -213,17 +216,20 @@ pub fn parse_goal_baseline(content : String) -> GoalBaseline? {
   guard content.strip_prefix("\{GoalBaselinePrefix} sha=") is Some(rest) else {
     return None
   }
-  guard rest.find(" dirty=") is Some(cut) else { return None }
-  let sha = rest[:cut].to_owned()
-  let dirty = match rest[cut + 7:].to_owned() {
-    "true" => true
-    "false" => false
+  // Either value literal ends the line, and the sha is the unmatched prefix:
+  // the `$` keeps the value the LAST field, so a line with trailing junk
+  // degrades to a plain notice instead of a half-parsed baseline.
+  let (sha, dirty) = lexmatch rest {
+    (re" dirty=true$", before=sha, after=_) => (sha, true)
+    (re" dirty=false$", before=sha, after=_) => (sha, false)
     _ => return None
   }
-  if sha.is_empty() {
+  // The FIRST ` dirty=` is the field separator, so a prefix that still holds
+  // one means the line repeated the field — mangled, not a sha containing it.
+  if sha.is_empty() || sha.contains(" dirty=") {
     return None
   }
-  Some({ sha, dirty, })
+  Some({ sha: sha.to_owned(), dirty, })
 }
 
 ///|
@@ -252,15 +258,3 @@ pub fn Session::current_goal_baseline(self : Session) -> GoalBaseline? {
   }
   None
 }
-
-///|
-pub extend GoalBaseline with Debug::{to_repr}
-
-///|
-pub extend GoalBaseline with Eq::{equal, not_equal}
-
-///|
-pub extend GoalMarker with Debug::{to_repr}
-
-///|
-pub extend StandingGoal with Debug::{to_repr}

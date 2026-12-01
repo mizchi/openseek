@@ -1,60 +1,29 @@
 ///|
-/// Tool definition for `remove`: delete a file the agent created earlier this
-/// session, with a required rationale recorded for auditing.
-///
-/// This fills the one gap in the tool-mediated file API — `read`/`write`/`edit`
-/// exist, but there was no in-workflow way to delete a file. `remove` is
-/// intentionally narrow: it deletes ONLY a file the session's `FileStateMap`
-/// records as `Created` — one the agent itself created this session — so removing
-/// it merely undoes the agent's own work. A pre-existing file (one the agent did
-/// not create this session) is refused. It handles any file type: it is the only
-/// way to delete a source file (the shell sandbox blocks `rm` on source paths),
-/// and the gated path for other files too — a deletion here is provenance-checked
-/// where a `shell` `rm` is not. Deleting a `.mbt`/`.mbt.md` file runs `moon
-/// check`, so a break it causes shows up in the result as after `write`/`edit`.
-/// Each removal carries a required `reason`, recorded in the (durable) result so
-/// a destructive action can be audited later.
-///
-/// `Created` alone is not a delete capability (see `FileStateMap`). Three guards
-/// keep the gate honest: the gate is `created_and_unchanged`, which pairs the
-/// `Created` provenance with a content digest — `remove` reads the file back and
-/// hashes it, so a path rebound to different content since the agent wrote it (a
-/// `git checkout` restoring a tracked file, a `mv` onto the path) is refused, and
-/// an `edit` cannot launder a rebind into a deletable `Created` (`record_edited`
-/// downgrades it); this tool drops the provenance when it removes a file
-/// (`forget`), so a path recreated after a removal reads as unknown; and the kind
-/// check does not follow symlinks, so a path replaced by a link is refused rather
-/// than followed. The digest is a content version — a byte-identical different
-/// file passes, which is harmless — suited to the cooperative environment.
-///
-/// ## Result
-/// - `Respond(ToolOutput("ok: removed <path> (reason: <reason>)"))` when the file
-///   is deleted; a `.mbt`/`.mbt.md` removal also appends module `moon check`
-///   feedback.
-/// - `Respond(ToolOutput("error removing <path>: <reason>", is_error=true))` for
-///   a missing file, a non-regular file, a file the agent did not create this
-///   session (or created but whose content has changed since), or a filesystem
-///   failure.
-/// - `Respond(ToolOutput("error: remove requires ...", is_error=true))` for
-///   invalid arguments.
+/// Remove unchanged session-created files and empty directories automatically.
+/// Other targets require one-shot approval for their location and contents.
+/// This definition owns its file-state locking; do not wrap it in `serialize`.
 pub fn definition(
-  workspace_root? : String = ".",
-  file_state? : @agent_tool.FileStateMap = FileStateMap(),
+  workspace_root~ : String = ".",
+  file_state~ : @agent_tool.FileStateMap = FileStateMap(),
   write_scope? : @write_scope.WriteScope,
+  approval? : @agent_runtime.ApprovalChannel,
 ) -> @agent_tool.AgentToolDefinition {
   AgentToolDefinition(
     name="remove",
+    program_callable=true,
+    owns_file_access=true,
+    can_request_approval=approval is Some(_),
     description=(
-      #|Delete a file the agent created earlier THIS session (tracked in the session's
-      #|file-state record). Only a file the agent itself created this session can be
-      #|removed — a pre-existing file is refused, since deleting it could lose work the
-      #|agent never made; change existing source with edit/multi_edit. Handles any file
-      #|type: the only in-workflow way to delete a source file (the shell sandbox blocks
-      #|rm on source paths), and the provenance-gated path for other files too. Deleting a
-      #|.mbt/.mbt.md file runs moon check so any break it causes is reported. Requires a
-      #|`reason` — a short, non-empty explanation of why the file is deleted — recorded
-      #|with the result for auditing this destructive action; a blank reason is rejected.
-      #|The path must name an existing regular file.
+      #|Delete a file or recursively delete a directory, with a non-empty reason.
+      #|Unchanged session-created files and empty directories are removed automatically.
+      #|Symbolic links, other files and nonempty directories require approval through the permission channel.
+      #|If approval is unavailable, rejected, or cancelled, the target is kept.
+      #|Directory approval covers all contents present when deletion runs, including new entries.
+      #|Unlink symbolic links themselves, including dangling links and links inside a tree.
+      #|Workspace roots, their ancestors, and standalone special files are refused.
+      #|Valid paths outside the write scope require approval for this deletion only.
+      #|Do not bypass a refusal with mbtx.
+      #|Deleting .mbt/.mbt.md also runs moon check and reports its feedback.
     ),
     schema=JsonSchema({
       "type": "object",
@@ -63,9 +32,8 @@ pub fn definition(
         "reason": {
           "type": "string",
           "description": (
-            #|A short, non-empty explanation of why this file is being deleted, recorded
-            #|in the result so a destructive action can be audited later. A blank reason
-            #|is rejected.
+            #|A short, non-empty explanation of why this file or directory is being
+            #|deleted, recorded in the result for auditing. A blank reason is rejected.
           ),
         },
       },
@@ -77,9 +45,61 @@ pub fn definition(
         file_state,
         arguments,
         write_scope?,
+        approval?,
       )
     }),
   )
+}
+
+///|
+#derive(Eq)
+priv struct FileVersion {
+  canonical : String
+  digest : String
+}
+
+///|
+#derive(Eq)
+priv enum NodeVersion {
+  File(FileVersion)
+  Directory(String)
+  Symlink(String)
+}
+
+///|
+#derive(Eq)
+priv struct RemovalVersion {
+  // Postorder: children precede their directory, and the target is last.
+  entries : Array[(String, NodeVersion)]
+}
+
+///|
+fn NodeVersion::location(self : NodeVersion) -> String {
+  match self {
+    File(file) => file.canonical
+    Directory(location) | Symlink(location) => location
+  }
+}
+
+///|
+fn removal_path(workspace_root : String, input : String) -> String raise {
+  let name = @path.Path(input).basename()
+  if name is ("." | "..") {
+    fail("cannot remove . or ..")
+  }
+  guard !name.is_empty() else {
+    return @workspace_path.resolve(workspace_root, input)
+  }
+  // Strip trailing separators before lstat, but let the kernel interpret an
+  // intermediate ".." since its predecessor can be a directory symlink.
+  let separator = @path.sep.to_string()
+  let path = input.trim_end(chars="/" + separator).to_owned()
+  let components = path.replace_all(old=separator, new="/").split("/")
+  if !@path.Path(path).is_absolute() && components.any(part => part == "..") {
+    @workspace_path.join_child(workspace_root, path)
+  } else {
+    @workspace_path.resolve(workspace_root, path)
+  }
 }
 
 ///|
@@ -88,6 +108,7 @@ async fn execute_with_workspace(
   file_state : @agent_tool.FileStateMap,
   arguments : Json,
   write_scope? : @write_scope.WriteScope,
+  approval? : @agent_runtime.ApprovalChannel,
 ) -> @agent_tool.ToolAction {
   let input = @decode.decode(arguments) catch {
     error => {
@@ -98,391 +119,227 @@ async fn execute_with_workspace(
       )
     }
   }
-  let path = @workspace_path.resolve(workspace_root, input.path)
-  // Containment gate for confined (worker) registries: deletion is a
-  // write-class operation. Re-checked immediately before the delete.
-  if write_scope is Some(scope) && scope.deny_reason(path) is Some(reason) {
-    return @agent_tool.respond(
-      "error removing \{path}: write blocked: \{reason}",
-      is_error=true,
-      brief="remove \{@agent_tool.brief_basename(path)}",
-    )
-  }
-  remove_file(path, input, file_state, write_scope?)
-}
-
-///|
-async fn remove_file(
-  path : String,
-  input : @decode.RemoveInput,
-  file_state : @agent_tool.FileStateMap,
-  write_scope? : @write_scope.WriteScope,
-) -> @agent_tool.ToolAction {
-  let fail_brief = "remove \{@agent_tool.brief_basename(path)}"
-  fn err(message : String) -> @agent_tool.ToolAction {
+  fn removal_error(path : String, message : String) -> @agent_tool.ToolAction {
     @agent_tool.respond(
       "error removing \{path}: \{message}",
       is_error=true,
-      brief=fail_brief,
+      brief=@agent_tool.brief_line("remove \{input.path}"),
     )
   }
 
-  let exists = @fs.exists(path)
-  if !exists {
-    return err("no such file")
+  let path = removal_path(workspace_root, input.path) catch {
+    error =>
+      return removal_error(input.path, @tool_error.failure_message("\{error}"))
   }
-  // Classify the final component WITHOUT following a symlink: a path replaced by
-  // a symlink since `write` recorded it must be refused, not followed to whatever
-  // it now points at.
-  let kind = @fs.kind(path, follow_symlink=false)
-  guard kind is Regular else {
-    return err("not a regular file; remove deletes regular files")
-  }
-  // The gate is two steps. First the CHEAP provenance check: a path the agent
-  // never created (or only modified) is rejected without reading the file — so a
-  // mistaken call against a large or binary pre-existing asset does not load and
-  // decode it just to reject it.
-  guard file_state.get(path) is Some(Created) else {
-    return err(
-      "not created by the agent this session — only a file the agent itself created this session can be removed; change existing source with edit/multi_edit",
+  file_state.with_access(() => {
+    let target = inspect_node(path)
+    let directory = target is Directory(_)
+    let reason = match target {
+      Directory(location) => {
+        if @workspace_path.is_under_workspace_root(
+            location,
+            @fs.realpath(workspace_root),
+          ) {
+          return removal_error(
+            path, "cannot remove the workspace root or its ancestors",
+          )
+        }
+        if automatic_directory(path, file_state, write_scope?) is Some(version) {
+          guard automatic_directory(path, file_state, write_scope?) ==
+            Some(version) else {
+            return removal_error(path, "directory changed before deletion")
+          }
+          return delete_directory(
+            path,
+            input,
+            version,
+            file_state,
+            write_scope?,
+          )
+        }
+        Some(
+          "recursive directory deletion: all contents present at deletion will be removed",
+        )
+      }
+      Symlink(_) => Some("unlink symbolic link")
+      File(file) => {
+        if input.path.has_suffix("/") ||
+          input.path.has_suffix(@path.sep.to_string()) {
+          return removal_error(path, "not a directory")
+        }
+        if file_state.created_and_unchanged(path, file.digest) {
+          None
+        } else if file_state.get(path) is Some(Created) {
+          Some("the file's content has changed since the agent last wrote it")
+        } else {
+          Some("the file is not recorded as created by the agent this session")
+        }
+      }
+    }
+    let _ = @permission.authorize(
+      RemoveEntry(path, location=target.location()),
+      tool_name="remove",
+      arguments={ "path": path, "reason": input.reason },
+      file_state~,
+      write_scope?,
+      approval?,
+      reason?,
     )
+    guard inspect_node(path) == target else {
+      return removal_error(
+        path, "target changed while awaiting approval; reconsider and request approval again",
+      )
+    }
+    if directory {
+      // Recursive removal can partially succeed. Drop stale creation records
+      // even if a later filesystem operation fails.
+      file_state.forget_tree(path)
+      @fs.remove(target.location(), recursive=true)
+    } else {
+      @fs.remove(if target is Symlink(location) { location } else { path })
+      file_state.forget(path)
+      file_state.forget_directory(path)
+    }
+    removed(path, input, directory~)
+  }) catch {
+    error => removal_error(path, @tool_error.failure_message("\{error}"))
   }
-  // It IS recorded `Created`. Now confirm its CONTENT is still what the agent
-  // wrote: read the file back and digest it. A path rebound to different content
-  // since the agent wrote it (a `git checkout` restoring a tracked file, a `mv`)
-  // fails this and is refused. `record_edited` already downgrades a `Created`
-  // file rebound before an edit, so an edit cannot launder a rebind either.
-  let current_text = @fs.read_file(path).text()
-  guard file_state.created_and_unchanged(
-    path,
-    @agent_tool.content_digest(current_text),
-  ) else {
-    return err(
-      (
-        #|the agent created this file this session but its content has changed since
-        #|(rebound or externally modified) — refusing to remove what may no longer be the
-        #|file it created
-      ),
-    )
+}
+
+///|
+async fn inspect_file(path : String) -> FileVersion {
+  {
+    canonical: @fs.realpath(path),
+    digest: @crypto.bytes_to_hex_string(@crypto.sha256(@fs.read_binary(path))),
   }
-  // Containment re-check at the moment of deleting: the early gate decided on
-  // filesystem state that awaits ago may have changed underneath the tool.
-  if write_scope is Some(scope) && scope.deny_reason(path) is Some(reason) {
-    return err("write blocked: \{reason}")
+}
+
+///|
+async fn inspect_node(
+  path : String,
+  write_scope? : @write_scope.WriteScope,
+) -> NodeVersion {
+  let kind = @fs.kind(path, follow_symlink=false) catch {
+    @os_error.OsError(NotFound, ..) => fail("no such file")
+    err => raise err
   }
-  @fs.remove(path)
-  // Drop the provenance so a path recreated after this removal is not treated as
-  // still agent-created — otherwise a later remove could delete a different file
-  // that happens to land at the same path.
-  file_state.forget(path)
-  // Record the rationale in the (durable) result for auditing, and append module
-  // `moon check` feedback when a source file was removed — a deletion can break
-  // the build just as an edit can.
-  let summary = "ok: removed \{path} (reason: \{input.reason})"
-  let content = @auto_check.append_summary(path, summary)
+  let node = match kind {
+    SymLink => {
+      let entry = @path.Path(path)
+      let parent = @fs.realpath(entry.dirname().to_string())
+      Symlink(
+        @path.Path(parent).join(Path(entry.basename().to_owned())).to_string(),
+      )
+    }
+    Directory => Directory(@fs.realpath(path))
+    Regular => File(inspect_file(path))
+    _ => fail("cannot remove special files")
+  }
+  if write_scope is Some(scope) &&
+    scope.check_entry(path, node.location()) is Some(reason) {
+    fail("write blocked: \{reason}")
+  }
+  node
+}
+
+///|
+async fn automatic_directory(
+  target_path : String,
+  file_state : @agent_tool.FileStateMap,
+  write_scope? : @write_scope.WriteScope,
+) -> RemovalVersion? {
+  let entries = []
+  async fn visit(path : String) -> Bool {
+    let node = match @fs.kind(path, follow_symlink=false) {
+      Directory => Directory(@fs.realpath(path))
+      Regular if file_state.get(path) is Some(Created) => {
+        let file = inspect_file(path)
+        guard file_state.created_and_unchanged(path, file.digest) else {
+          return false
+        }
+        File(file)
+      }
+      _ => return false
+    }
+    if write_scope is Some(scope) &&
+      scope.check_entry(path, node.location()) is Some(_) {
+      return false
+    }
+    if node is Directory(location) {
+      if !file_state.created_directory(path) {
+        guard path == target_path else { return false }
+        let dir = @fs.opendir(location)
+        defer dir.close()
+        guard dir.next(include_hidden=true) is None else { return false }
+        entries.push((path, node))
+        return true
+      }
+      for name in @fs.readdir(path, include_hidden=true, sort=true) {
+        let child = if @path.sep == '/' {
+          @workspace_path.join_child(path, name)
+        } else {
+          @workspace_path.join_child_preserving_separator(path, name)
+        }
+        guard visit(child) else { return false }
+      }
+    }
+    entries.push((path, node))
+    true
+  }
+  if visit(target_path) {
+    Some({ entries, })
+  } else {
+    None
+  }
+}
+
+///|
+async fn delete_directory(
+  path : String,
+  input : @decode.RemoveInput,
+  version : RemovalVersion,
+  file_state : @agent_tool.FileStateMap,
+  write_scope? : @write_scope.WriteScope,
+) -> @agent_tool.ToolAction {
+  // Delete only the reviewed entries. Never use recursive rmdir, which could
+  // silently include new files added by an external writer after the recheck.
+  for (entry, expected) in version.entries {
+    guard inspect_node(entry, write_scope?) == expected else {
+      fail("directory changed during deletion; remaining entries were kept")
+    }
+    match expected {
+      File(_) | Symlink(_) => {
+        @fs.remove(entry)
+        file_state.forget(entry)
+      }
+      Directory(_) => {
+        @fs.remove(entry)
+        file_state.forget_directory(entry)
+      }
+    }
+  }
   @agent_tool.respond(
-    content,
+    "ok: recursively removed \{path} (reason: \{input.reason})",
     brief=@agent_tool.brief_line("removed \{input.path}"),
   )
 }
 
 ///|
-/// The digest `remove` will compute for the file at `path` — read it back and
-/// hash it — so a test records the same identity the delete gate revalidates
-/// against. Returns `""` for a path that cannot be read (e.g. a missing-file
-/// test, where the gate is never reached).
-async fn recorded_digest(path : String) -> String {
-  @agent_tool.content_digest(@fs.read_file(path).text()) catch {
-    error if @async.is_being_cancelled() => raise error
-    _ => ""
-  }
-}
-
-///|
-/// Run the `remove` tool bound to a shared file-state map — the shape every test
-/// drives.
-async fn run_remove(
-  file_state : @agent_tool.FileStateMap,
-  arguments : Json,
+async fn removed(
+  path : String,
+  input : @decode.RemoveInput,
+  directory~ : Bool,
 ) -> @agent_tool.ToolAction {
-  match definition(file_state~).execute {
-    Async(run) => run(arguments)
-    Sync(_) => fail("remove tool should be async")
-  }
-}
-
-///|
-async test "remove deletes a file the agent created this session, recording why" {
-  @vfs.with_tmpdir(dir => {
-    @vfs.FileSystem({ "scratch.mbt": "pub fn f() -> Int { 1 }\n" }).write_to(
-      dir,
-    )
-    let path = "\{dir}/scratch.mbt"
-    // The map records the create, as `write` would have.
-    let state = @agent_tool.FileStateMap()
-    state.record_created(path, recorded_digest(path))
-    let result = run_remove(state, {
-      "path": path,
-      "reason": "scratch no longer needed",
-    })
-    guard result is Respond(output) else { fail("expected Respond") }
-    assert_false(output.is_error)
-    // The rationale is recorded in the durable result for auditing.
-    assert_eq(
-      output.content,
-      "ok: removed \{path} (reason: scratch no longer needed)",
-    )
-    assert_false(@fs.exists(path))
-  })
-}
-
-///|
-async test "remove keeps deleting a created file it later edited" {
-  @vfs.with_tmpdir(dir => {
-    @vfs.FileSystem({ "grown.mbt": "pub fn f() -> Int { 1 }\n" }).write_to(dir)
-    let path = "\{dir}/grown.mbt"
-    let state = @agent_tool.FileStateMap()
-    // Created then modified this session: record_modified must not downgrade it.
-    state.record_created(path, recorded_digest(path))
-    state.record_modified(path, recorded_digest(path))
-    let result = run_remove(state, { "path": path, "reason": "undo" })
-    guard result is Respond(output) else { fail("expected Respond") }
-    assert_false(output.is_error)
-    assert_false(@fs.exists(path))
-  })
-}
-
-///|
-async test "remove deletes a non-source file the agent created" {
-  @vfs.with_tmpdir(dir => {
-    // The gate is provenance, not file type: a created .txt is deletable too
-    // (and this path is gated, unlike a bare shell `rm`).
-    @vfs.FileSystem({ "notes.txt": "scratch" }).write_to(dir)
-    let path = "\{dir}/notes.txt"
-    let state = @agent_tool.FileStateMap()
-    state.record_created(path, recorded_digest(path))
-    let result = run_remove(state, { "path": path, "reason": "temp file" })
-    guard result is Respond(output) else { fail("expected Respond") }
-    assert_false(output.is_error)
-    assert_false(@fs.exists(path))
-  })
-}
-
-///|
-async test "remove refuses a pre-existing file it did not create" {
-  @vfs.with_tmpdir(dir => {
-    @vfs.FileSystem({ "lib.mbt": "pub fn g() -> Int { 0 }\n" }).write_to(dir)
-    let path = "\{dir}/lib.mbt"
-    // Empty state: the agent did not create this file this session.
-    let state = @agent_tool.FileStateMap()
-    let result = run_remove(state, { "path": path, "reason": "cleanup" })
-    guard result is Respond(output) else { fail("expected Respond") }
-    assert_true(output.is_error)
-    assert_true(
-      output.content.contains("not created by the agent this session"),
-    )
-    assert_true(@fs.exists(path))
-  })
-}
-
-///|
-async test "remove refuses a file the agent only modified" {
-  @vfs.with_tmpdir(dir => {
-    @vfs.FileSystem({ "edited.mbt": "pub fn h() -> Int { 2 }\n" }).write_to(dir)
-    let path = "\{dir}/edited.mbt"
-    let state = @agent_tool.FileStateMap()
-    state.record_modified(path, recorded_digest(path))
-    let result = run_remove(state, { "path": path, "reason": "cleanup" })
-    guard result is Respond(output) else { fail("expected Respond") }
-    assert_true(output.is_error)
-    assert_true(
-      output.content.contains("not created by the agent this session"),
-    )
-    assert_true(@fs.exists(path))
-  })
-}
-
-///|
-async test "remove refuses a created file whose identity no longer matches" {
-  @vfs.with_tmpdir(dir => {
-    @vfs.FileSystem({ "lib.mbt": "pub fn f() -> Int { 1 }\n" }).write_to(dir)
-    let path = "\{dir}/lib.mbt"
-    let state = @agent_tool.FileStateMap()
-    // Record a digest that cannot match the file's actual content, standing in
-    // for a path rebound to a DIFFERENT file since the agent wrote it (e.g. a
-    // `git checkout` restoring a tracked file). The gate must refuse rather than
-    // delete what may no longer be the agent's file.
-    state.record_created(
+  let summary = if directory {
+    "ok: recursively removed \{path} (reason: \{input.reason})"
+  } else {
+    @auto_check.append_summary(
       path,
-      @agent_tool.content_digest("different content\n"),
+      "ok: removed \{path} (reason: \{input.reason})",
     )
-    let result = run_remove(state, { "path": path, "reason": "cleanup" })
-    guard result is Respond(output) else { fail("expected Respond") }
-    assert_true(output.is_error)
-    assert_true(output.content.contains("content has changed since"))
-    assert_true(@fs.exists(path))
-  })
-}
-
-///|
-async test "remove reports a missing file" {
-  @vfs.with_tmpdir(dir => {
-    let path = "\{dir}/ghost.mbt"
-    let state = @agent_tool.FileStateMap()
-    state.record_created(path, recorded_digest(path))
-    let result = run_remove(state, { "path": path, "reason": "cleanup" })
-    guard result is Respond(output) else { fail("expected Respond") }
-    assert_true(output.is_error)
-    assert_true(output.content.contains("no such file"))
-  })
-}
-
-///|
-async test "remove refuses a directory" {
-  @vfs.with_tmpdir(dir => {
-    let path = "\{dir}/pkg.mbt"
-    @fs.mkdir(path, recursive=true)
-    let state = @agent_tool.FileStateMap()
-    state.record_created(path, recorded_digest(path))
-    let result = run_remove(state, { "path": path, "reason": "cleanup" })
-    guard result is Respond(output) else { fail("expected Respond") }
-    assert_true(output.is_error)
-    assert_true(output.content.contains("not a regular file"))
-    assert_true(@fs.exists(path))
-  })
-}
-
-///|
-async test "remove refuses a path recreated after an earlier removal" {
-  @vfs.with_tmpdir(dir => {
-    @vfs.FileSystem({ "redo.mbt": "pub fn a() -> Int { 1 }\n" }).write_to(dir)
-    let path = "\{dir}/redo.mbt"
-    let state = @agent_tool.FileStateMap()
-    state.record_created(path, recorded_digest(path))
-    // The first removal succeeds and drops the provenance.
-    let first = run_remove(state, { "path": path, "reason": "undo" })
-    guard first is Respond(ok) else { fail("expected Respond") }
-    assert_false(ok.is_error)
-    assert_false(@fs.exists(path))
-    // Something OTHER than the agent's tools recreates the same path.
-    @vfs.FileSystem({ "redo.mbt": "pub fn b() -> Int { 2 }\n" }).write_to(dir)
-    // The stale Created must not authorize deleting this different file.
-    let second = run_remove(state, { "path": path, "reason": "undo again" })
-    guard second is Respond(output) else { fail("expected Respond") }
-    assert_true(output.is_error)
-    assert_true(
-      output.content.contains("not created by the agent this session"),
-    )
-    assert_true(@fs.exists(path))
-  })
-}
-
-///|
-async test "remove refuses a path replaced by a symlink" {
-  @vfs.with_tmpdir(dir => {
-    @vfs.FileSystem({ "target.mbt": "pub fn t() -> Int { 0 }\n" }).write_to(dir)
-    let target = "\{dir}/target.mbt"
-    // The path the agent created is now a symlink to another file.
-    let link = "\{dir}/alias.mbt"
-    @fs.symlink(target~, link)
-    let state = @agent_tool.FileStateMap()
-    state.record_created(link, recorded_digest(link))
-    let result = run_remove(state, { "path": link, "reason": "cleanup" })
-    guard result is Respond(output) else { fail("expected Respond") }
-    assert_true(output.is_error)
-    assert_true(output.content.contains("not a regular file"))
-    // The kind check does not follow the link, so neither it nor its target is
-    // removed.
-    assert_true(@fs.exists(link))
-    assert_true(@fs.exists(target))
-  })
-}
-
-///|
-async test "remove rejects missing path" {
-  let state = @agent_tool.FileStateMap()
-  let result = run_remove(state, { "reason": "cleanup" })
-  guard result is Respond(output) else { fail("expected Respond") }
-  assert_eq(output.content, "error: remove requires arguments.path")
-  assert_true(output.is_error)
-}
-
-///|
-async test "remove rejects a missing reason" {
-  @vfs.with_tmpdir(dir => {
-    @vfs.FileSystem({ "x.mbt": "pub fn x() -> Int { 0 }\n" }).write_to(dir)
-    let path = "\{dir}/x.mbt"
-    let state = @agent_tool.FileStateMap()
-    state.record_created(path, recorded_digest(path))
-    // A destructive action must carry a rationale — no delete without one.
-    let result = run_remove(state, { "path": path })
-    guard result is Respond(output) else { fail("expected Respond") }
-    assert_eq(output.content, "error: remove requires arguments.reason")
-    assert_true(output.is_error)
-    assert_true(@fs.exists(path))
-  })
-}
-
-///|
-async test "remove rejects a blank reason" {
-  @vfs.with_tmpdir(dir => {
-    @vfs.FileSystem({ "y.mbt": "pub fn y() -> Int { 0 }\n" }).write_to(dir)
-    let path = "\{dir}/y.mbt"
-    let state = @agent_tool.FileStateMap()
-    state.record_created(path, recorded_digest(path))
-    // A whitespace-only rationale would produce an empty audit entry, so it is
-    // rejected just like a missing one. Includes Unicode whitespace (a
-    // non-breaking and an ideographic space) that ASCII `trim` would miss.
-    let result = run_remove(state, {
-      "path": path,
-      "reason": "\u{00a0} \u{3000}",
-    })
-    guard result is Respond(output) else { fail("expected Respond") }
-    assert_eq(
-      output.content,
-      "error: remove requires arguments.reason to be a non-empty explanation",
-    )
-    assert_true(output.is_error)
-    assert_true(@fs.exists(path))
-  })
-}
-
-///|
-async test "a write scope confines remove to its allowed paths" {
-  @vfs.with_tmpdir(prefix="openseek-remove-scope-", dir => {
-    @vfs.FileSystem({ "lib/mine.txt": "m\n", "other/mine.txt": "m\n" }).write_to(
-      dir,
-    )
-    // Both files carry agent-created provenance, so only the scope decides.
-    let state = @agent_tool.FileStateMap()
-    state.record_created(
-      "\{dir}/lib/mine.txt",
-      recorded_digest("\{dir}/lib/mine.txt"),
-    )
-    state.record_created(
-      "\{dir}/other/mine.txt",
-      recorded_digest("\{dir}/other/mine.txt"),
-    )
-    guard @write_scope.WriteScope::create(root=dir, allowed_paths=["lib"])
-      is Ok(scope) else {
-      fail("expected the scope to build")
-    }
-    let run = match
-      definition(workspace_root=dir, file_state=state, write_scope=scope).execute {
-      Async(execute) => execute
-      Sync(_) => fail("remove tool should be async")
-    }
-    guard run({ "path": "other/mine.txt", "reason": "test" })
-      is Respond(blocked) else {
-      fail("expected Respond")
-    }
-    assert_true(blocked.is_error)
-    assert_true(blocked.content.contains("write blocked"))
-    assert_true(@fs.exists("\{dir}/other/mine.txt"))
-    guard run({ "path": "lib/mine.txt", "reason": "test" }) is Respond(admitted) else {
-      fail("expected Respond")
-    }
-    assert_false(admitted.is_error)
-    assert_false(@fs.exists("\{dir}/lib/mine.txt"))
-  })
+  }
+  @agent_tool.respond(
+    summary,
+    brief=@agent_tool.brief_line("removed \{input.path}"),
+  )
 }

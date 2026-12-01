@@ -65,9 +65,9 @@ async test "native hover requires exact disk state and runs ordinary moon ide ho
   @async.with_task_group() <| group => {
     let root = @fs.tmpdir(prefix="editor-hover-fresh")
     group.add_defer() <| () => {
-      @async.protect_from_cancel(() => @fs.rmdir(root, recursive=true))
+      @async.protect_from_cancel(() => @fs.remove(root, recursive=true))
     }
-    @fs.write_file(
+    @fs.write_text(
       "\{root}/main.mbt",
       "pub fn old {}\r\n",
       create_mode=CreateOrTruncate,
@@ -78,19 +78,17 @@ async test "native hover requires exact disk state and runs ordinary moon ide ho
       Ref(root),
       moon_command="unused",
     )
-    let seen : Ref[Array[String]] = Ref([])
+    let mut seen : Array[String] = []
     let hover = provider.provide_hover_with_runner(model, Position(1, 8), (
       _root,
       args,
     ) => {
-      seen.val = args
+      seen = args
       Some((0, hover_test_output()))
     })
     assert_true(hover is Some(_))
-    assert_eq(seen.val, [
-      "ide", "hover", "--loc", "main.mbt:1:8", "--output-json",
-    ])
-    assert_false(seen.val.contains("--no-check"))
+    assert_eq(seen, ["ide", "hover", "--loc", "main.mbt:1:8", "--output-json"])
+    assert_false(seen.contains("--no-check"))
   }
 }
 
@@ -99,9 +97,9 @@ async test "native hover skips command for a mismatched request revision" {
   @async.with_task_group() <| group => {
     let root = @fs.tmpdir(prefix="editor-hover-mismatch")
     group.add_defer() <| () => {
-      @async.protect_from_cancel(() => @fs.rmdir(root, recursive=true))
+      @async.protect_from_cancel(() => @fs.remove(root, recursive=true))
     }
-    @fs.write_file(
+    @fs.write_text(
       "\{root}/main.mbt",
       "pub fn old {}\n",
       create_mode=CreateOrTruncate,
@@ -137,9 +135,9 @@ async test "native hover drops a disk change during the command" {
   @async.with_task_group() <| group => {
     let root = @fs.tmpdir(prefix="editor-hover-race")
     group.add_defer() <| () => {
-      @async.protect_from_cancel(() => @fs.rmdir(root, recursive=true))
+      @async.protect_from_cancel(() => @fs.remove(root, recursive=true))
     }
-    @fs.write_file(
+    @fs.write_text(
       "\{root}/main.mbt",
       "pub fn old {}\n",
       create_mode=CreateOrTruncate,
@@ -160,7 +158,7 @@ async test "native hover drops a disk change during the command" {
       })
     })
     started.acquire()
-    @fs.write_file(
+    @fs.write_text(
       "\{root}/main.mbt",
       "pub fn new {}\n",
       create_mode=CreateOrTruncate,
@@ -175,9 +173,9 @@ async test "native document reads reuse one coherent text and revision snapshot"
   @async.with_task_group() <| group => {
     let root = @fs.tmpdir(prefix="editor-document-snapshot")
     group.add_defer() <| () => {
-      @async.protect_from_cancel(() => @fs.rmdir(root, recursive=true))
+      @async.protect_from_cancel(() => @fs.remove(root, recursive=true))
     }
-    @fs.write_file(
+    @fs.write_text(
       "\{root}/main.mbt",
       "pub fn main {}\r\n",
       create_mode=CreateOrTruncate,
@@ -205,10 +203,14 @@ async test "native coherent snapshot rejects invalid utf8 and disappearing entri
   @async.with_task_group() <| group => {
     let root = @fs.tmpdir(prefix="editor-document-invalid")
     group.add_defer() <| () => {
-      @async.protect_from_cancel(() => @fs.rmdir(root, recursive=true))
+      @async.protect_from_cancel(() => @fs.remove(root, recursive=true))
     }
     let invalid = Bytes::from_array([0xff, 0xfe])
-    @fs.write_file("\{root}/invalid.mbt", invalid, create_mode=CreateOrTruncate)
+    @fs.write_binary(
+      "\{root}/invalid.mbt",
+      invalid,
+      create_mode=CreateOrTruncate,
+    )
     let invalid_path = freshness_test_path("invalid.mbt")
     assert_true(read_native_disk_snapshot(root, invalid_path) is None)
     match read_native_text_file(root, invalid_path) {
@@ -232,8 +234,8 @@ priv struct CheckPublishEvent {
 
 ///|
 priv struct ControlledCheck {
-  calls : Ref[Int]
-  started : @aqueue.Queue[Int]
+  calls : Ref[Int32]
+  started : @aqueue.Queue[Int32]
   release_gate : @aqueue.Queue[String]
 }
 
@@ -274,7 +276,7 @@ fn controlled_diagnostics(
 }
 
 ///|
-fn check_event_count(events : Array[CheckPublishEvent], uri : String) -> Int {
+fn check_event_count(events : Array[CheckPublishEvent], uri : String) -> Int32 {
   for event in events; count = 0 {
     if event.uri == uri {
       continue count + 1
@@ -315,9 +317,9 @@ async test "moon check replays only an exact producing document state" {
   @async.with_task_group() <| group => {
     let root = @fs.tmpdir(prefix="editor-check-replay")
     group.add_defer() <| () => {
-      @async.protect_from_cancel(() => @fs.rmdir(root, recursive=true))
+      @async.protect_from_cancel(() => @fs.remove(root, recursive=true))
     }
-    @fs.write_file(
+    @fs.write_text(
       "\{root}/main.mbt",
       "pub fn old {}\n",
       create_mode=CreateOrTruncate,
@@ -345,7 +347,7 @@ async test "moon check replays only an exact producing document state" {
     assert_eq(events.length(), 2)
     assert_eq(events[1].revision, old_document.revision)
 
-    @fs.write_file(
+    @fs.write_text(
       "\{root}/main.mbt",
       "pub fn new {}\n",
       create_mode=CreateOrTruncate,
@@ -370,9 +372,9 @@ async test "document sync during moon check discards output and reruns once" {
   @async.with_task_group() <| group => {
     let root = @fs.tmpdir(prefix="editor-check-sync-race")
     group.add_defer() <| () => {
-      @async.protect_from_cancel(() => @fs.rmdir(root, recursive=true))
+      @async.protect_from_cancel(() => @fs.remove(root, recursive=true))
     }
-    @fs.write_file(
+    @fs.write_text(
       "\{root}/main.mbt",
       "pub fn old {}\n",
       create_mode=CreateOrTruncate,
@@ -390,7 +392,7 @@ async test "document sync during moon check discards output and reruns once" {
     diagnostics.note_document(old_document)
     diagnostics.schedule(task => group.spawn_bg(task))
     assert_eq(control.started.get(), 1)
-    @fs.write_file(
+    @fs.write_text(
       "\{root}/main.mbt",
       "pub fn new {}\n",
       create_mode=CreateOrTruncate,
@@ -415,9 +417,9 @@ async test "disk-only change during moon check reruns and publishes nothing" {
   @async.with_task_group() <| group => {
     let root = @fs.tmpdir(prefix="editor-check-disk-race")
     group.add_defer() <| () => {
-      @async.protect_from_cancel(() => @fs.rmdir(root, recursive=true))
+      @async.protect_from_cancel(() => @fs.remove(root, recursive=true))
     }
-    @fs.write_file(
+    @fs.write_text(
       "\{root}/main.mbt",
       "pub fn old {}\n",
       create_mode=CreateOrTruncate,
@@ -433,7 +435,7 @@ async test "disk-only change during moon check reruns and publishes nothing" {
     diagnostics.note_document(document)
     diagnostics.schedule(task => group.spawn_bg(task))
     assert_eq(control.started.get(), 1)
-    @fs.write_file(
+    @fs.write_text(
       "\{root}/main.mbt",
       "pub fn new {}\n",
       create_mode=CreateOrTruncate,
@@ -452,9 +454,9 @@ async test "stable incompatible rerun preserves a prior published set silently" 
   @async.with_task_group() <| group => {
     let root = @fs.tmpdir(prefix="editor-check-preserve")
     group.add_defer() <| () => {
-      @async.protect_from_cancel(() => @fs.rmdir(root, recursive=true))
+      @async.protect_from_cancel(() => @fs.remove(root, recursive=true))
     }
-    @fs.write_file(
+    @fs.write_text(
       "\{root}/main.mbt",
       "pub fn old {}\n",
       create_mode=CreateOrTruncate,
@@ -476,7 +478,7 @@ async test "stable incompatible rerun preserves a prior published set silently" 
 
     diagnostics.schedule(task => group.spawn_bg(task))
     assert_eq(control.started.get(), 2)
-    @fs.write_file(
+    @fs.write_text(
       "\{root}/main.mbt",
       "pub fn new {}\n",
       create_mode=CreateOrTruncate,
@@ -503,14 +505,14 @@ async test "historical incompatible document does not suppress active diagnostic
   @async.with_task_group() <| group => {
     let root = @fs.tmpdir(prefix="editor-check-per-document")
     group.add_defer() <| () => {
-      @async.protect_from_cancel(() => @fs.rmdir(root, recursive=true))
+      @async.protect_from_cancel(() => @fs.remove(root, recursive=true))
     }
-    @fs.write_file(
+    @fs.write_text(
       "\{root}/historical.mbt",
       "pub fn historical {}\n",
       create_mode=CreateOrTruncate,
     )
-    @fs.write_file(
+    @fs.write_text(
       "\{root}/active.mbt",
       "pub fn active {}\n",
       create_mode=CreateOrTruncate,
@@ -611,12 +613,12 @@ async test "moon check schedule restores running after collector failure" {
   }
   @async.with_task_group() <| group => {
     let task = group.spawn(() => run(), allow_failure=true)
-    let caught = Ref(false)
+    let mut caught = false
     task.wait() catch {
-      CheckCollectorFailure => caught.val = true
+      CheckCollectorFailure => caught = true
       _ => ()
     }
-    assert_true(caught.val)
+    assert_true(caught)
     assert_false(diagnostics.running.val)
   }
 }
@@ -643,11 +645,11 @@ async test "moon check schedule restores running after cancellation" {
     let task = group.spawn(() => run(), allow_failure=true)
     started.get()
     task.cancel()
-    let cancelled = Ref(false)
+    let mut cancelled = false
     task.wait() catch {
-      error => cancelled.val = @async.is_cancellation_error(error)
+      error => cancelled = error is @async.WaitedTaskAlreadyCancelled
     }
-    assert_true(cancelled.val)
+    assert_true(cancelled)
     assert_false(diagnostics.running.val)
   }
 }

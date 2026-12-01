@@ -2,10 +2,13 @@
 /// The service capabilities used by the standalone Markdown surface. This
 /// package owns no CodeEditorWidget and does not import its service façade.
 struct MarkdownViewerServices {
+  localization : @localization.Localization
   languages : @languages.LanguageHandle
   marker_decorations : @markers.MarkerDecorationsHandle
+  agent_feedback : @agent_feedback_api.AgentFeedbackHandle?
   location_opener : @navigation_api.LocationOpenerHandle?
   text_model_resolver : @navigation_api.TextModelResolverHandle?
+  resource_path_label : (@base_common.Uri) -> String?
   preview_factory : @references_browser.ReferencesPeekPreviewFactory?
   launch_async_task : (async () -> Unit noraise) -> Unit
   log_service : @log.LogHandle
@@ -16,15 +19,19 @@ struct MarkdownViewerServices {
 
 ///|
 /// Builds a Markdown-only service bundle. Supplied handles remain caller-owned;
-/// omitted marker services are created and released by this bundle.
+/// omitted marker services are created and released by this bundle. Feedback
+/// requires a supplied handle with the resource enabled by the host.
 pub fn MarkdownViewerServices::MarkdownViewerServices(
+  localization~ : @localization.Localization = Localization(),
   languages? : @languages.LanguageHandle,
   markers? : @markers.MarkerDecorationsSource,
+  agent_feedback? : @agent_feedback_api.AgentFeedbackHandle,
   location_opener? : @navigation_api.LocationOpenerHandle,
   text_model_resolver? : @navigation_api.TextModelResolverHandle,
+  resource_path_label~ : (@base_common.Uri) -> String? = _ => None,
   preview_factory? : @references_browser.ReferencesPeekPreviewFactory,
-  launch_async_task? : (async () -> Unit noraise) -> Unit = task => {
-    @js.async_run(task)
+  launch_async_task~ : (async () -> Unit noraise) -> Unit = task => {
+    @js.Promise::from_async(() => task()) |> ignore
   },
   log_service? : @log.LogHandle,
 ) -> MarkdownViewerServices {
@@ -52,10 +59,13 @@ pub fn MarkdownViewerServices::MarkdownViewerServices(
     Some(Decorations(decorations)) => (decorations, None, None)
   }
   {
+    localization,
     languages,
     marker_decorations,
+    agent_feedback,
     location_opener,
     text_model_resolver,
+    resource_path_label,
     preview_factory,
     launch_async_task,
     log_service,

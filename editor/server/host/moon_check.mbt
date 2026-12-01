@@ -10,7 +10,7 @@ struct MoonCheckDiagnostics {
   collect_check : async () -> String?
   running : Ref[Bool]
   dirty : Ref[Bool]
-  sync_generation : Ref[Int]
+  sync_generation : Ref[Int32]
   /// Exact synced model state per workspace URI.
   documents : Map[String, SyncedDocumentStamp]
   /// Last accepted set per workspace URI, including its producing state.
@@ -35,17 +35,18 @@ priv struct PublishedDiagnosticSet {
 fn new_native_moon_check_diagnostics(
   root : Ref[String],
   publish : (@base_common.Uri, String, Array[@language.Diagnostic]) -> Unit,
-  moon_command? : String = "moon",
+  moon_command~ : String = "moon",
 ) -> MoonCheckDiagnostics {
   new_moon_check_diagnostics(root, publish, () => {
     // `moon check` exits nonzero whenever errors exist, so the exit code is
     // ignored and stdout is parsed unconditionally.
     Some(
-      @process.collect_stdout(
+      @process.run(
         moon_command,
         ["check", "--output-json"],
+        stdout=Collect,
         cwd=normalize_host_path(root.val),
-      ).1.text(),
+      ).stdout_text(),
     ) catch {
       _ => None
     }
@@ -271,7 +272,7 @@ fn parse_moon_check_diagnostics_impl(
   let prefix = "\{normalize_host_path(root)}/"
   let grouped : Map[String, Array[@language.Diagnostic]] = Map([])
   for line in raw.split("\n") {
-    let trimmed = line.trim(char_set="\r\n ").to_owned()
+    let trimmed = line.trim(char_set="\r\n ")
     if trimmed == "" {
       continue
     }
@@ -284,13 +285,13 @@ fn parse_moon_check_diagnostics_impl(
           "loc": String(loc),
           "message": String(message),
           ..
-        }
+        },
       ) => {
         let normalized = normalize_host_path(path)
-        if !normalized.has_prefix(prefix) {
-          continue
+        let relative = match normalized.strip_prefix(prefix) {
+          Some(rest) => rest.to_owned()
+          None => continue
         }
-        let relative = normalized[prefix.length():].to_owned()
         match (parse_moon_loc(loc), @server.remote_document_uri(relative)) {
           (Some(range), Some(uri)) => {
             let diagnostic : @language.Diagnostic = {
@@ -323,13 +324,9 @@ fn check_level_severity(level : String) -> @language.DiagnosticSeverity {
 /// Parses a `moon check` location: `line:col-line:col`, or a bare `line:col`
 /// which degrades to an empty range at that position.
 fn parse_moon_loc(loc : String) -> @base_common.Range? {
-  match loc.find("-") {
-    Some(dash) =>
-      match
-        (
-          parse_check_position(loc[0:dash]),
-          parse_check_position(loc[dash + 1:]),
-        ) {
+  match loc.split_once("-") {
+    Some((start_text, end_text)) =>
+      match (parse_check_position(start_text), parse_check_position(end_text)) {
         (Some(start), Some(end)) =>
           Some(@base_common.Range::from_positions(start, end))
         _ => None
@@ -345,12 +342,12 @@ fn parse_moon_loc(loc : String) -> @base_common.Range? {
 
 ///|
 fn parse_check_position(view : StringView) -> @base_common.Position? {
-  match view.find(":") {
-    Some(colon) => {
+  match view.split_once(":") {
+    Some((line_text, column_text)) => {
       let parsed = Some(
         (
-          @string.parse_int(view[0:colon], base=10),
-          @string.parse_int(view[colon + 1:], base=10),
+          @string.parse_int(line_text, radix=10),
+          @string.parse_int(column_text, radix=10),
         ),
       ) catch {
         _ => None

@@ -73,7 +73,7 @@ fn CodeEditorWidget::folding_enabled(self : CodeEditorWidget) -> Bool {
 /// `FoldingAction.getSelectedLines` (`folding.ts:571`).
 fn CodeEditorWidget::folding_selected_lines(
   self : CodeEditorWidget,
-) -> Array[Int] {
+) -> Array[Int32] {
   self.get_selections().unwrap_or([]).map(s => s.start().line_number)
 }
 
@@ -81,9 +81,8 @@ fn CodeEditorWidget::folding_selected_lines(
 /// The `FoldingAction.runEditorCommand` tail (`folding.ts:562-566`): after
 /// the state change, keep the selection's start on screen.
 fn CodeEditorWidget::folding_reveal_selection(self : CodeEditorWidget) -> Unit {
-  match self.get_selection() {
-    Some(selection) => self.folding_reveal(selection.start())
-    None => ()
+  if self.get_selection() is Some(selection) {
+    self.folding_reveal(selection.start())
   }
 }
 

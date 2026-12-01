@@ -1,37 +1,31 @@
-// The viewer's hover provider: when the pointer rests on a symbol in a `.mbt`
-// file, ask the host's `hover` op (served by `moon ide hover`) and render the
-// reply as a viewer tooltip. The host owns the language tooling, so the
-// front-end only marshals the position and decodes the reply.
+// The viewer's hover provider: when the pointer rests on a symbol in a MoonBit
+// source or standalone script, request Moon IDE hover through the owning
+// Host or Cloud session and render the reply as a Viewer tooltip.
 
 ///|
-/// A viewer model URI this app minted (the `to_string()` of an `openseek`-
-/// scheme `Uri` naming the file's absolute path) — the document key the
+/// A viewer model URI this app minted (the `to_string()` of a Host or Cloud
+/// resource `Uri`) — the document key the
 /// viewer's services (feedback, markers) index by. The newtype keeps
 /// arbitrary strings and filesystem paths out of APIs that mean a viewer
-/// document; mint one with `ModelUri::of`, or wrap only the string form of a
+/// document. Revision/fragment feedback may also retain its Cloud workspace
+/// file identity so it reaches that file's composer. Mint one with
+/// `ModelUri::of`, or wrap only the string form of a
 /// `Uri` that `model_uri_path` just accepted. Read-only outside this
 /// package: the main package carries one in `EditorCommentAdded` and hands
 /// it back to `remove_editor_feedback`, but only this package mints them.
-pub struct ModelUri(String)
-
-///|
-pub fn ModelUri::of(resource : @common.Uri) -> ModelUri {
-  ModelUri(resource.to_string())
+pub struct ModelUri {
+  uri : String
+  feedback_source : @common.Uri?
 }
 
 ///|
-/// The Viewer uses the frontend resource URI itself as its document URI. Its
-/// authority already carries the channel identity, so no platform-sensitive
-/// `file:` conversion is needed in the browser.
-fn model_uri_of(resource : @common.Uri) -> @common.Uri {
-  resource
+fn ModelUri::ModelUri(uri : String, feedback_source? : @common.Uri) -> ModelUri {
+  { uri, feedback_source, }
 }
 
 ///|
-/// The channel a viewer model URI belongs to; `None` for a URI this app did
-/// not mint. A foreign or authority-less URI never falls back to a host.
-fn model_uri_channel(uri : @common.Uri) -> @interop.ChannelId? {
-  @resource.channel(uri)
+pub fn ModelUri::resource(self : ModelUri) -> @common.Uri {
+  self.feedback_source.unwrap_or_else(() => try! @common.Uri::parse(self.uri))
 }
 
 ///|
@@ -40,18 +34,30 @@ fn model_uri_channel(uri : @common.Uri) -> @interop.ChannelId? {
 /// The returned URI is the same typed resource: no browser-host filesystem
 /// conversion is involved.
 fn model_uri_path(uri : @common.Uri) -> @common.Uri? {
-  guard @resource.channel(uri) is Some(_) else { return None }
+  guard @resource.channel(uri) is Some(_) ||
+    (
+      (uri.scheme == "openseek-cloud" || uri.scheme == "openseek-cloud-stdlib") &&
+      !uri.authority.is_empty() &&
+      uri.query.is_empty() &&
+      uri.fragment.is_empty()
+    ) else {
+    return None
+  }
   Some(uri)
 }
 
 ///|
 /// Desktop language features are revision-sensitive today: host operations
-/// read the live checkout named by an `openseek` URI. Token/Tree's Modified
+/// read live workspace/toolchain sources. Token/Tree's Modified
 /// fragments opt in through their distinct scheme and an explicit coordinate
 /// projection; Original and historical schemes remain excluded.
 fn moon_ide_model_selector() -> @language.LanguageSelector {
   LanguageSelectorList([
     LanguageFilter(LanguageFilter(language="moonbit", scheme=@resource.Scheme)),
+    LanguageFilter(LanguageFilter(language="moonbit", scheme="openseek-cloud")),
+    LanguageFilter(
+      LanguageFilter(language="moonbit", scheme="openseek-cloud-stdlib"),
+    ),
     LanguageFilter(
       LanguageFilter(language="moonbit", scheme=SemanticReviewModifiedScheme),
     ),
@@ -77,15 +83,21 @@ impl @language.HoverProvider for LspHoverProvider with fn provide_hover(
   guard moon_ide_model_projection(model) is Some(projection) else {
     return None
   }
+  let version = model.get_version_id()
   let reply = request_hover(
-    owner=projection.context.owner,
-    root=projection.context.root,
+    context=projection.context,
+    document=projection.document,
     path=projection.path,
     // The viewer's Position is 1-based; the host op speaks 0-based LSP coords.
     line=projection.source_line_number(position.line_number) - 1,
     character=position.column - 1,
   ) catch {
     _ => return None
+  }
+  guard !token.is_cancellation_requested() &&
+    projection.is_current(model) &&
+    model.get_version_id() == version else {
+    return None
   }
   HoverProjection::{ reply, model, line_offset: projection.line_offset, }.to_viewer()
 }
@@ -102,22 +114,27 @@ fn register_hover_provider() -> Unit {
 }
 
 ///|
-/// Call the host `hover` op for `path` relative to the explicit absolute
-/// `root`, at a zero-based `line`/`character`.
+/// Query hover for the captured source at zero-based `line`/`character`.
 async fn request_hover(
-  owner~ : @interop.ConversationKey,
-  root~ : @common.Uri,
-  path~ : @pathx.Relative,
-  line~ : Int,
-  character~ : Int,
+  context~ : NavigationContext,
+  document~ : @common.Uri,
+  path~ : String,
+  line~ : Int32,
+  character~ : Int32,
 ) -> @protocol.LspHoverReply {
-  @interop.bridge_request(owner.channel, @commands.lsp_hover, {
-    session: owner.session,
-    root: root.path,
-    path: path.0,
-    line,
-    character,
-  })
+  request_moonide(
+    context,
+    document,
+    @commands.lsp_hover,
+    {
+      session: context.owner.session(),
+      root: context.root.path,
+      path,
+      line,
+      character,
+    },
+    "hover",
+  )
 }
 
 ///|
@@ -126,7 +143,7 @@ async fn request_hover(
 priv struct HoverProjection {
   reply : @protocol.LspHoverReply
   model : @model.TextModel
-  line_offset : Int
+  line_offset : Int32
 }
 
 ///|
@@ -164,46 +181,66 @@ fn HoverProjection::range(self : HoverProjection) -> @common.Range {
 }
 
 ///|
-/// Tell the host the viewer now shows `relative` below its exact editor root,
+// A later refresh of the active file supersedes an older diagnostics request.
+let moon_ide_diagnostics_generation : Ref[Int32] = Ref(0)
+
+///|
+/// Tell the host the viewer now shows `absolute` below its exact editor root,
 /// so its language server syncs the file and starts publishing diagnostics,
 /// then apply whatever it already has. Best-effort: a failed call just leaves
 /// the file without squiggles; live re-analysis still arrives as `diagnostics`
 /// events. v1 covers MoonBit only, the only language with a server behind the
-/// op.
+/// op. Host and Cloud standard-library checks retain the owning project context.
 fn request_diagnostics(
   dispatch : @cmd.Emit[Msg],
-  owner : @interop.ConversationKey,
-  epoch : Int,
+  owner : @interop.ConversationIdentity,
+  epoch : Int32,
   root : @common.Uri,
-  path : @pathx.Relative,
   absolute : @common.Uri,
+  cloud? : CloudFiles,
 ) -> @cmd.Cmd {
-  @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
-      let reply = request_lsp_open(owner~, root~, path~) catch { _ => return }
-      // An absent `diagnostics` field means the host's check could not run:
-      // keep the markers we have rather than clearing them with fake "no
-      // problems".
-      guard reply.diagnostics is Some(diagnostics) else { return }
-      scheduler.add(
-        dispatch(DiagnosticsLoaded(owner~, epoch~, absolute~, diagnostics~)),
-      )
-    })
-  })
-}
-
-///|
-/// Call the host `lsp_open` op for `path` relative to `root`.
-async fn request_lsp_open(
-  owner~ : @interop.ConversationKey,
-  root~ : @common.Uri,
-  path~ : @pathx.Relative,
-) -> @protocol.LspDiagnosticsReply {
-  @interop.bridge_request(owner.channel, @commands.lsp_open, {
-    session: owner.session,
-    root: root.path,
-    path: path.0,
-  })
+  guard navigation_context_for_file(owner, Some(root), absolute, cloud?)
+    is Some(context) &&
+    context.query_path(absolute) is Some(path) else {
+    return @cmd.none
+  }
+  @cmd.custom_cmd(
+    scheduler => {
+      guard viewer_state.document == Some(absolute) &&
+        viewer_state.live &&
+        viewer_state.navigation == Some(context) else {
+        return
+      }
+      moon_ide_diagnostics_generation.val += 1
+      let generation = moon_ide_diagnostics_generation.val
+      let version = viewer_state.version
+      @js.Promise::from_async(() => {
+        let reply = request_moonide(
+          context,
+          absolute,
+          @commands.lsp_open,
+          { session: owner.session(), root: root.path, path, },
+          "diagnostics",
+        ) catch {
+          _ => return
+        }
+        // Absence means the check could not run; only an actual empty result
+        // clears diagnostics already displayed by the Viewer.
+        guard generation == moon_ide_diagnostics_generation.val &&
+          viewer_state.version == version &&
+          viewer_state.document == Some(absolute) &&
+          viewer_state.navigation == Some(context) &&
+          reply.diagnostics is Some(diagnostics) else {
+          return
+        }
+        scheduler.add(
+          dispatch(DiagnosticsLoaded(owner~, epoch~, absolute~, diagnostics~)),
+        )
+      })
+      |> ignore
+    },
+    kind=@cmd.after_render,
+  )
 }
 
 ///|
@@ -245,7 +282,7 @@ fn DiagnosticProjection::to_viewer(
 /// Map an LSP `DiagnosticSeverity` (`Error=1 … Hint=4`) to the viewer's. The
 /// field is optional in LSP; an absent or unknown severity reads as `Error`,
 /// LSP's own documented client fallback.
-fn diagnostic_severity(value : Int?) -> @language.DiagnosticSeverity {
+fn diagnostic_severity(value : Int32?) -> @language.DiagnosticSeverity {
   match value {
     Some(2) => Warning
     Some(3) => Info
@@ -285,13 +322,13 @@ test "model uris retain resource paths and channels" {
       guard @resource.of_path(channel, path) is Some(resource) else {
         fail("test resource path was not absolute")
       }
-      let minted = model_uri_of(resource)
+      let minted = resource
       assert_true(model_uri_path(minted) == Some(resource))
-      assert_true(model_uri_channel(minted) == Some(channel))
+      assert_true(@resource.channel(minted) == Some(channel))
       // The ModelUri string form re-parses to the same document key — the
       // `remove_editor_feedback` path. URI serialization owns escaping while
       // the parsed path and channel remain stable.
-      let reparsed = @common.Uri::parse(ModelUri::of(resource).0)
+      let reparsed = @common.Uri::parse(ModelUri::of(resource).uri)
       assert_eq(reparsed.to_string(), minted.to_string())
       assert_true(model_uri_path(reparsed) == Some(resource))
     }
@@ -305,54 +342,56 @@ test "foreign uris do not parse as model paths or channels" {
   assert_true(
     model_uri_path(@common.Uri::parse("openseek-notice:/a.bin")) is None,
   )
-  assert_true(model_uri_channel(@common.Uri::file("/a.bin")) is None)
+  assert_true(@resource.channel(@common.Uri::file("/a.bin")) is None)
   assert_true(
-    model_uri_channel(@common.Uri::parse("openseek://unknown/a.bin")) is None,
+    @resource.channel(@common.Uri::parse("openseek://unknown/a.bin")) is None,
   )
 }
 
 ///|
 test "IDE language selector includes semantic Modified but excludes revisions" {
-  let live = @model.TextModel(
-    @common.Uri::parse("openseek://local/work/main.mbt"),
-    "main.mbt",
-    "moonbit",
-    1,
-    "live",
-    "fn main {}",
-  )
-  let original = @model.TextModel(
-    @common.Uri::parse("openseek-review-original://local/work/main.mbt"),
-    "main.mbt",
-    "moonbit",
-    1,
-    "head",
-    "fn main {}",
-  )
-  let semantic_modified = @model.TextModel(
-    @common.Uri::parse("\{SemanticReviewModifiedScheme}:/section-1.mbt"),
-    "main.mbt",
-    "moonbit",
-    1,
-    "semantic-new",
-    "fn main {}",
-  )
-  let semantic_original = @model.TextModel(
-    @common.Uri::parse("\{SemanticReviewOriginalScheme}:/section-1.mbt"),
-    "main.mbt",
-    "moonbit",
-    1,
-    "semantic-old",
-    "fn main {}",
-  )
-  defer live.dispose()
-  defer original.dispose()
-  defer semantic_modified.dispose()
-  defer semantic_original.dispose()
-  assert_true(moon_ide_model_selector().score(live) > 0)
-  assert_true(moon_ide_model_selector().score(semantic_modified) > 0)
-  assert_eq(moon_ide_model_selector().score(original), 0)
-  assert_eq(moon_ide_model_selector().score(semantic_original), 0)
+  for name in ["main.mbt", "run.mbtx"] {
+    let live = @model.TextModel(
+      @common.Uri::parse("openseek://local/work/\{name}"),
+      name,
+      language_id(name),
+      1,
+      "live",
+      "fn main {}",
+    )
+    let original = @model.TextModel(
+      @common.Uri::parse("openseek-review-original://local/work/\{name}"),
+      name,
+      language_id(name),
+      1,
+      "head",
+      "fn main {}",
+    )
+    let semantic_modified = @model.TextModel(
+      @common.Uri::parse("\{SemanticReviewModifiedScheme}:/section-1.mbt"),
+      name,
+      language_id(name),
+      1,
+      "semantic-new",
+      "fn main {}",
+    )
+    let semantic_original = @model.TextModel(
+      @common.Uri::parse("\{SemanticReviewOriginalScheme}:/section-1.mbt"),
+      name,
+      language_id(name),
+      1,
+      "semantic-old",
+      "fn main {}",
+    )
+    defer live.dispose()
+    defer original.dispose()
+    defer semantic_modified.dispose()
+    defer semantic_original.dispose()
+    assert_true(moon_ide_model_selector().score(live) > 0)
+    assert_true(moon_ide_model_selector().score(semantic_modified) > 0)
+    assert_eq(moon_ide_model_selector().score(original), 0)
+    assert_eq(moon_ide_model_selector().score(semantic_original), 0)
+  }
 }
 
 ///|

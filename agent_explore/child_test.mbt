@@ -1,7 +1,7 @@
 ///|
 /// Mock-endpoint harness for the CHILD-side kind execution (`run_child`
-/// runs the scout's turn in this process, exactly as `openseek subrun
-/// explore` will in a child process). The parent-side spawn/reap path is
+/// runs the scout's turn in this process, exactly as `openseek run --kind
+/// explore` does in a child process). The parent-side spawn/reap path is
 /// covered by the runner's own tests with scripted children.
 async fn bind_test_server(skip_message : String) -> @http.Server? {
   let server = @http.Server(@socket.Addr::parse("127.0.0.1:0")) catch {
@@ -16,7 +16,7 @@ async fn bind_test_server(skip_message : String) -> @http.Server? {
 
 ///|
 async fn explore_test_server(
-  group : @async.TaskGroup[Unit],
+  group : @async.TaskGroup,
   handle : (Json) -> String raise,
 ) -> String? {
   guard bind_test_server("local TCP bind unavailable; skipping explore test")
@@ -25,23 +25,23 @@ async fn explore_test_server(
   }
   group.spawn_bg(no_wait=true, allow_failure=true) <| () => {
     server.run_forever(
-      (request, body, conn) => {
+      (request, conn) => {
         assert_eq(request.path, "/chat/completions")
-        let payload = handle(@json.parse(body.read_all().text()))
+        let payload = handle(@json.parse(conn.text.read_all()))
         conn.send_response(200, "OK", extra_headers={
           "Content-Type": "text/event-stream",
         })
-        conn.write("data: \{payload}\n\n")
-        conn.write("data: [DONE]\n\n")
+        conn.text.write("data: \{payload}\n\n")
+        conn.text.write("data: [DONE]\n\n")
       },
       max_connections=8,
     )
   }
-  Some("http://127.0.0.1:\{server.addr.port()}/chat/completions")
+  Some("http://127.0.0.1:\{server.local_addr().port}/chat/completions")
 }
 
 ///|
-fn sse_submit_answer(answer : String, total_tokens : Int) -> String {
+fn sse_submit_answer(answer : String, total_tokens : Int32) -> String {
   let report : Json = {
     "schema_version": 1,
     "answer": answer,
@@ -75,7 +75,7 @@ fn sse_submit_answer(answer : String, total_tokens : Int) -> String {
 }
 
 ///|
-fn sse_plain(content : String, total_tokens : Int) -> String {
+fn sse_plain(content : String, total_tokens : Int32) -> String {
   (
     {
       "choices": [{ "delta": { "content": content } }],

@@ -1,7 +1,7 @@
 ///|
 priv struct SourceRange {
-  first : Int
-  last_exclusive : Int
+  first : Int32
+  last_exclusive : Int32
 }
 
 ///|
@@ -43,8 +43,7 @@ fn collect_block_comment_ranges(
     ExtFootnoteDefinition(node) =>
       collect_block_comment_ranges(markdown, node.v.block, ranges)
     ExtTable(node) =>
-      for row_entry in node.v.rows.iter() {
-        let (row, _) = row_entry
+      for (row, _) in node.v.rows.iter() {
         collect_table_row_comment_ranges(row.v, ranges)
       }
     BlankLine(_)
@@ -62,8 +61,7 @@ fn collect_table_row_comment_ranges(
 ) -> Unit {
   match row {
     Header(cells) | Data(cells) =>
-      for cell in cells.iter() {
-        let (inline, _) = cell
+      for (inline, _) in cells.iter() {
         collect_inline_comment_ranges(inline, ranges)
       }
     Sep(_) => ()
@@ -118,12 +116,7 @@ fn inline_raw_html_is_comment(raw : @cmark.InlineRawHtml) -> Bool {
   for tight in raw.0.iter() {
     text.write_string(tight.to_string())
   }
-  is_html_comment(text.to_string())
-}
-
-///|
-fn is_html_comment(text : StringView) -> Bool {
-  text.trim_start().has_prefix("<!--")
+  text.to_string().trim_start().has_prefix("<!--")
 }
 
 ///|
@@ -144,8 +137,8 @@ fn push_loc_range(ranges : Array[SourceRange], meta : @cmark_base.Meta) -> Unit 
 fn push_html_comment_ranges(
   markdown : String,
   ranges : Array[SourceRange],
-  start~ : Int,
-  stop~ : Int,
+  start~ : Int32,
+  stop~ : Int32,
 ) -> Unit {
   let len = markdown.length()
   let stop = stop.clamp(min=0, max=len)
@@ -164,7 +157,11 @@ fn push_html_comment_ranges(
 }
 
 ///|
-fn find_html_comment_open(markdown : String, start~ : Int, stop~ : Int) -> Int? {
+fn find_html_comment_open(
+  markdown : String,
+  start~ : Int32,
+  stop~ : Int32,
+) -> Int32? {
   let stop = stop.clamp(min=0, max=markdown.length())
   let start = start.clamp(min=0, max=stop)
   for cursor in start..<(stop - 3) {
@@ -182,9 +179,9 @@ fn find_html_comment_open(markdown : String, start~ : Int, stop~ : Int) -> Int? 
 ///|
 fn find_html_comment_close(
   markdown : String,
-  start~ : Int,
-  stop~ : Int,
-) -> Int? {
+  start~ : Int32,
+  stop~ : Int32,
+) -> Int32? {
   let stop = stop.clamp(min=0, max=markdown.length())
   let start = start.clamp(min=0, max=stop)
   for cursor in start..<(stop - 2) {
@@ -199,7 +196,7 @@ fn find_html_comment_close(
 }
 
 ///|
-fn line_start(markdown : String, offset : Int) -> Int {
+fn line_start(markdown : String, offset : Int32) -> Int32 {
   for cursor in offset>=..1 {
     if markdown[cursor - 1] == '\n' || markdown[cursor - 1] == '\r' {
       break cursor
@@ -215,7 +212,7 @@ fn remove_source_ranges(
   ranges : Array[SourceRange],
 ) -> String {
   let len = markdown.length()
-  let out = StringBuilder(size_hint=len)
+  let out = StringBuilder(capacity=len)
   let mut cursor = 0
   for range in ranges {
     let first = range.first.clamp(min=0, max=len)

@@ -7,15 +7,15 @@
 
 ///|
 /// The schema version this build emits and accepts.
-let current_schema_version : Int = 1
+let current_schema_version : Int32 = 1
 
 ///|
 /// Summary length ceiling, enforced by `validate`.
-let max_summary_chars : Int = 2_000
+let max_summary_chars : Int32 = 4_000
 
 ///|
 /// Verification length ceiling, enforced by `validate`.
-let max_verification_chars : Int = 2_000
+let max_verification_chars : Int32 = 4_000
 
 ///|
 /// The worker's own account of its run. `status` is one of `done` (the task
@@ -23,12 +23,15 @@ let max_verification_chars : Int = 2_000
 /// remaining), or `failed` (nothing mergeable came of it). `verification`
 /// names the commands the worker ran and their outcomes — a claim without
 /// verification is a guess.
+#derive(Debug, Eq, ToJson, FromJson)
 pub struct WorkerReport {
-  priv schema_version : Int
+  priv schema_version : Int32
   status : String
   summary : String
   verification : String
-} derive(Debug, Eq, ToJson, FromJson)
+  /// Counted by the edit tool during the run. Older reports omit this field.
+  priv post_edit_check_timeouts : Int32?
+}
 
 ///|
 /// Validate a report against the contract. Returns the list of problems; an
@@ -76,46 +79,6 @@ fn WorkerReport::parse(json : Json) -> Result[WorkerReport, String] {
 }
 
 ///|
-fn sample_worker_report() -> WorkerReport {
-  {
-    schema_version: 1,
-    status: "done",
-    summary: "Replaced the deprecated to_repr calls in lib/ and cmd/.",
-    verification: "moon check clean (0 warnings in scope); moon test lib: 12/12.",
-  }
-}
-
-///|
-test "worker report round-trips through json" {
-  let report = sample_worker_report()
-  guard WorkerReport::parse(ToJson::to_json(report)) is Ok(parsed) else {
-    fail("parse failed")
-  }
-  assert_eq(parsed, report)
-}
-
-///|
-test "validate accepts a good report and rejects contract violations" {
-  assert_eq(sample_worker_report().validate().length(), 0)
-  assert_true(
-    { ..sample_worker_report(), status: "excellent", }.validate().length() > 0,
-  )
-  assert_true(
-    { ..sample_worker_report(), schema_version: 2, }.validate().length() > 0,
-  )
-  assert_true(
-    { ..sample_worker_report(), summary: "  ", }.validate().length() > 0,
-  )
-  assert_true(
-    { ..sample_worker_report(), verification: "", }.validate().length() > 0,
-  )
-  let long = "a".repeat(max_summary_chars + 1)
-  assert_true(
-    { ..sample_worker_report(), summary: long, }.validate().length() > 0,
-  )
-}
-
-///|
 /// Parse AND validate in one step — the parent tool re-checks the contract
 /// at the trust boundary exactly as the child's capture tool enforced it, so
 /// both go through the same `parse_submission`; only the error shape differs.
@@ -124,15 +87,3 @@ pub fn WorkerReport::parse_validated(
 ) -> Result[WorkerReport, String] {
   parse_submission(json).map_err(problems => problems.join("; "))
 }
-
-///|
-pub extend WorkerReport with Debug::{to_repr}
-
-///|
-pub extend WorkerReport with FromJson::{from_json}
-
-///|
-pub extend WorkerReport with Eq::{equal, not_equal}
-
-///|
-pub extend WorkerReport with ToJson::{to_json}

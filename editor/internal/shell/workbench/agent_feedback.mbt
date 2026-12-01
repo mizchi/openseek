@@ -16,7 +16,7 @@ fn feedback_storage_key(resource : @base_common.Uri) -> String {
 ///|
 /// Items restored from storage get ids in their own namespace so they can
 /// never collide with the service's session-scoped `viewer-feedback-N` ids.
-let restored_feedback_count : Ref[Int] = Ref(0)
+let restored_feedback_count : Ref[Int32] = Ref(0)
 
 ///|
 /// Subscribes the workbench to the feedback service's change event and
@@ -42,35 +42,47 @@ fn persist_feedback_items(
   services : WorkbenchServices,
   resource : @base_common.Uri,
 ) -> Unit {
-  let items : Array[Json] = []
-  for item in services.agent_feedback_handle.get_feedback(resource) {
-    items.push(feedback_item_to_json(item))
-  }
-  storage_set_item(feedback_storage_key(resource), Json(items).stringify())
+  let items : Array[Json] = [
+    for item in services.agent_feedback_handle.get_feedback(resource) => {
+      feedback_item_to_json(item)
+    }
+  ]
+  @base_browser.local_storage_set(
+    feedback_storage_key(resource),
+    Json(items).stringify(),
+  )
+  |> ignore
 }
 
 ///|
 fn feedback_item_to_json(item : @agent_feedback_api.AgentFeedback) -> Json {
   let fields : Map[String, Json] = Map([])
-  fields["text"] = item.text.to_json()
+  fields["text"] = Json(item.text)
+  if item.selected_text is Some(selected_text) {
+    fields["selected_text"] = Json(selected_text)
+  }
   fields["range"] = Json([
-    item.range.start_line_number.to_json(),
-    item.range.start_column.to_json(),
-    item.range.end_line_number.to_json(),
-    item.range.end_column.to_json(),
+    Json(item.range.start_line_number),
+    Json(item.range.start_column),
+    Json(item.range.end_line_number),
+    Json(item.range.end_column),
   ])
-  fields["kind"] = (match item.kind {
-    UserReview => "user"
-    AgentReview => "codeReview"
-  }).to_json()
-  fields["state"] = (match item.state {
-    Created => "created"
-    Accepted => "accepted"
-    Submitted => "submitted"
-    Resolved => "resolved"
-  }).to_json()
+  fields["kind"] = Json(
+    match item.kind {
+      UserReview => "user"
+      AgentReview => "codeReview"
+    },
+  )
+  fields["state"] = Json(
+    match item.state {
+      Created => "created"
+      Accepted => "accepted"
+      Submitted => "submitted"
+      Resolved => "resolved"
+    },
+  )
   if !item.replies.is_empty() {
-    fields["replies"] = Json(item.replies.map(reply => reply.to_json()))
+    fields["replies"] = Json(item.replies.map(reply => Json(reply)))
   }
   Json(fields)
 }
@@ -87,8 +99,8 @@ fn restore_feedback_items(
   guard services.agent_feedback_handle.get_feedback(resource).is_empty() else {
     return
   }
-  let raw = storage_get_item(feedback_storage_key(resource))
-  guard raw != "" else { return }
+  let raw = @base_browser.local_storage_get(feedback_storage_key(resource))
+  guard raw is Ok(Some(raw)) else { return }
   let parsed = @json.parse(raw) catch { _ => return }
   guard parsed is Array(entries) else { return }
   let items : Array[@agent_feedback_api.AgentFeedback] = []
@@ -110,7 +122,7 @@ fn feedback_item_from_json(
     is {
       "text": String(text),
       "range": Array(
-        [Number(sl, ..), Number(sc, ..), Number(el, ..), Number(ec, ..)]
+        [Number(sl, ..), Number(sc, ..), Number(el, ..), Number(ec, ..)],
       ),
       ..
     } else {
@@ -128,6 +140,11 @@ fn feedback_item_from_json(
     { "state": String("resolved"), .. } => Resolved
     _ => Accepted
   }
+  let selected_text = match value {
+    { "selected_text": String(text), .. } => Some(text)
+    { "selected_text": _, .. } => return None
+    _ => None
+  }
   let replies : Array[String] = []
   if value is { "replies": Array(reply_items), .. } {
     for reply in reply_items {
@@ -142,6 +159,7 @@ fn feedback_item_from_json(
     text,
     resource,
     range: Range(sl.to_int(), sc.to_int(), el.to_int(), ec.to_int()),
+    selected_text,
     kind,
     replies,
     state,

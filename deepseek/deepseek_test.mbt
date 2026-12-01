@@ -7,7 +7,7 @@ test "chat message constructor keeps labeled fields" {
   )
   let message = @deepseek.ChatMessage(
     Assistant,
-    content="",
+    content=[Text("")],
     tool_calls=[call],
     reasoning_content="run tests first",
   )
@@ -17,6 +17,8 @@ test "chat message constructor keeps labeled fields" {
 
 ///|
 test "model parsing" {
+  assert_true(@deepseek.Model::parse("deepseek-flash") is Deepseek(V4Flash))
+  // The retired name still parses as an alias for the same tier.
   assert_true(@deepseek.Model::parse("deepseek-v4-flash") is Deepseek(V4Flash))
   assert_true(
     @deepseek.Model::parse("kimi-k2.7-code-highspeed") is Kimi(K27CodeHighSpeed),
@@ -24,8 +26,12 @@ test "model parsing" {
   assert_true(@deepseek.Model::parse("glm-5.3") is Glm(G53))
   assert_true(@deepseek.Model::parse("glm-5.3-flash") is Glm(G53Flash))
   assert_eq(
+    @deepseek.Model::parse("deepseek-flash").to_string(),
+    "deepseek-flash",
+  )
+  assert_eq(
     @deepseek.Model::parse("deepseek-v4-flash").to_string(),
-    "deepseek-v4-flash",
+    "deepseek-flash",
   )
   assert_eq(
     @deepseek.Model::parse("deepseek-v4-pro").to_string(),
@@ -57,6 +63,12 @@ test "context windows per model" {
   )
   assert_eq((Glm(G53) : @deepseek.Model).context_window(), 1_000_000)
   assert_eq((Glm(G53Flash) : @deepseek.Model).context_window(), 1_000_000)
+  // A model this build does not ship gets the current generation's window;
+  // a launcher that knows the endpoint's real one overrides it per run.
+  assert_eq(
+    @deepseek.Model::parse("gemini-4-hydrogen").context_window(),
+    1_000_000,
+  )
 }
 
 ///|

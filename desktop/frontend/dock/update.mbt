@@ -13,12 +13,12 @@ pub(all) enum Msg {
 }
 
 ///|
-fn tab_index(state : State, tab : DockTab) -> Int? {
+fn tab_index(state : DockState, tab : DockTab) -> Int32? {
   state.tabs.search_by(entry => entry == tab)
 }
 
 ///|
-pub fn update(msg : Msg, state : State) -> State {
+pub fn update(msg : Msg, state : DockState) -> DockState {
   match msg {
     TabActivated(tab) =>
       if tab_index(state, tab) is Some(_) {
@@ -30,7 +30,7 @@ pub fn update(msg : Msg, state : State) -> State {
       match tab_index(state, tab) {
         Some(index) => {
           let tabs = state.tabs.filter(entry => entry != tab)
-          let active = if state.active == Some(tab) {
+          let active = if state.active is Some(active_tab) && active_tab == tab {
             // The right neighbor inherits the screen; at the strip's end,
             // the left one.
             match tabs.get(index) {
@@ -40,7 +40,7 @@ pub fn update(msg : Msg, state : State) -> State {
           } else {
             state.active
           }
-          { ..state, tabs, active, }
+          { tabs, active, }
         }
         None => state
       }
@@ -50,7 +50,7 @@ pub fn update(msg : Msg, state : State) -> State {
 ///|
 /// Append `tab` unless the strip already holds it, then make it active — the
 /// shared body of the `open_*` entry points below.
-fn open_tab(state : State, tab : DockTab) -> State {
+fn open_tab(state : DockState, tab : DockTab) -> DockState {
   let tabs = if tab_index(state, tab) is Some(_) {
     state.tabs
   } else {
@@ -58,82 +58,70 @@ fn open_tab(state : State, tab : DockTab) -> State {
     tabs.push(tab)
     tabs
   }
-  { ..state, tabs, active: Some(tab), }
+  { tabs, active: Some(tab), }
 }
 
 ///|
 /// Open `path`'s file tab (appending one if it is not in the strip yet) and
 /// make it active — the strip half of a tree click or a chip jump.
-pub fn open_file(state : State, path : @pathx.Relative) -> State {
-  open_tab(state, DockTab::File(path~))
+pub fn open_file(state : DockState, path : @common.Uri) -> DockState {
+  open_tab(state, File(path~))
 }
 
 ///|
 /// Open one immutable historical comparison. Equality includes the commit, so
 /// the same path at two revisions stays independently inspectable.
-pub fn open_history_diff(state : State, diff : GitHistoryDiff) -> State {
-  open_tab(state, DockTab::GitDiff(diff~))
+pub fn open_history_diff(state : DockState, diff : GitHistoryDiff) -> DockState {
+  open_tab(state, GitDiff(diff~))
 }
 
 ///|
 /// Open browser page `id`'s tab (appending one if it is not in the strip
 /// yet) and make it active. The caller owns the id: allocating the page and
 /// asking the host for its native view are the browser subsystem's business.
-pub fn open_browser(state : State, id : Int) -> State {
-  open_tab(state, DockTab::Browser(id~))
+pub fn open_browser(state : DockState, id : Int32) -> DockState {
+  open_tab(state, Browser(id~))
 }
 
 ///|
 /// Open the transient file-picker tab, re-activating the existing one — at
 /// most one lives in the strip.
-pub fn open_picker(state : State) -> State {
+pub fn open_picker(state : DockState) -> DockState {
   open_tab(state, FilePicker)
 }
 
 ///|
 /// Open the workflows tab, re-activating the existing one — at most one
 /// lives in the strip.
-pub fn open_workflows(state : State) -> State {
+pub fn open_workflows(state : DockState) -> DockState {
   open_tab(state, Workflows)
 }
 
 ///|
 /// A file was picked while the picker tab is in the strip: the picker is
-/// replaced in place by that file's tab — unless the file is already open,
+/// replaced in place by the selected tab — unless the tab is already open,
 /// in which case its existing tab activates and the picker closes. Without
-/// a picker this is a plain `open_file`.
-pub fn resolve_pick(state : State, path : @pathx.Relative) -> State {
+/// a picker this is a plain tab open.
+pub fn resolve_pick(state : DockState, tab : DockTab) -> DockState {
   guard tab_index(state, FilePicker) is Some(picker_index) else {
-    return open_file(state, path)
+    return open_tab(state, tab)
   }
-  let file = DockTab::File(path~)
-  if tab_index(state, file) is Some(_) {
+  if tab_index(state, tab) is Some(_) {
     let tabs = state.tabs.filter(entry => !(entry is FilePicker))
-    { ..state, tabs, active: Some(file), }
+    { tabs, active: Some(tab), }
   } else {
     let tabs = state.tabs.copy()
-    tabs[picker_index] = file
-    { ..state, tabs, active: Some(file), }
+    tabs[picker_index] = tab
+    { tabs, active: Some(tab), }
   }
 }
 
 ///|
-/// Reconcile the strip with the active conversation: when the conversation
-/// changed, park the current strip under its owner and restore the new
-/// conversation's parked strip (or an empty one). Pure — reloading the
-/// restored documents is the content subsystems' business, driven by their
-/// own sync against the fresh projection.
-pub fn sync(state : State, owner : @interop.ConversationKey) -> State {
-  if state.owner == Some(owner) {
-    return state
-  }
-  let remembered = state.remembered.copy()
-  if state.owner is Some(previous) && !previous.session.is_empty() {
-    remembered[previous] = { tabs: state.tabs, active: state.active, }
-  }
-  let (tabs, active) = match remembered.get(owner) {
-    Some(parked) => (parked.tabs.copy(), parked.active)
-    None => ([], (None : DockTab?))
-  }
-  { owner: Some(owner), tabs, active, remembered, }
+pub fn open_jobs(state : DockState) -> DockState {
+  open_tab(state, Jobs)
+}
+
+///|
+pub fn open_github(state : DockState) -> DockState {
+  open_tab(state, Github)
 }

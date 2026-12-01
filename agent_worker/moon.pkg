@@ -1,25 +1,24 @@
 import {
-  "bobzhang/openseek/agent_session",
-  "bobzhang/openseek/agent_kind",
-  "bobzhang/openseek/agent_tool",
-  "bobzhang/openseek/agent_tool/edit",
-  "bobzhang/openseek/agent_tool/multi_edit",
-  "bobzhang/openseek/agent_tool/read",
-  "bobzhang/openseek/agent_tool/remove",
-  "bobzhang/openseek/agent_tool/mbtx",
-  "bobzhang/openseek/agent_tool/write",
-  "bobzhang/openseek/agent_tool/write_scope",
-  "bobzhang/openseek/deepseek",
+  "moonbitlang/openseek/agent_session",
+  "moonbitlang/openseek/agent_kind",
+  "moonbitlang/openseek/agent_tool",
+  "moonbitlang/openseek/agent_tool/edit",
+  "moonbitlang/openseek/agent_tool/multi_edit",
+  "moonbitlang/openseek/agent_tool/remove",
+  "moonbitlang/openseek/agent_tool/mbtx",
+  "moonbitlang/openseek/agent_tool/write",
+  "moonbitlang/openseek/agent_tool/write_scope",
+  "moonbitlang/openseek/deepseek",
   "moonbitlang/core/json",
   "moonbitlang/x/path",
 }
 
 import {
-  "bobzhang/openseek/testkit/filesystem" @vfs,
-  "moonbitlang/async",
-  "moonbitlang/async/fs",
-  "moonbitlang/async/http",
-  "moonbitlang/async/socket",
+  "moonbitlang/openseek/testkit/filesystem" @vfs,
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/fs",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/socket",
 } for "test"
 
 dev_build(
@@ -31,3 +30,12 @@ dev_build(
 warnings = "+unnecessary_annotation"
 
 supported_targets = "+wasm+native"
+
+options(
+  "allow-experimental-packages": [
+    "moonbitlang/core/async",
+    "moonbitlang/core/async/fs",
+    "moonbitlang/core/async/http",
+    "moonbitlang/core/async/socket",
+  ],
+)

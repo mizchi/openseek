@@ -1,7 +1,8 @@
 # Bundling command-line binaries
 
 `package/build.mjs` acquires and stages the native tools shipped with
-SeekMoon. Ripgrep is the reference implementation.
+SeekMoon: the engine and the MoonBit seed. Text search needs no bundled
+binary; it runs the `cli/rg` package through the seed's `moonx`.
 
 Adding a binary is complete only when acquisition, package layout, runtime
 lookup, child-process `PATH`, licensing, signing, and installed-artifact
@@ -33,18 +34,46 @@ Application-owned files live below Proton's resource directory:
 seekmoon/
   bin/
   licenses/
+  skills/seekmoon/
   toolchains/
   web/
 ```
 
+The shared frontend document lives at `web/index.html`; its resources live at
+`web/assets/`. Browser archives use the identical layout, and every host
+serves the document at its page routes with the resources at `/assets/`.
+`index.html` and the lazy PDF, Mermaid and export loads name those resources
+with root-absolute `/assets/` paths, so no host rewrites the document or
+depends on a `<base>`. The relay serves one current Browser bundle; a host
+built for another `HostProtocolRevision` is shown as unavailable instead of
+being driven. The separate visualization app remains under `web/viz/` for the
+host's own session sharing.
+The web app manifest and its icons from `desktop/pwa/` ship in the same asset
+directory; see `desktop/pwa/README.md`.
+
 Add the executable and its licenses in `Build.stage`. Preserve platform
 suffixes and executable permissions. If a macOS binary requires signing, also
-add its `seekmoon/...` path to `package.sign.binaries` in
-`proton.project.json`.
+it is covered by the `seekmoon/**` signing tree under
+`platforms.macos.package.sign.binaries` in `proton.project.json`; Proton signs
+every Mach-O in that tree, so a toolchain upgrade needs no list update.
+
+If notarized packaging fails after creating a DMG, the build retrieves Apple
+reports for this build's submissions and matches their SHA-256 to that DMG.
+The matching reports, including their status and validation errors, appear in
+the build log. A failed diagnostic lookup preserves the original build failure.
 
 Do not resolve package files from the process working directory. Host features
 append canonical paths to `@proton.resource_dir()`. Installed lookup must fail
 closed rather than silently use a system copy.
+
+## macOS debugger attachment
+
+Development packages use `macos/MoonBit365Dev.entitlements`, which includes
+`com.apple.security.get-task-allow` so LLDB can attach after launch with
+`xcrun lldb -p <PID>`. Release packages (`--release`) use
+`macos/MoonBit365.entitlements` without this permission. Rebuild and relaunch
+MoonBit365Dev to apply entitlement changes; they do not change an already
+running process. macOS must also authorize the debugger as a developer tool.
 
 ## Process environment
 
@@ -65,17 +94,25 @@ evidence that the installed lookup works.
 
 ## Validation
 
-Run source checks:
+### Development checks
 
-```sh
-just desktop-build-scripts-check
-moon -C desktop test internal/host --target native
-just check
-just test
-just build
-```
+Follow the [Desktop validation rules](../AGENTS.md#validation-by-change-scope).
+Commands below run from the repository root.
 
-Then build on every target operating system:
+| Change | Targeted checks |
+| --- | --- |
+| Platform-specific build entry or resources | Affected script/package checks and a build on that platform. |
+| Shared acquisition, staging, signing, or build logic | Matching tests listed in [desktop/justfile](../justfile); use `just desktop-build-scripts-check` when multiple entries are affected. Build affected platform variants. |
+| Installed lookup or process environment | Relevant native package tests, such as `moon -C desktop/backend test host --target native`, and the affected behavior in an installed package. |
+
+Expand to other platforms or root `just check`, `just test`, and `just build`
+when shared contracts, dependencies, or build changes affect them, or when
+explicitly required. Local packaging edits do not automatically require them.
+
+### Complete release validation
+
+For a complete release, build on every supported target operating system using
+its corresponding command:
 
 ```sh
 moon run ./desktop/package/macos -- --no-open
@@ -83,12 +120,14 @@ moon run ./desktop/package/linux
 moon run ./desktop/package/windows
 ```
 
-These commands download fixed Mermaid and xterm browser distributions plus a
+These commands download fixed Mermaid, xterm, and KaTeX distributions plus a
 standalone esbuild executable, verify their checked-in SHA-256 digests, and
 cache only the archives below `desktop/target/vendor-web/cache`. They do not
 require npm.
 
-Inspect the installed copy, not the extraction directory:
+Inspect the installed copy, not the extraction directory. During development,
+select checks for the changed behavior; for complete release validation, apply
+the platform-relevant checks to each installed artifact:
 
 - run the packaged binary's harmless version probe;
 - confirm licenses and executable permissions;

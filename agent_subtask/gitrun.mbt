@@ -8,7 +8,7 @@
 /// Only `PATH` (to find git) and `HOME` (commit identity, global config)
 /// pass through.
 priv struct GitOutcome {
-  exit_code : Int
+  exit_code : Int32
   output : String
 }
 
@@ -20,7 +20,7 @@ priv struct GitOutcome {
 async fn git_run(
   args : Array[String],
   cwd~ : String,
-  timeout_ms? : Int = 30_000,
+  timeout_ms~ : Int32 = 30_000,
 ) -> GitOutcome {
   let env : Map[String, String] = Map([])
   for key in ["PATH", "HOME"] {
@@ -29,19 +29,21 @@ async fn git_run(
     }
   }
   let outcome = @async.with_timeout_opt(timeout_ms, () => {
-    @process.collect_output_merged(
+    @process.run(
       "git",
       args,
       extra_env=env,
       inherit_env=false,
-      cwd=cwd.view(),
+      stdout=Collect,
+      stderr=DuplicateStdout,
+      cwd=cwd.clamped_view(),
     )
   }) catch {
-    error if @async.is_being_cancelled() => raise error
     error => return { exit_code: -1, output: "git spawn failed: \{error}", }
   }
   match outcome {
-    Some((exit_code, data)) => { exit_code, output: data.text(), }
+    Some(result) =>
+      { exit_code: result.exit_code, output: result.stdout_text(), }
     None => { exit_code: -1, output: "git timed out after \{timeout_ms}ms", }
   }
 }

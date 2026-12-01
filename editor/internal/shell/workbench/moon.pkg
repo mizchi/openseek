@@ -1,4 +1,5 @@
 import {
+  "moonbitlang/editor/viewer/common/localization",
   "moonbitlang/editor/base/browser" @base_browser,
   "moonbitlang/editor/base/common" @base_common,
   "moonbitlang/editor/language",
@@ -32,6 +33,9 @@ import {
 
 supported_targets = "js"
 
+// Async protocol tests share the workbench's transport and dispatch globals.
 import {
   "moonbitlang/async",
 } for "wbtest"
+
+max_concurrent_tests = 1

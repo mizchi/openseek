@@ -8,31 +8,31 @@
 pub fn MarkerData::MarkerData(
   severity~ : MarkerSeverity,
   message~ : String,
-  start_line_number~ : Int,
-  start_column~ : Int,
-  end_line_number~ : Int,
-  end_column~ : Int,
+  start_line_number~ : Int32,
+  start_column~ : Int32,
+  end_line_number~ : Int32,
+  end_column~ : Int32,
   code? : String,
   source? : String,
-  model_version_id? : Int,
+  model_version_id? : Int32,
   related_information? : Array[RelatedInformation],
   tags? : Array[MarkerTag],
   origin? : String,
 ) -> MarkerData {
-  new_marker_data(
-    severity~,
-    message~,
-    start_line_number~,
-    start_column~,
-    end_line_number~,
-    end_column~,
-    code?,
-    source?,
-    model_version_id?,
-    related_information?,
-    tags?,
-    origin?,
-  )
+  {
+    code,
+    severity,
+    message,
+    source,
+    start_line_number,
+    start_column,
+    end_line_number,
+    end_column,
+    model_version_id,
+    related_information,
+    tags,
+    origin,
+  }
 }
 
 ///|
@@ -48,22 +48,24 @@ pub fn MarkerService::change_one(
 
 ///|
 /// Related-information location, `IRelatedInformation` (`markers.ts:42`).
+#derive(Eq, Debug)
 pub(all) struct RelatedInformation {
   resource : @base_common.Uri
   message : String
-  start_line_number : Int
-  start_column : Int
-  end_line_number : Int
-  end_column : Int
-} derive(Eq, Debug)
+  start_line_number : Int32
+  start_column : Int32
+  end_line_number : Int32
+  end_column : Int32
+}
 
 ///|
 /// A `{resource, marker}` pair for `change_all`, `IResourceMarker`
 /// (`markers.ts:124`).
+#derive(Eq, Debug)
 pub(all) struct ResourceMarker {
   resource : @base_common.Uri
   marker : MarkerData
-} derive(Eq, Debug)
+}
 
 ///|
 /// Compatibility entry point for callers that still use the historical
@@ -121,7 +123,7 @@ pub fn MarkerService::clear_resource(
 pub fn MarkerService::markers_for_resource(
   self : MarkerService,
   resource : @base_common.Uri,
-  limit? : Int = 0,
+  limit~ : Int32 = 0,
 ) -> Array[Marker] {
   self.read(MarkerReadOptions(resource~, take=limit))
 }

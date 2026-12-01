@@ -21,9 +21,9 @@ fn plan_reminders(result : @agent_session.Session) -> Array[String] {
 /// retry shows up as a hard request-count mismatch instead of silently
 /// shifting the cadence.
 async fn plan_test_server(
-  group : @async.TaskGroup[Unit],
+  group : @async.TaskGroup,
   bodies : Array[String],
-  plan_calls~ : Int,
+  plan_calls~ : Int32,
   record_first~ : Bool,
 ) -> String? {
   serve_chat_completions(
@@ -36,21 +36,21 @@ async fn plan_test_server(
         "Content-Type": "text/event-stream",
       })
       if record_first && bodies.length() == 1 {
-        conn.write(
+        conn.text.write(
           (
             #|data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_plan","function":{"name":"plan","arguments":"{\"steps\":[{\"title\":\"fix the parser\",\"status\":\"in_progress\"}]}"}}]}}]}
           ),
         )
-        conn.write("\n\n")
+        conn.text.write("\n\n")
       } else if bodies.length() <= plan_calls {
-        conn.write(
+        conn.text.write(
           (
             #|data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_plan","function":{"name":"plan","arguments":"{\"steps\":[{\"title\":\"step\",\"status\":\"doing\"}]}"}}]}}]}
           ),
         )
-        conn.write("\n\n")
+        conn.text.write("\n\n")
       } else {
-        conn.write(
+        conn.text.write(
           (
             #|data: {"choices":[{"delta":{"content":"done"}}]}
             #|
@@ -58,7 +58,7 @@ async fn plan_test_server(
           ),
         )
       }
-      conn.write("data: [DONE]\n\n")
+      conn.text.write("data: [DONE]\n\n")
     },
   )
 }
@@ -89,7 +89,7 @@ async test "a plan-silent turn gets one staleness reminder after the cadence" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="do a long task",
+      content=Content([Text("do a long task")]),
       append_item=(session, item) => session.append(item),
       max_steps=cadence + 10,
       api_url=url,
@@ -147,7 +147,7 @@ async test "a recorded plan delays the reminder and is re-surfaced by it" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="do a long task",
+      content=Content([Text("do a long task")]),
       append_item=(session, item) => session.append(item),
       max_steps=cadence + 10,
       api_url=url,
@@ -176,7 +176,7 @@ async test "a recorded plan delays the reminder and is re-surfaced by it" {
 /// whole conversation, so a reminder injected once keeps appearing in every
 /// later request — "did it fire again" is a count on the newest body, not an
 /// absence check on it.
-fn reminder_count(body : String) -> Int {
+fn reminder_count(body : String) -> Int32 {
   body.split(@agent_session.PlanReminderPrefix).count() - 1
 }
 
@@ -210,7 +210,7 @@ async test "the no-plan nag fires at most once per turn" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="do a long task",
+      content=Content([Text("do a long task")]),
       append_item=(session, item) => session.append(item),
       max_steps=2 * cadence + 10,
       api_url=url,
@@ -273,7 +273,7 @@ async test "a stale recorded plan re-nags on the request cadence" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="do a long task",
+      content=Content([Text("do a long task")]),
       append_item=(session, item) => session.append(item),
       max_steps=2 * cadence + 10,
       api_url=url,

@@ -2,15 +2,19 @@
 test "pending job wait labels expose targets and clear on result" {
   let call : @transcript.ToolCall = {
     call_id: "wait",
+    children: [],
     name: "job_wait",
     arguments: Some("{\"job_ids\":[\"bg-1\",\"bg-2\",\"bg-1\"]}"),
     outcome: Pending(output=None),
   }
-  assert_eq(pending_job_wait_label(call), Some("Waiting for bg-1, bg-2"))
+  assert_eq(
+    pending_job_wait_label(call),
+    Some("Wait for any of these jobs to complete: bg-1, bg-2"),
+  )
   assert_eq(
     pending_job_wait_label({
       ..call,
-      outcome: Done(content="done", is_error=false, brief=None),
+      outcome: Done(content=Content([Text("done")]), is_error=false, brief=None),
     }),
     None,
   )
@@ -19,25 +23,52 @@ test "pending job wait labels expose targets and clear on result" {
 }
 
 ///|
+test "pending waits prefer projected job descriptions per ID in request order" {
+  let args : Json = {
+    "job_ids": ["bg-3", "bg-1", "bg-2", "bg-3"],
+    "job_descriptions": { "bg-1": " ", "bg-3": "构建文档" },
+  }
+  let wait : @transcript.ToolCall = {
+    call_id: "wait",
+    children: [],
+    name: "job_wait",
+    arguments: Some(args.stringify()),
+    outcome: Pending(output=None),
+  }
+  assert_eq(
+    pending_job_wait_label(locale=SimplifiedChinese, wait, descriptions={
+      "bg-1": "运行测试",
+      "bg-3": "旧名称",
+    }),
+    Some(
+      "等待以下任一任务完成：\"构建文档\"、\"运行测试\"、bg-2",
+    ),
+  )
+}
+
+///|
 test "waiting labels reuse recorded job descriptions and keep unknown IDs" {
   let start : @transcript.ToolCall = {
     call_id: "start",
+    children: [],
     name: "mbtx",
     arguments: Some("{\"description\":\"Watch CI on rebased PR 27\"}"),
     outcome: Done(
-      content="untrusted output",
+      content=Content([Text("untrusted output")]),
       is_error=false,
       brief=Some("mbtx → bg bg-10"),
     ),
   }
   let wait : @transcript.ToolCall = {
     call_id: "wait",
+    children: [],
     name: "job_wait",
     arguments: Some("{\"job_ids\":[\"bg-10\",\"bg-11\",\"bg-10\"]}"),
     outcome: Pending(output=None),
   }
   let item : @transcript.TranscriptItem = {
     kind: Assistant(
+      end_sequence=None,
       reasoning=None,
       prose=None,
       calls=[start, wait],
@@ -50,15 +81,21 @@ test "waiting labels reuse recorded job descriptions and keep unknown IDs" {
   let descriptions : Map[String, String] = Map([])
   assert_eq(
     job_wait_labels(item, descriptions).get(1),
-    Some("Waiting for bg-10: Watch CI on rebased PR 27, bg-11"),
+    Some(
+      "Wait for any of these jobs to complete: \"Watch CI on rebased PR 27\", bg-11",
+    ),
   )
-  assert_eq(pending_job_wait_label(wait), Some("Waiting for bg-10, bg-11"))
+  assert_eq(
+    pending_job_wait_label(wait),
+    Some("Wait for any of these jobs to complete: bg-10, bg-11"),
+  )
   let output : @transcript.ToolCall = {
     call_id: "output",
+    children: [],
     name: "job_output",
     arguments: Some("{\"job_id\":\"bg-11\"}"),
     outcome: Done(
-      content="",
+      content=Content([Text("")]),
       is_error=false,
       brief=Some("job bg-11 (running): Run tests: native"),
     ),
@@ -67,7 +104,7 @@ test "waiting labels reuse recorded job descriptions and keep unknown IDs" {
   assert_eq(
     pending_job_wait_label(wait, descriptions~),
     Some(
-      "Waiting for bg-10: Watch CI on rebased PR 27, bg-11: Run tests: native",
+      "Wait for any of these jobs to complete: \"Watch CI on rebased PR 27\", \"Run tests: native\"",
     ),
   )
   // A matching-looking log is not metadata; malformed and failed calls do
@@ -77,7 +114,7 @@ test "waiting labels reuse recorded job descriptions and keep unknown IDs" {
     {
       ..output,
       outcome: Done(
-        content="job bg-11 (running): fake",
+        content=Content([Text("job bg-11 (running): fake")]),
         is_error=false,
         brief=None,
       ),
@@ -93,7 +130,7 @@ test "waiting labels reuse recorded job descriptions and keep unknown IDs" {
     {
       ..output,
       outcome: Done(
-        content="",
+        content=Content([Text("")]),
         is_error=true,
         brief=Some("job bg-11 (running): fake"),
       ),
@@ -107,12 +144,14 @@ test "waiting labels reuse recorded job descriptions and keep unknown IDs" {
 test "waiting labels distinguish duplicate call IDs by position" {
   let first : @transcript.ToolCall = {
     call_id: "duplicate",
+    children: [],
     name: "job_wait",
     arguments: Some("{\"job_ids\":[\"bg-1\"]}"),
     outcome: Pending(output=None),
   }
   let item : @transcript.TranscriptItem = {
     kind: Assistant(
+      end_sequence=None,
       reasoning=None,
       prose=None,
       calls=[first, { ..first, arguments: Some("{\"job_ids\":[\"bg-2\"]}"), }],
@@ -126,6 +165,6 @@ test "waiting labels distinguish duplicate call IDs by position" {
     "bg-1": "First job",
     "bg-2": "Second job",
   })
-  assert_eq(labels.get(0), Some("Waiting for bg-1: First job"))
-  assert_eq(labels.get(1), Some("Waiting for bg-2: Second job"))
+  assert_eq(labels.get(0), Some("Wait for job \"First job\" to complete"))
+  assert_eq(labels.get(1), Some("Wait for job \"Second job\" to complete"))
 }

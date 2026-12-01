@@ -71,9 +71,8 @@ fn install_markdown_dom(
   )
   lifetime.postprocess_diagrams(content)
   replace_target_with_markdown_content(target, content)
-  match options.mermaid_theme {
-    Some(theme) => lifetime.rerender_mermaid(mermaid_theme_name(theme))
-    None => ()
+  if options.mermaid_theme is Some(theme) {
+    lifetime.rerender_mermaid(mermaid_theme_name(theme))
   }
   lifetime
 }
@@ -96,14 +95,12 @@ fn MarkdownDomLifetime::postprocess_images(
   base_uri : @base_common.Uri?,
   allow_remote_images : Bool,
 ) -> Unit {
-  let base_uri_string = base_uri.map(uri => uri.to_string()).unwrap_or("")
-  let has_base_uri = base_uri is Some(_)
+  let base_url : String? = base_uri.map(uri => uri.to_string())
   for image in markdown_content_query_all(content, "img") {
     let resolved = if allow_remote_images {
       resolve_allowed_markdown_uri(
         markdown_attribute_or_empty(image, "src"),
-        base_uri_string,
-        has_base_uri,
+        base_url,
         ImageUri,
       )
     } else {
@@ -127,13 +124,11 @@ fn MarkdownDomLifetime::postprocess_anchors(
   base_uri : @base_common.Uri?,
   action_handler : ((String) -> Unit)?,
 ) -> Unit {
-  let base_uri_string = base_uri.map(uri => uri.to_string()).unwrap_or("")
-  let has_base_uri = base_uri is Some(_)
+  let base_url : String? = base_uri.map(uri => uri.to_string())
   for anchor in markdown_content_query_all(content, "a") {
     let resolved = resolve_allowed_markdown_uri(
       markdown_attribute_or_empty(anchor, "href"),
-      base_uri_string,
-      has_base_uri,
+      base_url,
       LinkUri,
     )
     if resolved == "" {
@@ -259,8 +254,7 @@ fn MarkdownDomLifetime::dispose(self : MarkdownDomLifetime) -> Unit {
   for diagram in self.mermaid_diagrams {
     diagram.epoch += 1
   }
-  while self.listeners.length() > 0 {
-    let listener = self.listeners.remove(self.listeners.length() - 1)
+  while self.listeners.pop() is Some(listener) {
     listener.dispose()
   }
   if self.target_token is Some(token) {
@@ -272,15 +266,12 @@ fn MarkdownDomLifetime::dispose(self : MarkdownDomLifetime) -> Unit {
 ///|
 fn MarkdownDomLifetime::is_current(self : MarkdownDomLifetime) -> Bool {
   guard self.active else { return false }
-  match self.target_token {
-    Some(token) =>
-      markdown_target_lifetime_is_current(
-        markdown_target_registry,
-        self.target,
-        token,
-      )
-    None => false
-  }
+  guard self.target_token is Some(token) else { return false }
+  markdown_target_lifetime_is_current(
+    markdown_target_registry,
+    self.target,
+    token,
+  )
 }
 
 ///|
@@ -329,29 +320,29 @@ fn markdown_can_scroll(
 }
 
 ///|
+#derive(Eq)
 priv enum MarkdownUriKind {
   ImageUri
   LinkUri
-} derive(Eq)
+}
 
 ///|
 fn resolve_allowed_markdown_uri(
   raw : String,
-  base_uri : String,
-  has_base_uri : Bool,
+  base : String?,
   kind : MarkdownUriKind,
 ) -> String {
-  let allowed = Ref("")
-  with_resolved_markdown_uri(raw, base_uri, has_base_uri, (href, protocol) => {
-    let accepted = protocol == "http:" ||
-      protocol == "https:" ||
-      (kind == LinkUri && protocol == "mailto:")
-    if accepted {
-      allowed.val = href
-    }
-  })
-  |> ignore
-  allowed.val
+  guard !raw.is_empty() else { return "" }
+  guard @base_browser.resolve_url(raw, base?) is Ok((href, protocol)) else {
+    return ""
+  }
+  if protocol == "http:" ||
+    protocol == "https:" ||
+    (kind == LinkUri && protocol == "mailto:") {
+    href
+  } else {
+    ""
+  }
 }
 
 ///|

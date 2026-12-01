@@ -285,8 +285,8 @@ fn setup_pointer_lifecycle_fixture(
   let moves = Ref(0)
   let stops = Ref(0)
   let starts = Ref(0)
-  let active_pointer : Ref[(Int, Int)?] = Ref(None)
-  let start = (pointer_id : Int, buttons : Int) => {
+  let mut active_pointer : (Int32, Int32)? = None
+  let start = (pointer_id : Int32, buttons : Int32) => {
     starts.val += 1
     target.set_attribute("data-starts", starts.val.to_string())
     monitor.start_monitoring(
@@ -306,7 +306,7 @@ fn setup_pointer_lifecycle_fixture(
   target.add_event_listener("pointerdown", event => {
     let pointer_id = pointer_event_pointer_id(event)
     let buttons = pointer_event_buttons(event)
-    active_pointer.val = Some((pointer_id, buttons))
+    active_pointer = Some((pointer_id, buttons))
     target.set_attribute("data-pointer-id", pointer_id.to_string())
     start(pointer_id, buttons)
     target.set_attribute(
@@ -318,7 +318,7 @@ fn setup_pointer_lifecycle_fixture(
   restart.set_attribute("id", "pointer-restart")
   restart.set_inner_html("Restart monitor")
   restart.add_event_listener("click", _ => {
-    match active_pointer.val {
+    match active_pointer {
       Some((pointer_id, buttons)) => start(pointer_id, buttons)
       None => ()
     }
@@ -349,7 +349,7 @@ fn setup_pointer_lifecycle_fixture(
 extern "js" fn iframe_document(iframe : @rdom.Element) -> @rdom.Document = "(iframe) => iframe.contentDocument"
 
 ///|
-extern "js" fn pointer_event_pointer_id(event : @rdom.Event) -> Int = "(event) => event.pointerId"
+extern "js" fn pointer_event_pointer_id(event : @rdom.Event) -> Int32 = "(event) => event.pointerId"
 
 ///|
-extern "js" fn pointer_event_buttons(event : @rdom.Event) -> Int = "(event) => event.buttons"
+extern "js" fn pointer_event_buttons(event : @rdom.Event) -> Int32 = "(event) => event.buttons"

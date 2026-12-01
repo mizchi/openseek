@@ -1,8 +1,8 @@
 # OpenSeek Agent Session
 
-`bobzhang/openseek/agent_session` is the typed, provider-aware conversation
+`moonbitlang/openseek/agent_session` is the typed, provider-aware conversation
 state for resumable OpenSeek agents. It owns the durable event log and the
-projection from that log into DeepSeek chat messages.
+projection from that log into model history before provider-specific request encoding.
 
 It is intentionally separate from the TUI transcript model. A `Session` is the
 canonical process-independent record of what happened; the TUI transcript is a
@@ -26,10 +26,46 @@ timestamp, and one `SessionItem` payload:
 - `Tool`: local tool result for one assistant tool call.
 - `Runtime`: runtime notice injected into model context, such as a plan reminder.
 - `Summary`: durable compaction record for a covered event range.
-- `Terminal`: how a turn ended: finished, aborted, interrupted, or failed.
+- `Terminal`: how a turn ended: finished, yielded at the context ceiling,
+  aborted, interrupted, out of steps, or failed.
 
 Appending never mutates the receiver. It returns a new session that shares the
 old log structure.
+
+User and tool message content uses
+`Content(Array[ContentPart])`, with ordered `Text(text)` and `Image(image)`
+parts. Constructors accept arrays; `.content().text()` concatenates text parts
+when a caller needs plain text. Projection preserves the full ordered content.
+Assistant content, runtime notices, summaries, reasoning, and terminal status
+text remain strings.
+
+JSON encoding writes a single `Text` part as a string, preserving compatibility
+with older readers for those records. Empty content, multiple text parts, and
+content containing images use arrays. Readers accept both forms; strings decode
+as one `Text` part. An image part has the shape
+`{"type":"image","media_type":"image/png","data":"<canonical padded base64>"}`.
+Image constructors retain original bytes, check PNG/JPEG/GIF/WebP signatures and
+limit decoded size to 20 MiB. They do not decode pixels, resize, or re-encode.
+Malformed base64 and mismatched MIME types fail decoding; unknown parts are not
+silently dropped. Provider-only `file` parts are not durable content: an expired
+provider ID cannot recover the original bytes. Legacy string records remain
+readable.
+
+`Content`, `ContentPart`, and `Image` are re-exported from the shared protocol
+module; `SteerApplied` receipts preserve the same ordered content.
+
+`Session::chat_messages()` returns `@deepseek.ChatMessage` values, projecting
+images into `image_url` parts containing base64 data URLs while preserving part
+order and stored history. `deepseek/client` checks image support when encoding
+each request; the DeepSeek encoder restricts images to user/tool roles.
+Both normal turns and resumed sessions send the image bytes directly; no Files
+API upload, provider ID, expiry handling, or upload cache is involved. Images
+never require their original filesystem path or a separate attachment directory.
+
+The agent loop and compaction call the provider client directly. Desktop
+accepts selected, pasted, or dropped images, carries them through initial prompts,
+steering and queued follow-ups, and renders thumbnails from durable history.
+Rejected submissions restore their images to the owning conversation draft.
 
 ## Architecture Diagrams
 
@@ -94,12 +130,12 @@ classDiagram
   }
 
   class UserMessage {
-    -String content
-    +content() String
+    -Content content
+    +content() Content
   }
 
   class AssistantMessage {
-    -String content
+    -Content content
     -SessionToolCall[] tool_calls
     -String? reasoning_content
     +tool_calls() ToolCall[]
@@ -108,13 +144,13 @@ classDiagram
   class ToolResult {
     -String tool_call_id
     -String tool_name
-    -String content
+    -Content content
     -Bool is_error
     -String? brief
   }
 
   class RuntimeNotice {
-    -String content
+    -Content content
   }
 
   class SessionSummary {
@@ -126,8 +162,10 @@ classDiagram
   class TurnTerminal {
     <<tagged union>>
     Finished(String)
+    ContextYield(String)
     Aborted(String)
     Interrupted(String)
+    MaxStepsExhausted
     Failed(String)
   }
 
@@ -148,7 +186,7 @@ test "append leaves the original session unchanged" {
   let session = @agent_session.Session(
     SessionId("example"),
     system_prompt="system",
-  ).append(User(UserMessage("hello")))
+  ).append(User(UserMessage(Content([Text("hello")]))))
   debug_inspect(
     session,
     content=(
@@ -160,7 +198,7 @@ test "append leaves the original session unchanged" {
       #|      {
       #|        sequence: 1,
       #|        ts: 0,
-      #|        item: User({ content: "hello", submission_id: None }),
+      #|        item: User({ content: Content([Text("hello")]), submission_id: None }),
       #|      },
       #|    ]>,
       #|  last_sequence: 1,
@@ -177,7 +215,9 @@ example before appending it to an on-disk JSONL log:
 ///|
 test "append_event returns the durable event" {
   let session = @agent_session.Session(SessionId("s1"), system_prompt="system")
-  let (next, event) = session.append_event(User(UserMessage("hello")))
+  let (next, event) = session.append_event(
+    User(UserMessage(Content([Text("hello")]))),
+  )
   debug_inspect(next.last_sequence(), content="1")
   debug_inspect(
     event,
@@ -185,7 +225,7 @@ test "append_event returns the durable event" {
       #|{
       #|  sequence: 1,
       #|  ts: 0,
-      #|  item: User({ content: "hello", submission_id: None }),
+      #|  item: User({ content: Content([Text("hello")]), submission_id: None }),
       #|}
     ),
   )
@@ -204,10 +244,10 @@ compaction rules are applied:
   tool calls.
 - `Tool` events are emitted only when they answer a pending assistant tool call.
 - `Terminal(Finished(...))` becomes a final assistant message when non-empty,
-  unless it is a context-yield notice (carrying `ContextYieldAnswerPrefix`) or
-  repeats the immediately preceding Assistant message — either is dropped from
-  the model-facing projection. Failed, aborted, and interrupted terminals
-  become assistant-status messages.
+  unless it repeats the immediately preceding Assistant message.
+  `Terminal(ContextYield(...))` is run status and never reaches the model.
+  Failed, out-of-steps, aborted, and interrupted terminals become
+  assistant-status messages.
 - A dangling assistant tool call is closed with a synthetic tool error before
   the next non-tool event, keeping the protocol-valid replay shape.
 
@@ -250,11 +290,13 @@ test "project a session into DeepSeek messages" {
     arguments="{\"path\":\"README.md\"}",
   )
   let session = @agent_session.Session(SessionId("s1"), system_prompt="system")
-    .append(User(UserMessage("inspect")))
+    .append(User(UserMessage(Content([Text("inspect")]))))
     .append(Assistant(AssistantMessage("", tool_calls=[call])))
     .append(
       Tool(
-        ToolResult(tool_call_id="call_1", tool_name="read", content="README"),
+        ToolResult(tool_call_id="call_1", tool_name="read", content=[
+          Text("README"),
+        ]),
       ),
     )
     .append(Terminal(Finished("done")))
@@ -266,31 +308,31 @@ test "project a session into DeepSeek messages" {
       #|[
       #|  {
       #|    role: System,
-      #|    content: "system",
+      #|    content: Content([Text("system")]),
       #|    tool_calls: [],
       #|    reasoning_content: None,
       #|  },
       #|  {
       #|    role: User,
-      #|    content: "inspect",
+      #|    content: Content([Text("inspect")]),
       #|    tool_calls: [],
       #|    reasoning_content: None,
       #|  },
       #|  {
       #|    role: Assistant,
-      #|    content: "",
+      #|    content: Content([Text("")]),
       #|    tool_calls: [{ id: "call_1", name: "read", arguments: "{\"path\":\"README.md\"}" }],
       #|    reasoning_content: None,
       #|  },
       #|  {
       #|    role: Tool("call_1"),
-      #|    content: "README",
+      #|    content: Content([Text("README")]),
       #|    tool_calls: [],
       #|    reasoning_content: None,
       #|  },
       #|  {
       #|    role: Assistant,
-      #|    content: "done",
+      #|    content: Content([Text("done")]),
       #|    tool_calls: [],
       #|    reasoning_content: None,
       #|  },
@@ -318,7 +360,7 @@ source_events=<from>..<to>
 ///|
 test "summary replaces covered events in model projection only" {
   let session = @agent_session.Session(SessionId("s1"), system_prompt="system")
-    .append(User(UserMessage("old user")))
+    .append(User(UserMessage(Content([Text("old user")]))))
     .append(Assistant(AssistantMessage("old assistant")))
     .compact(
       content="old user and assistant discussed README",
@@ -336,7 +378,7 @@ test "summary replaces covered events in model projection only" {
       #|      {
       #|        sequence: 1,
       #|        ts: 0,
-      #|        item: User({ content: "old user", submission_id: None }),
+      #|        item: User({ content: Content([Text("old user")]), submission_id: None }),
       #|      },
       #|      {
       #|        sequence: 2,
@@ -347,6 +389,7 @@ test "summary replaces covered events in model projection only" {
       #|            tool_calls: [],
       #|            reasoning_content: None,
       #|            is_replay: None,
+      #|            usage: None,
       #|          },
       #|        ),
       #|      },
@@ -373,13 +416,13 @@ test "summary replaces covered events in model projection only" {
       #|[
       #|  {
       #|    role: System,
-      #|    content: "system",
+      #|    content: Content([Text("system")]),
       #|    tool_calls: [],
       #|    reasoning_content: None,
       #|  },
       #|  {
       #|    role: User,
-      #|    content: "[conversation summary]\nsource_events=1..2\nold user and assistant discussed README",
+      #|    content: Content([Text("[conversation summary]\nsource_events=1..2\nold user and assistant discussed README")]),
       #|    tool_calls: [],
       #|    reasoning_content: None,
       #|  },
@@ -393,7 +436,7 @@ test "summary replaces covered events in model projection only" {
 
 This package provides JSON round-tripping for `Session`, `SessionId`,
 `SessionEvent`, and all session item variants. The nested native package
-`bobzhang/openseek/agent_session/store` owns filesystem persistence.
+`moonbitlang/openseek/agent_session/store` owns filesystem persistence.
 
 The store layout is:
 
@@ -406,6 +449,15 @@ The store layout is:
 `openseek_session-<session-id>.jsonl` holds the whole session: a header record
 (`{"version":1,"id":...,"system_prompt":...}`) on the first line, then one
 append-only event per line. Loading replays the event lines into a `Session`.
+
+Every build must load the logs earlier builds wrote; the frozen
+`store/testdata/session-v1.jsonl` pins that. Older builds are not expected to
+read newer logs. Adding a kind, such as the `context_yield` and
+`max_steps_exhausted` terminals, does not bump `version`: each line names its
+own kind, and the decoder keeps reading the older encodings. A current
+`finished` or `failed` message that reads like one of those encodings is saved
+with `"verbatim": true` so it is not reinterpreted. `version` changes only when
+the same bytes would mean something different.
 
 ```mermaid
 flowchart TB
@@ -488,15 +540,18 @@ The package exposes:
   event without scanning the whole log.
 - `Session::chat_messages` for model projection.
 - `Session::compact` for validated summary append.
+- `Session::fork` for a new session, with a system prompt of its own, that
+  starts from a state this one stood in: every finished turn, or the turns up
+  to a chosen one.
 
 ```mbt check
 ///|
 test "session JSON round-trips events" {
   let session = @agent_session.Session(SessionId("s1"), system_prompt="system")
-    .append(User(UserMessage("hello")))
+    .append(User(UserMessage(Content([Text("hello")]))))
     .append(Terminal(Finished("done")))
 
-  let decoded : @agent_session.Session = @json.from_json(session.to_json())
+  let decoded : @agent_session.Session = @json.from_json(Json(session))
   debug_inspect(
     decoded,
     content=(
@@ -508,7 +563,7 @@ test "session JSON round-trips events" {
       #|      {
       #|        sequence: 1,
       #|        ts: 0,
-      #|        item: User({ content: "hello", submission_id: None }),
+      #|        item: User({ content: Content([Text("hello")]), submission_id: None }),
       #|      },
       #|      { sequence: 2, ts: 0, item: Terminal(Finished("done")) },
       #|    ]>,

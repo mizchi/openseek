@@ -4,15 +4,15 @@
 /// Returns the endpoint URL and a counter of requests actually received.
 async fn flaky_server(
   group : @async.TaskGroup[Unit],
-  failures~ : Int,
-  status~ : Int,
-  sse? : Bool = false,
-) -> (String, Ref[Int])? {
+  failures~ : Int32,
+  status~ : Int32,
+  sse~ : Bool = false,
+) -> (String, Ref[Int32])? {
   guard bind_test_server("local TCP bind unavailable; skipping retry test")
     is Some(server) else {
     return None
   }
-  let hits : Ref[Int] = { val: 0, }
+  let hits : Ref[Int32] = { val: 0, }
   group.spawn_bg(no_wait=true) <| () => {
     server.run_forever(
       (_request, body, conn) => {
@@ -50,7 +50,7 @@ async fn flaky_server(
 /// The retrying client these tests drive: the fake key, the flaky server's
 /// endpoint, and a 1ms backoff so a retry budget is exercised without real
 /// sleeps. Only the attempt budget varies per test.
-fn retry_client(url : String, attempts~ : Int) -> @client.Client {
+fn retry_client(url : String, attempts~ : Int32) -> @client.Client {
   Client(
     api_key="test-key",
     api_url=url,
@@ -66,7 +66,7 @@ async test "chat retries transient 5xx and succeeds" {
       return
     }
     let client = retry_client(url, attempts=3)
-    let response = client.chat([ChatMessage(User, content="hello")])
+    let response = client.chat([ChatMessage(User, content=[Text("hello")])])
     assert_eq(response.content, "ok")
     assert_eq(hits.val, 3)
   }
@@ -79,7 +79,7 @@ async test "chat gives up after the retry budget with the API error" {
       return
     }
     let client = retry_client(url, attempts=2)
-    let _ = client.chat([ChatMessage(User, content="hello")]) catch {
+    let _ = client.chat([ChatMessage(User, content=[Text("hello")])]) catch {
       error => {
         assert_true("\{error}".contains("DeepSeek API error 500"))
         assert_eq(hits.val, 2)
@@ -97,7 +97,7 @@ async test "chat never retries a non-429 client error" {
       return
     }
     let client = retry_client(url, attempts=3)
-    let _ = client.chat([ChatMessage(User, content="hello")]) catch {
+    let _ = client.chat([ChatMessage(User, content=[Text("hello")])]) catch {
       error => {
         assert_true("\{error}".contains("DeepSeek API error 400"))
         assert_eq(hits.val, 1)
@@ -118,7 +118,7 @@ async test "streaming chat retries a pre-stream 429 and then streams" {
     let client = retry_client(url, attempts=3)
     let deltas : Array[String] = []
     let response = client.chat(
-      [ChatMessage(User, content="hello")],
+      [ChatMessage(User, content=[Text("hello")])],
       stream=StreamHandler(on_content_delta=delta => deltas.push(delta)),
     )
     assert_eq(response.content, "ok")
@@ -143,7 +143,7 @@ async test "streaming Kimi chat retries a pre-stream 502 and then streams" {
     )
     let deltas : Array[String] = []
     let response = client.chat(
-      [ChatMessage(User, content="hello")],
+      [ChatMessage(User, content=[Text("hello")])],
       stream=StreamHandler(on_content_delta=delta => deltas.push(delta)),
     )
     assert_eq(response.content, "ok")
@@ -162,7 +162,7 @@ async test "streaming chat retries a pre-delta stream drop" {
       is Some(server) else {
       return
     }
-    let hits : Ref[Int] = { val: 0, }
+    let hits : Ref[Int32] = { val: 0, }
     group.spawn_bg(no_wait=true) <| () => {
       server.run_forever(
         (_request, body, conn) => {
@@ -184,7 +184,7 @@ async test "streaming chat retries a pre-delta stream drop" {
     let url = "http://127.0.0.1:\{server.addr.port()}/chat/completions"
     let client = retry_client(url, attempts=3)
     let response = client.chat(
-      [ChatMessage(User, content="hello")],
+      [ChatMessage(User, content=[Text("hello")])],
       stream=StreamHandler(on_content_delta=_ => ()),
     )
     assert_eq(response.content, "ok")
@@ -204,7 +204,7 @@ async test "streaming chat never retries after the first delta" {
       is Some(server) else {
       return
     }
-    let hits : Ref[Int] = { val: 0, }
+    let hits : Ref[Int32] = { val: 0, }
     group.spawn_bg(no_wait=true) <| () => {
       server.run_forever(
         (_request, body, conn) => {
@@ -224,7 +224,7 @@ async test "streaming chat never retries after the first delta" {
     let client = retry_client(url, attempts=3)
     let deltas : Array[String] = []
     let _ = client.chat(
-      [ChatMessage(User, content="hello")],
+      [ChatMessage(User, content=[Text("hello")])],
       stream=StreamHandler(on_content_delta=delta => deltas.push(delta)),
     ) catch {
       error => {
@@ -248,7 +248,7 @@ async test "streaming chat retries after a delta when the consumer opts in" {
       is Some(server) else {
       return
     }
-    let hits : Ref[Int] = { val: 0, }
+    let hits : Ref[Int32] = { val: 0, }
     group.spawn_bg(no_wait=true) <| () => {
       server.run_forever(
         (_request, body, conn) => {
@@ -281,7 +281,7 @@ async test "streaming chat retries after a delta when the consumer opts in" {
     let deltas : Array[String] = []
     let retries : Array[String] = []
     let response = client.chat(
-      [ChatMessage(User, content="hello")],
+      [ChatMessage(User, content=[Text("hello")])],
       stream=StreamHandler(on_content_delta=delta => deltas.push(delta), on_retry=(
         attempt,
         max_attempts,
@@ -310,7 +310,7 @@ async test "streaming chat never retries after a tool-call-only delta" {
       is Some(server) else {
       return
     }
-    let hits : Ref[Int] = { val: 0, }
+    let hits : Ref[Int32] = { val: 0, }
     group.spawn_bg(no_wait=true) <| () => {
       server.run_forever(
         (_request, body, conn) => {
@@ -329,7 +329,7 @@ async test "streaming chat never retries after a tool-call-only delta" {
     let url = "http://127.0.0.1:\{server.addr.port()}/chat/completions"
     let client = retry_client(url, attempts=3)
     let _ = client.chat(
-      [ChatMessage(User, content="hello")],
+      [ChatMessage(User, content=[Text("hello")])],
       stream=StreamHandler(on_content_delta=_ => ()),
     ) catch {
       error => {
@@ -340,4 +340,27 @@ async test "streaming chat never retries after a tool-call-only delta" {
     }
     fail("expected truncated stream error")
   }
+}
+
+///|
+/// A URL the HTTP client cannot even parse is a caller error, not a transient
+/// one: every `URIParseError` fails the first attempt without a retry.
+async test "chat does not retry an unparseable endpoint URL" {
+  let retries = Ref(0)
+  let client = retry_client("ftp://127.0.0.1/chat/completions", attempts=3)
+  let message = try {
+    ignore(
+      client.chat(
+        [ChatMessage(User, content=[Text("hello")])],
+        stream=StreamHandler(on_content_delta=_ => (), on_retry=(_, _, _) => {
+          retries.val += 1
+        }),
+      ),
+    )
+    "succeeded"
+  } catch {
+    error => "\{error}"
+  }
+  assert_eq(retries.val, 0)
+  assert_true(message.contains("cannot be retried automatically"))
 }

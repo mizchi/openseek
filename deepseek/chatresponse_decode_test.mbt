@@ -70,7 +70,7 @@ test "chat response decode rejects present null usage" {
         content=(
           #|JsonDecodeError(
           #|  (
-          #|    Key(Root, key="usage"),
+          #|    <JsonPath: "/usage">,
           #|    "Usage::from_json: expected object with numeric fields",
           #|  ),
           #|)
@@ -129,10 +129,7 @@ test "chat response decode rejects missing content without tool calls" {
         content=(
           #|JsonDecodeError(
           #|  (
-          #|    Key(
-          #|      Key(Index(Key(Root, key="choices"), index=0), key="message"),
-          #|      key="content",
-          #|    ),
+          #|    <JsonPath: "/choices/0/message/content">,
           #|    "ChatResponse::from_json: expected message content",
           #|  ),
           #|)
@@ -158,10 +155,7 @@ test "chat response decode rejects malformed content" {
         content=(
           #|JsonDecodeError(
           #|  (
-          #|    Key(
-          #|      Key(Index(Key(Root, key="choices"), index=0), key="message"),
-          #|      key="content",
-          #|    ),
+          #|    <JsonPath: "/choices/0/message/content">,
           #|    "ChatResponse::from_json: expected message content",
           #|  ),
           #|)
@@ -187,10 +181,7 @@ test "chat response decode rejects malformed reasoning_content" {
         content=(
           #|JsonDecodeError(
           #|  (
-          #|    Key(
-          #|      Key(Index(Key(Root, key="choices"), index=0), key="message"),
-          #|      key="reasoning_content",
-          #|    ),
+          #|    <JsonPath: "/choices/0/message/reasoning_content">,
           #|    "ChatResponse::from_json: expected reasoning_content string",
           #|  ),
           #|)
@@ -199,6 +190,19 @@ test "chat response decode rejects malformed reasoning_content" {
   } noraise {
     _ => fail("expected decode to fail")
   }
+}
+
+///|
+test "chat response accepts OpenRouter reasoning alias" {
+  let response : @deepseek.ChatResponse = @json.from_json(
+    @json.parse(
+      (
+        #|{"choices":[{"message":{"role":"assistant","content":"done","reasoning":"checked the workspace"}}]}
+      ),
+    ),
+  )
+  assert_eq(response.content, "done")
+  assert_eq(response.reasoning_content, "checked the workspace")
 }
 
 ///|
@@ -216,10 +220,7 @@ test "chat response decode rejects malformed tool_calls" {
         content=(
           #|JsonDecodeError(
           #|  (
-          #|    Key(
-          #|      Key(Index(Key(Root, key="choices"), index=0), key="message"),
-          #|      key="tool_calls",
-          #|    ),
+          #|    <JsonPath: "/choices/0/message/tool_calls">,
           #|    "ChatResponse::from_json: expected tool_calls array",
           #|  ),
           #|)
@@ -245,19 +246,7 @@ test "chat response decode rejects malformed nested tool call" {
         content=(
           #|JsonDecodeError(
           #|  (
-          #|    Key(
-          #|      Key(
-          #|        Index(
-          #|          Key(
-          #|            Key(Index(Key(Root, key="choices"), index=0), key="message"),
-          #|            key="tool_calls",
-          #|          ),
-          #|          index=0,
-          #|        ),
-          #|        key="function",
-          #|      ),
-          #|      key="arguments",
-          #|    ),
+          #|    <JsonPath: "/choices/0/message/tool_calls/0/function/arguments">,
           #|    "ToolCall::from_json: expected function.arguments",
           #|  ),
           #|)
@@ -281,10 +270,37 @@ test "chat response decode rejects malformed choices" {
       debug_inspect(
         e,
         content=(
-          #|JsonDecodeError((Key(Root, key="choices"), "ChatResponse::from_json: empty choices"))
+          #|JsonDecodeError((<JsonPath: "/choices">, "ChatResponse::from_json: empty choices"))
         ),
       )
   } noraise {
     _ => fail("expected decode to fail")
+  }
+}
+
+///|
+test "present null or empty reasoning suppresses the fallback alias" {
+  for primary in [null, Json("")] {
+    let response : @deepseek.ChatResponse = @json.from_json({
+      "choices": [
+        {
+          "message": {
+            "content": "done",
+            "reasoning_content": primary,
+            "reasoning": 1,
+          },
+        },
+      ],
+    })
+    assert_eq(response.reasoning_content, "")
+  }
+  try
+    @json.from_json({
+      "choices": [{ "message": { "content": "done", "reasoning": 1 } }],
+    })
+  catch {
+    JsonDecodeError(_) => ()
+  } noraise {
+    (_ : @deepseek.ChatResponse) => fail("invalid alias must not be ignored")
   }
 }

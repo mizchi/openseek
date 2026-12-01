@@ -1,11 +1,12 @@
 ///|
 /// Text inserted into a rendered line without existing in the source document.
+#derive(Eq, Debug)
 pub struct InjectedText {
   position : @base_common.Position
   text : String
   class_name : String
-  source_index : Int
-} derive(Eq, Debug)
+  source_index : Int32
+}
 
 ///|
 /// Builds injected text at a model position.
@@ -13,29 +14,31 @@ pub fn InjectedText::InjectedText(
   position : @base_common.Position,
   text : String,
   class_name : String,
-  source_index? : Int = -1,
+  source_index~ : Int32 = -1,
 ) -> InjectedText {
   { position, text, class_name, source_index, }
 }
 
 ///|
 /// Segment kind inside a projected line: source text or injected text.
+#derive(Eq, Debug)
 pub enum ProjectedLinePartKind {
-  SourceSegment(model_start~ : Int, model_end~ : Int)
+  SourceSegment(model_start~ : Int32, model_end~ : Int32)
   InjectedSegment(
-    model_column~ : Int,
-    injected_text_index~ : Int,
-    class_name~ : String
+    model_column~ : Int32,
+    injected_text_index~ : Int32,
+    class_name~ : String,
   )
-} derive(Eq, Debug)
+}
 
 ///|
 /// Half-open projected text segment with its source/injected identity.
+#derive(Eq, Debug)
 pub struct ProjectedLinePart {
-  start : Int
-  end : Int
+  start : Int32
+  end : Int32
   kind : ProjectedLinePartKind
-} derive(Eq, Debug)
+}
 
 ///|
 /// One model line after injected text has been projected into display text,
@@ -50,14 +53,15 @@ pub struct ProjectedLinePart {
 /// behavior; `model_column_to_projected_column` surfaces the `Right` side and
 /// `normalize_projected_column_around_injections` ports the normalization
 /// branches.
+#derive(Eq, Debug)
 pub struct ProjectedTextLine {
   text : String
-  model_line_length : Int
-  model_columns : Array[Int]
-  injected_text_indices : Array[Int]
-  model_to_projected_columns : Array[Int]
+  model_line_length : Int32
+  model_columns : Array[Int32]
+  injected_text_indices : Array[Int32]
+  model_to_projected_columns : Array[Int32]
   parts : Array[ProjectedLinePart]
-} derive(Eq, Debug)
+}
 
 ///|
 /// Projection for a line with no injected text.
@@ -76,8 +80,8 @@ pub fn ProjectedTextLine::from_injected_text(
     return identity_projected_text_line(line_text)
   }
   let builder = StringBuilder()
-  let model_columns : Array[Int] = [0]
-  let injected_text_indices : Array[Int] = []
+  let model_columns : Array[Int32] = [0]
+  let injected_text_indices : Array[Int32] = []
   let model_to_projected_columns = initial_model_to_projected_columns(
     line_text.length(),
   )
@@ -139,9 +143,9 @@ pub fn ProjectedTextLine::from_injected_text(
 /// the first-write-wins lookup table already encodes.
 pub fn ProjectedTextLine::model_column_to_projected_column(
   self : ProjectedTextLine,
-  model_column : Int,
+  model_column : Int32,
   affinity? : @model.PositionAffinity,
-) -> Int {
+) -> Int32 {
   let column = model_column.clamp(min=0, max=self.model_line_length)
   // Deliberately not `unwrap_or`: the clamped column always hits the lookup
   // table, so the fallback must stay off the hot path of this mapping method.
@@ -177,9 +181,9 @@ pub fn ProjectedTextLine::model_column_to_projected_column(
 /// already are cursor stops.
 pub fn ProjectedTextLine::normalize_projected_column_around_injections(
   self : ProjectedTextLine,
-  projected_column : Int,
+  projected_column : Int32,
   affinity : @model.PositionAffinity,
-) -> Int {
+) -> Int32 {
   let parts = self.parts
   let found = for index, part in parts {
     guard part.kind is InjectedSegment(..) else { continue }
@@ -232,7 +236,7 @@ pub fn ProjectedTextLine::normalize_projected_column_around_injections(
 }
 
 ///|
-fn injected_part_anchor(part : ProjectedLinePart) -> Int {
+fn injected_part_anchor(part : ProjectedLinePart) -> Int32 {
   match part.kind {
     InjectedSegment(model_column~, ..) => model_column
     SourceSegment(..) => -1
@@ -243,8 +247,8 @@ fn injected_part_anchor(part : ProjectedLinePart) -> Int {
 /// Maps a projected display column back to a model column.
 pub fn ProjectedTextLine::projected_column_to_model_column(
   self : ProjectedTextLine,
-  projected_column : Int,
-) -> Int {
+  projected_column : Int32,
+) -> Int32 {
   let column = projected_column.clamp(min=0, max=self.text.length())
   self.model_columns.get(column).unwrap_or(self.model_line_length)
 }
@@ -254,8 +258,8 @@ pub fn ProjectedTextLine::projected_column_to_model_column(
 /// `-1` for source text.
 pub fn ProjectedTextLine::injected_text_index_at_projected_column(
   self : ProjectedTextLine,
-  projected_column : Int,
-) -> Int {
+  projected_column : Int32,
+) -> Int32 {
   let column = projected_column.clamp(min=0, max=self.text.length())
   self.injected_text_indices.get(column).unwrap_or(-1)
 }
@@ -307,7 +311,7 @@ fn normalize_injected_text(
 }
 
 ///|
-fn initial_model_to_projected_columns(line_length : Int) -> Array[Int] {
+fn initial_model_to_projected_columns(line_length : Int32) -> Array[Int32] {
   let columns = Array::make(line_length + 1, -1)
   columns[0] = 0
   columns
@@ -317,15 +321,15 @@ fn initial_model_to_projected_columns(line_length : Int) -> Array[Int] {
 fn append_source_text(
   builder : StringBuilder,
   line_text : String,
-  start_column : Int,
-  end_column : Int,
-  model_columns : Array[Int],
-  injected_text_indices : Array[Int],
-  model_to_projected_columns : Array[Int],
+  start_column : Int32,
+  end_column : Int32,
+  model_columns : Array[Int32],
+  injected_text_indices : Array[Int32],
+  model_to_projected_columns : Array[Int32],
   parts : Array[ProjectedLinePart],
-  view_cursor : Int,
+  view_cursor : Int32,
 ) -> Unit {
-  builder.write_string(line_text[start_column:end_column].to_owned())
+  builder.write_view(line_text[start_column:end_column])
   let mut view = view_cursor
   for column in start_column..<end_column {
     injected_text_indices.push(-1)
@@ -346,11 +350,11 @@ fn append_source_text(
 fn append_injected_text(
   builder : StringBuilder,
   item : InjectedText,
-  model_column : Int,
-  model_columns : Array[Int],
-  injected_text_indices : Array[Int],
+  model_column : Int32,
+  model_columns : Array[Int32],
+  injected_text_indices : Array[Int32],
   parts : Array[ProjectedLinePart],
-  view_cursor : Int,
+  view_cursor : Int32,
 ) -> Unit {
   builder.write_string(item.text)
   let mut view = view_cursor
@@ -372,8 +376,8 @@ fn append_injected_text(
 
 ///|
 fn fill_unmapped_model_columns(
-  model_to_projected_columns : Array[Int],
-  fallback : Int,
+  model_to_projected_columns : Array[Int32],
+  fallback : Int32,
 ) -> Unit {
   for index, projected_column in model_to_projected_columns; last = fallback {
     if projected_column >= 0 {

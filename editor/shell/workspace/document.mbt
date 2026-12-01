@@ -1,30 +1,33 @@
 ///|
 /// Provider-owned immutable document content for one URI/revision.
+#derive(Debug)
 pub struct DocumentSnapshot {
   uri : @base_common.Uri
   display_name : String
   language_id : String
   revision : String
   text : String
-  priv line_starts : Array[Int]
-} derive(Debug)
+  priv line_starts : Array[Int32]
+}
 
 ///|
 /// Provider read result without exceptions.
+#derive(Debug)
 pub(all) enum DocumentReadResult {
   DocumentLoaded(DocumentSnapshot)
   DocumentNotFound(@base_common.Uri)
   DocumentReadFailed(DocumentError)
-} derive(Debug)
+}
 
 ///|
 /// Push notification from a provider watch or host-owned watcher.
+#derive(Debug)
 pub(all) enum DocumentChange {
   DocumentInvalidated(uri~ : @base_common.Uri, known_revision~ : String?)
   DocumentUpdated(DocumentSnapshot)
   DocumentDeleted(@base_common.Uri)
   DocumentChangeFailed(uri~ : @base_common.Uri, error~ : DocumentError)
-} derive(Debug)
+}
 
 ///|
 /// Document source contract for the readonly viewer. Providers may coalesce
@@ -92,14 +95,14 @@ pub fn DocumentSnapshot::DocumentSnapshot(
 
 ///|
 /// Snapshot length in the repo's JavaScript-compatible UTF-16 indexing model.
-fn DocumentSnapshot::length_impl(self : DocumentSnapshot) -> Int {
+fn DocumentSnapshot::length_impl(self : DocumentSnapshot) -> Int32 {
   self.text.length()
 }
 
 ///|
 /// Number of logical lines, including the final empty line after a trailing
 /// newline.
-fn DocumentSnapshot::line_count_impl(self : DocumentSnapshot) -> Int {
+fn DocumentSnapshot::line_count_impl(self : DocumentSnapshot) -> Int32 {
   self.line_starts.length()
 }
 
@@ -107,8 +110,8 @@ fn DocumentSnapshot::line_count_impl(self : DocumentSnapshot) -> Int {
 /// Start offset for `line`, clamped into the snapshot's line range.
 fn DocumentSnapshot::line_start_offset_impl(
   self : DocumentSnapshot,
-  line : Int,
-) -> Int {
+  line : Int32,
+) -> Int32 {
   let line = line.clamp(min=0, max=self.line_count() - 1)
   self.line_starts[line]
 }
@@ -118,15 +121,15 @@ fn DocumentSnapshot::line_start_offset_impl(
 /// the line break. CRLF lines exclude both the `\r` and `\n`.
 fn DocumentSnapshot::line_end_offset_impl(
   self : DocumentSnapshot,
-  line : Int,
-) -> Int {
+  line : Int32,
+) -> Int32 {
   let line = line.clamp(min=0, max=self.line_count() - 1)
   let raw_end = if line + 1 < self.line_count() {
     self.line_starts[line + 1] - 1
   } else {
     self.length()
   }
-  if raw_end > self.line_starts[line] && self.text[raw_end - 1].to_int() == 13 {
+  if raw_end > self.line_starts[line] && self.text[raw_end - 1] == '\r' {
     raw_end - 1
   } else {
     raw_end
@@ -149,8 +152,8 @@ fn DocumentSnapshot::slice_impl(
 /// the snapshot.
 fn DocumentSnapshot::line_at_offset_impl(
   self : DocumentSnapshot,
-  offset : Int,
-) -> Int {
+  offset : Int32,
+) -> Int32 {
   let offset = offset.clamp(min=0, max=self.length())
   for i in 0..<self.line_starts.length(); found = 0 {
     continue if self.line_starts[i] <= offset { i } else { found }
@@ -164,7 +167,7 @@ fn DocumentSnapshot::line_at_offset_impl(
 /// convention; the offset↔position boundary adds +1 on both axes).
 fn DocumentSnapshot::position_at_offset_impl(
   self : DocumentSnapshot,
-  offset : Int,
+  offset : Int32,
 ) -> @base_common.Position {
   let offset = offset.clamp(min=0, max=self.length())
   let line = self.line_at_offset(offset)
@@ -177,7 +180,7 @@ fn DocumentSnapshot::position_at_offset_impl(
 fn DocumentSnapshot::offset_at_position_impl(
   self : DocumentSnapshot,
   position : @base_common.Position,
-) -> Int {
+) -> Int32 {
   let line = (position.line_number - 1).clamp(min=0, max=self.line_count() - 1)
   let start = self.line_start_offset(line)
   let end = self.line_end_offset(line)
@@ -188,11 +191,11 @@ fn DocumentSnapshot::offset_at_position_impl(
 /// JSON shape emitted to browser harnesses and remote protocol adapters.
 pub impl ToJson for DocumentSnapshot with fn to_json(self) {
   {
-    "uri": self.uri.to_string().to_json(),
-    "displayName": self.display_name.to_json(),
-    "languageId": self.language_id.to_json(),
-    "revision": self.revision.to_json(),
-    "text": self.text.to_json(),
+    "uri": Json(self.uri.to_string()),
+    "displayName": Json(self.display_name),
+    "languageId": Json(self.language_id),
+    "revision": Json(self.revision),
+    "text": Json(self.text),
   }
 }
 
@@ -200,13 +203,13 @@ pub impl ToJson for DocumentSnapshot with fn to_json(self) {
 /// JSON shape for document errors.
 pub impl ToJson for DocumentError with fn to_json(self) {
   let fields : Map[String, Json] = {
-    "code": self.code.to_string().to_json(),
-    "message": self.message.to_json(),
-    "status": self.status().to_json(),
+    "code": Json(self.code.to_string()),
+    "message": Json(self.message),
+    "status": Json(self.status()),
   }
   if self.uri is Some(uri) {
-    fields["uri"] = uri.to_string().to_json()
-    fields["displayName"] = @base_common.basename_or_authority(uri).to_json()
+    fields["uri"] = Json(uri.to_string())
+    fields["displayName"] = Json(@base_common.basename_or_authority(uri))
   }
   Json(fields)
 }
@@ -214,7 +217,7 @@ pub impl ToJson for DocumentError with fn to_json(self) {
 ///|
 /// HTTP-like status used by the reference server when serializing document
 /// failures.
-fn DocumentError::status(self : DocumentError) -> Int {
+fn DocumentError::status(self : DocumentError) -> Int32 {
   self.to_file_system_error().status()
 }
 
@@ -224,14 +227,14 @@ fn DocumentError::status(self : DocumentError) -> Int {
 /// lonely `\r`, and `\r\n` each end a line, with the pair counted once. This
 /// scanner intentionally differs from Viewer `TextSnapshot`, which first
 /// normalizes CRLF/CR to LF and then derives its own coordinate table.
-fn build_line_starts(text : String) -> Array[Int] {
+fn build_line_starts(text : String) -> Array[Int32] {
   let starts = [0]
   let len = text.length()
   let mut i = 0
   while i < len {
-    let code = text[i].to_int()
-    if code == 13 {
-      if i + 1 < len && text[i + 1].to_int() == 10 {
+    let code = text[i]
+    if code == '\r' {
+      if i + 1 < len && text[i + 1] == '\n' {
         // \r\n... case
         starts.push(i + 2)
         i += 2
@@ -241,7 +244,7 @@ fn build_line_starts(text : String) -> Array[Int] {
         i += 1
       }
     } else {
-      if code == 10 {
+      if code == '\n' {
         starts.push(i + 1)
       }
       i += 1

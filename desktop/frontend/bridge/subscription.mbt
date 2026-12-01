@@ -8,7 +8,8 @@ priv suberror BridgeSubscription {
   RemoteBridge(
     dispatch~ : @cmd.Emit[Event],
     device_id~ : String,
-    websocket_epoch~ : Int
+    websocket_epoch~ : Int32,
+    account~ : @protocol.AccountSession?,
   )
 }
 
@@ -28,16 +29,17 @@ pub fn local_connection(dispatch : @cmd.Emit[Event]) -> @sub.Sub {
 /// the socket; ordinary model changes only refresh the event emitter.
 pub fn remote_connection(
   device_id~ : String,
-  websocket_epoch~ : Int,
-  reconnect_attempt~ : Int,
+  websocket_epoch~ : Int32,
+  reconnect_attempt~ : Int32,
   dispatch~ : @cmd.Emit[Event],
+  account~ : @protocol.AccountSession?,
 ) -> @sub.Sub {
   @sub.custom_sub(
     RemoteBridgeSub::subscription_key(
       device_id, websocket_epoch, reconnect_attempt,
     ),
     @sub.Global,
-    RemoteBridge(dispatch~, device_id~, websocket_epoch~),
+    RemoteBridge(dispatch~, device_id~, websocket_epoch~, account~),
     bridge_sub_loader,
   )
 }
@@ -50,7 +52,7 @@ fn bridge_sub_loader(
   match payload {
     LocalBridge(dispatch~) => {
       let running = LocalBridgeSub(dispatch)
-      scheduler.add(running.install(0))
+      scheduler.add(running.install())
       Some({
         unload: _ => running.unload(),
         update_tagger: payload => {
@@ -61,8 +63,10 @@ fn bridge_sub_loader(
         },
       })
     }
-    RemoteBridge(dispatch~, device_id~, websocket_epoch~) => {
-      let running = RemoteBridgeSub(device_id, websocket_epoch, dispatch)
+    RemoteBridge(dispatch~, device_id~, websocket_epoch~, account~) => {
+      let running = RemoteBridgeSub(
+        device_id, websocket_epoch, account, dispatch,
+      )
       running.install(scheduler)
       Some({
         unload: _ => running.unload(),

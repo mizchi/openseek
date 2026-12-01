@@ -50,7 +50,7 @@ package nor knows about Markdown or diff presentation policy.
 
 `MarkdownViewer` wraps `internal/viewer/markdown_viewer.MarkdownViewerWidget`.
 It directly owns `MarkdownDocumentView` and its Markdown-specific hover,
-definition, folding, projection, and native scroll lifetimes. The host supplies
+definition, folding, projection, feedback, and native scroll lifetimes. The host supplies
 `OrdinaryMarkdown` or `MoonBitMarkdown` explicitly; the widget never infers a
 presentation from URI or language id.
 
@@ -85,9 +85,21 @@ Markdown and diff setters return their fully detached old model value so the
 host can release it immediately. Disposal is idempotent and never disposes
 caller-owned models, hosts, or services.
 
+For bounded recorded snippets, `viewer/html` is a separate static presentation
+surface: it prepares escaped Rabbita source and diff HTML without constructing
+editor widgets or models. `diff_preview` consumes caller-owned patch rows and
+optional production tokenizers; it owns gutter layout and scrolling, while
+file actions, excerpt selection and bounds remain host policy. Its contract
+is documented in `viewer/html/README.md`.
+
 The host owns files, transport, persistence, reload policy, shell chrome, and
 error presentation. The viewer owns readonly rendering, selection, scrolling,
 widgets, language-feature presentation, and editor events.
+
+`ViewerServices(resource_path_label=...)` lets each host supply workspace-relative
+paths for Code and Markdown Peek labels. It returns `None` for resources without
+a host label; resource identity, model resolution, and navigation still use the
+original URI. Workspace membership and the current root remain host policy.
 
 ## Package Tiers
 
@@ -159,6 +171,9 @@ common -> foundations
   stores, queues, backends, attached-view aggregation, and scheduling machinery
   are package-private.
 - `services` and `tokens`: language-id encoding and compact line tokens.
+- `math`: untrusted TeX-to-KaTeX HTML shared by Markdown and host renderers,
+  including escaped source and visible diagnostics for invalid formulas. Hosts
+  own the compatible CSS/font assets.
 - `editor_api`: the single owner of public cursor/model/scroll event values and
   editor-option enums shared by root, cursor, layout, view-model, and browser
   consumers.
@@ -170,7 +185,11 @@ common -> foundations
 - `languages` and `markers`: runtime provider registration and
   diagnostics-to-decoration flow. Definition and References providers share
   selector scoring, newer-first ties, ordered aggregation, failure isolation,
-  and cancellation. Their opaque `LanguageHandle`,
+  and cancellation. Location results may carry an optional `is_test` annotation.
+  References Peek partitions classified test references after ordinary results
+  under a Tests section that starts collapsed; providers without classification
+  retain the ordinary file tree. Both partitions retain file grouping and share
+  flat reference navigation. Their opaque `LanguageHandle`,
   `MarkerServiceHandle`, and `MarkerDecorationsHandle` expose only the reviewed
   Viewer capability floor while hosts retain the concrete registries/stores.
   The marker-decoration handle can resolve the live, exact-model occurrences
@@ -199,8 +218,9 @@ The root `viewer` facade and public `viewer/browser` contract package are
 js-only. Concrete browser runtime packages live below the module-private
 `internal/viewer/**` boundary:
 
-- `viewer` is the opaque public façade for `Viewer`, `MarkdownViewer`, and
-  `DiffEditor`. Public `Viewer` construction is only `Viewer::create`;
+- `viewer` is the opaque public façade for `Viewer`, `MarkdownViewer`,
+  `DiffEditor`, and the service-created `FeedbackComposer`. Public `Viewer`
+  construction is only `Viewer::create`;
   precomputed reference locations enter only through
   `Viewer::show_references`, while the provider-backed References contribution
   consumes only the opaque `LanguageHandle`; `ViewerOptions`,
@@ -239,14 +259,22 @@ js-only. Concrete browser runtime packages live below the module-private
   same-parse source projection. Only compiler-recognized fenced rows receive
   semantic source boundaries; cross-line tokenization state is preserved, and
   decoded-text or row-cardinality mismatches fail closed. The package owns no
-  model, provider, marker store, or request policy. It also owns semantic DOM
+  model, provider, marker store, or request policy. Rendered source owners carry
+  UTF-16 source ranges from the same parse as their projection; cmark node IDs
+  stay inside parsing and renderer dispatch. Native text selections read their
+  nearest marked ancestors' ranges directly, independently of semantic code-row
+  coordinates. Folding matches ranges only against article root elements;
+  DOM child order is not a source identity. The Markdown widget pins a selection
+  to its model attachment/version and projection generation, then forwards source
+  coordinates through the existing feedback handle and shared input composer.
+  The host owns annotation source quotes and submission. The document also owns semantic DOM
   caret-to-source mapping, exact projected-range span construction, and one
   shared diagram-viewport lifetime for its replaceable article; root and the
   hover browser package own the higher-level feature contracts.
 - `internal/viewer/markdown` is the multi-target safe-cmark boundary. It owns
   plaintext fallback, a cmark-independent code-block value, conversion facts,
   the shared editor-token HTML override, and the private synchronous adapter
-  that renders exact lowercase `diago` fences through `Milky2018/diago` while
+  that renders exact lowercase `diago` fences through `moonbit-community/diago` while
   returning failures and every other code block to the existing fallback;
   `internal/viewer/browser/markdown` adds MoonBit-owned DOM retention,
   URI/media policy, activation listeners, size notification, and per-target
@@ -357,7 +385,13 @@ editor common/browser layers; editor common never depends on them.
   storage/service projection; host DTOs and the callback handle live in
   `viewer/common/agent_feedback_api`, while
   `internal/viewer/contrib/agent_feedback/browser` owns input and bubble
-  widgets. Its emitted stylesheet remains at
+  widgets, including floating composer layout and retained selection painting.
+  Hosts rendering their own documents create an opaque root `FeedbackComposer`
+  through `ViewerServices::create_feedback_composer`, sharing its localization
+  while supplying source geometry and submission callbacks. Hosts dispose the
+  composer before its container or shared services; no concrete feedback widget
+  is exposed through a separate public browser package. Its emitted stylesheet
+  remains at
   `viewer/contrib/agent_feedback/browser/agent_feedback.css`.
 - `internal/viewer/contrib/quick_diff/common` owns baseline state and diff
   contracts; its public host handle lives in

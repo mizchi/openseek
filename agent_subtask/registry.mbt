@@ -9,6 +9,7 @@
 /// Writes go through temp-file + rename: atomic against torn reads, NOT a
 /// cross-process lock — two engines driving one repository can still race
 /// silently (documented residual; the single-engine-per-repo assumption).
+#derive(Debug, Eq, ToJson, FromJson)
 pub enum SubtaskState {
   Provisioning
   Running
@@ -18,7 +19,34 @@ pub enum SubtaskState {
   Integrated
   Discarded
   NoChanges
-} derive(Debug, Eq, ToJson, FromJson)
+}
+
+///|
+/// The unique part of the entry's branch, worktree registry file and
+/// identity, chosen by whoever provisioned it.
+pub fn SubtaskEntry::nonce(self : SubtaskEntry) -> String {
+  self.nonce
+}
+
+///|
+/// The session that provisioned the entry, when it said.
+pub fn SubtaskEntry::parent_session(self : SubtaskEntry) -> String? {
+  self.parent_session
+}
+
+///|
+/// Why the last capture found the changes unmergeable; empty unless the
+/// entry is `Captured`.
+pub fn SubtaskEntry::defects(self : SubtaskEntry) -> Array[String] {
+  self.defects
+}
+
+///|
+/// Whether the engine has let go of the entry: it reserves no paths, and
+/// nothing of it is the engine's to act on.
+pub fn SubtaskEntry::is_released(self : SubtaskEntry) -> Bool {
+  self.handed_off || self.state.is_terminal()
+}
 
 ///|
 /// Terminal states hold no path reservation.
@@ -28,8 +56,9 @@ pub fn SubtaskState::is_terminal(self : SubtaskState) -> Bool {
 
 ///|
 /// One subtask's durable lifecycle record; see the file comment.
+#derive(Debug, Eq, ToJson, FromJson)
 pub struct SubtaskEntry {
-  priv schema_version : Int
+  priv schema_version : Int32
   name : String
   priv nonce : String
   branch : String
@@ -42,10 +71,15 @@ pub struct SubtaskEntry {
   commit_oid : String?
   priv origin_head_before : String?
   priv conflict_paths : Array[String]
-} derive(Debug, Eq, ToJson, FromJson)
+  // Why the last capture found the changes unmergeable; empty otherwise.
+  priv defects : Array[String]
+  // The engine let go of it after its capture: what is left (a branch, or a
+  // worktree kept for inspection) is its launcher's, and it reserves nothing.
+  priv handed_off : Bool
+}
 
 ///|
-let registry_schema_version : Int = 1
+let registry_schema_version : Int32 = 1
 
 ///|
 /// Where entries live under the canonical common git dir.
@@ -66,21 +100,18 @@ async fn save_entry(
 ) -> Result[Unit, String] {
   let dir = registry_dir(common_git_dir)
   @fs.mkdir(dir, recursive=true) catch {
-    error if @async.is_being_cancelled() => raise error
     _ => ()
   }
   let target = entry_path(common_git_dir, entry)
   let temp = "\{target}.tmp"
-  @fs.write_file(
+  @fs.write_text(
     temp,
     ToJson::to_json(entry).stringify(),
     create_mode=CreateOrTruncate,
   ) catch {
-    error if @async.is_being_cancelled() => raise error
     error => return Err("could not write registry entry: \{error}")
   }
   @fs.rename(temp, target) catch {
-    error if @async.is_being_cancelled() => raise error
     error => return Err("could not commit registry entry: \{error}")
   }
   Ok(())
@@ -96,14 +127,10 @@ pub async fn load_entries(
   let entries : Array[SubtaskEntry] = []
   let skipped : Array[String] = []
   let dir = registry_dir(common_git_dir)
-  let names = @fs.readdir(dir) catch {
-    error if @async.is_being_cancelled() => raise error
-    _ => return (entries, skipped)
-  }
+  let names = @fs.readdir(dir) catch { _ => return (entries, skipped) }
   for name in names {
     guard name.has_suffix(".json") else { continue }
-    let text = @fs.read_file("\{dir}/\{name}").text() catch {
-      error if @async.is_being_cancelled() => raise error
+    let text = @fs.read_text("\{dir}/\{name}") catch {
       _ => {
         skipped.push(name)
         continue
@@ -117,10 +144,10 @@ pub async fn load_entries(
     }
     let parsed : SubtaskEntry = @json.from_json(json) catch {
       _ =>
-        // Entries written before `conflict_paths` existed decode with the
-        // field defaulted rather than being skipped: a skipped ACTIVE entry
-        // would hide its reservation from provisioning.
-        @json.from_json(with_default_conflict_paths(json)) catch {
+        // Entries written before `conflict_paths` or `defects` existed
+        // decode with the fields defaulted rather than being skipped: a
+        // skipped ACTIVE entry would hide its reservation from provisioning.
+        @json.from_json(with_default_lists(json)) catch {
           _ => {
             skipped.push(name)
             continue
@@ -153,32 +180,32 @@ fn paths_overlap(a : Array[String], b : Array[String]) -> Bool {
       let r = components(right)
       // Either component list being a prefix of the other is an overlap;
       // equal lists count as covered.
-      r.starts_with(l) || l.starts_with(r)
+      r.has_prefix(l) || l.has_prefix(r)
     })
   })
 }
 
 ///|
-fn sample_entry() -> SubtaskEntry {
-  {
-    schema_version: 1,
-    name: "fix-warnings",
-    nonce: "ab12cd",
-    branch: "openseek/fix-warnings--ab12cd",
-    state: Running,
-    base_oid: "0123456789abcdef0123456789abcdef01234567",
-    worker_root: "/repo/.worktrees/fix-warnings",
-    worker_admin_dir: "/repo/.git/worktrees/fix-warnings",
-    allowed_paths: ["lib", "cmd/tool"],
-    parent_session: Some("run-1"),
-    commit_oid: None,
-    origin_head_before: None,
-    conflict_paths: [],
-  }
-}
-
-///|
 test "registry entry round-trips and states classify" {
+  fn sample_entry() -> SubtaskEntry {
+    {
+      schema_version: 1,
+      name: "fix-warnings",
+      nonce: "ab12cd",
+      branch: "openseek/fix-warnings--ab12cd",
+      state: Running,
+      base_oid: "0123456789abcdef0123456789abcdef01234567",
+      worker_root: "/repo/.worktrees/fix-warnings",
+      worker_admin_dir: "/repo/.git/worktrees/fix-warnings",
+      allowed_paths: ["lib", "cmd/tool"],
+      parent_session: Some("run-1"),
+      commit_oid: None,
+      origin_head_before: None,
+      conflict_paths: [],
+      defects: [],
+      handed_off: false,
+    }
+  }
   let entry = sample_entry()
   let parsed : SubtaskEntry = @json.from_json(ToJson::to_json(entry)) catch {
     e => fail("round-trip failed: \{e}")
@@ -200,41 +227,22 @@ test "path overlap is component-wise in both directions" {
 }
 
 ///|
-fn with_default_conflict_paths(json : Json) -> Json {
+fn with_default_lists(json : Json) -> Json {
   match json {
     Object(map) => {
       // Mutating the matched map mutates the parsed value in place; the
       // original handle is returned rather than re-wrapped (Json's
       // constructors are read-only outside core).
-      if !map.contains("conflict_paths") {
-        map["conflict_paths"] = ([] : Array[String]).to_json()
+      for field in ["conflict_paths", "defects"] {
+        if !map.contains(field) {
+          map[field] = Json(([] : Array[String]))
+        }
+      }
+      if !map.contains("handed_off") {
+        map["handed_off"] = Json(false)
       }
       json
     }
     other => other
   }
 }
-
-///|
-pub extend SubtaskEntry with Debug::{to_repr}
-
-///|
-pub extend SubtaskEntry with FromJson::{from_json}
-
-///|
-pub extend SubtaskEntry with Eq::{equal, not_equal}
-
-///|
-pub extend SubtaskEntry with ToJson::{to_json}
-
-///|
-pub extend SubtaskState with Debug::{to_repr}
-
-///|
-pub extend SubtaskState with FromJson::{from_json}
-
-///|
-pub extend SubtaskState with Eq::{equal, not_equal}
-
-///|
-pub extend SubtaskState with ToJson::{to_json}

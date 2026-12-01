@@ -1,8 +1,9 @@
 ///|
 /// Runtime viewer options that affect view-model construction and layout.
+#derive(Eq, Debug)
 struct CodeEditorOptions {
   soft_wrap : Bool
-  tab_size : Int
+  tab_size : Int32
   wrapping_indent : @editor_api.WrappingIndent
   render_whitespace : @editor_api.RenderWhitespace
   render_control_characters : Bool
@@ -25,12 +26,12 @@ struct CodeEditorOptions {
   /// (default `10`, `editorOptions.ts:3304-3307`). Features that draw gutter
   /// decorations (e.g. agent feedback) reserve extra lane width on top
   /// through `update_options`.
-  line_decorations_width : Int
+  line_decorations_width : Int32
   /// Minimum digit slots reserved by the line-number band — Monaco's
   /// `lineNumbersMinChars` editor option (default `5`, minimum `1`,
   /// `editorOptions.ts:6379-6381`). The band widens past this when the model
   /// has more-digit line numbers.
-  line_numbers_min_chars : Int
+  line_numbers_min_chars : Int32
   /// Monaco's `folding` editor option (default `true`): whether code folding
   /// is enabled.
   folding : Bool
@@ -41,7 +42,7 @@ struct CodeEditorOptions {
   /// folded ranges get the `folded-background` highlight.
   folding_highlight : Bool
   /// Monaco's `foldingMaximumRegions` editor option (default `5000`).
-  folding_maximum_regions : Int
+  folding_maximum_regions : Int32
   /// Monaco's `unfoldOnClickAfterEndOfLine` editor option (default `false`).
   unfold_on_click_after_end_of_line : Bool
   /// Monaco's `smoothScrolling` option (`false` by default). Physical mouse
@@ -59,6 +60,14 @@ struct CodeEditorOptions {
   /// `editorOptions.ts:6649-6653`): adds the `showDeprecated` root class
   /// gating the `squiggly-inline-deprecated` strike-through.
   show_deprecated : Bool
+  /// Monaco's standalone `codeLens` option. The contribution is installed
+  /// only for standalone viewers, but this live gate can hide/show it without
+  /// rebuilding the code view.
+  code_lens : Bool
+  /// Optional CodeLens-specific font overrides. `None` inherits the measured
+  /// editor font family and 90% of its measured size.
+  code_lens_font_family : String?
+  code_lens_font_size : Double?
   /// Monaco's `fontFamily`/`fontWeight`/`fontSize`/`lineHeight`/
   /// `letterSpacing` editor options, defaulting to `EDITOR_FONT_DEFAULTS`.
   /// `line_height` follows `BareFontInfo._create`'s rules: `0` derives the
@@ -69,7 +78,7 @@ struct CodeEditorOptions {
   font_size : Double
   line_height : Double
   letter_spacing : Double
-} derive(Eq, Debug)
+}
 
 ///|
 /// Builds viewer options, normalizing `tab_size` to at least one column.
@@ -82,32 +91,35 @@ struct CodeEditorOptions {
 /// `render_line_highlight_only_when_focus` to `false`, Monaco's defaults for
 /// the current-line highlight (`editorOptions.ts`).
 pub fn CodeEditorOptions::CodeEditorOptions(
-  soft_wrap? : Bool = false,
-  tab_size? : Int = 2,
-  wrapping_indent? : @editor_api.WrappingIndent = Same,
-  render_whitespace? : @editor_api.RenderWhitespace = Selection,
-  render_control_characters? : Bool = true,
-  render_line_highlight? : @editor_api.RenderLineHighlight = Line,
-  render_line_highlight_only_when_focus? : Bool = false,
-  render_validation_decorations? : @editor_api.RenderValidationDecorations = On,
-  theme? : String = "dark",
-  placeholder? : String = "",
-  line_decorations_width? : Int = 10,
-  line_numbers_min_chars? : Int = 5,
-  folding? : Bool = true,
-  show_folding_controls? : @editor_api.ShowFoldingControls = Mouseover,
-  folding_highlight? : Bool = true,
-  folding_maximum_regions? : Int = 5000,
-  unfold_on_click_after_end_of_line? : Bool = false,
-  smooth_scrolling? : Bool = false,
-  handle_mouse_wheel? : Bool = true,
-  show_unused? : Bool = true,
-  show_deprecated? : Bool = true,
-  font_family? : String = @config.editor_font_defaults.font_family,
-  font_weight? : String = @config.editor_font_defaults.font_weight,
-  font_size? : Double = @config.editor_font_defaults.font_size,
-  line_height? : Double = @config.editor_font_defaults.line_height,
-  letter_spacing? : Double = @config.editor_font_defaults.letter_spacing,
+  soft_wrap~ : Bool = false,
+  tab_size~ : Int32 = 2,
+  wrapping_indent~ : @editor_api.WrappingIndent = Same,
+  render_whitespace~ : @editor_api.RenderWhitespace = Selection,
+  render_control_characters~ : Bool = true,
+  render_line_highlight~ : @editor_api.RenderLineHighlight = Line,
+  render_line_highlight_only_when_focus~ : Bool = false,
+  render_validation_decorations~ : @editor_api.RenderValidationDecorations = On,
+  theme~ : String = "dark",
+  placeholder~ : String = "",
+  line_decorations_width~ : Int32 = 10,
+  line_numbers_min_chars~ : Int32 = 5,
+  folding~ : Bool = true,
+  show_folding_controls~ : @editor_api.ShowFoldingControls = Mouseover,
+  folding_highlight~ : Bool = true,
+  folding_maximum_regions~ : Int32 = 5000,
+  unfold_on_click_after_end_of_line~ : Bool = false,
+  smooth_scrolling~ : Bool = false,
+  handle_mouse_wheel~ : Bool = true,
+  show_unused~ : Bool = true,
+  show_deprecated~ : Bool = true,
+  code_lens~ : Bool = true,
+  code_lens_font_family? : String,
+  code_lens_font_size? : Double,
+  font_family~ : String = @config.editor_font_defaults.font_family,
+  font_weight~ : String = @config.editor_font_defaults.font_weight,
+  font_size~ : Double = @config.editor_font_defaults.font_size,
+  line_height~ : Double = @config.editor_font_defaults.line_height,
+  letter_spacing~ : Double = @config.editor_font_defaults.letter_spacing,
 ) -> CodeEditorOptions {
   {
     soft_wrap,
@@ -131,6 +143,9 @@ pub fn CodeEditorOptions::CodeEditorOptions(
     handle_mouse_wheel,
     show_unused,
     show_deprecated,
+    code_lens,
+    code_lens_font_family,
+    code_lens_font_size,
     font_family,
     font_weight,
     font_size,
@@ -153,6 +168,9 @@ fn CodeEditorOptions::same_layout_options(
     placeholder: other.placeholder,
     show_unused: other.show_unused,
     show_deprecated: other.show_deprecated,
+    code_lens: other.code_lens,
+    code_lens_font_family: other.code_lens_font_family,
+    code_lens_font_size: other.code_lens_font_size,
     smooth_scrolling: other.smooth_scrolling,
     handle_mouse_wheel: other.handle_mouse_wheel,
   } ==
@@ -199,6 +217,33 @@ pub fn CodeEditorOptions::with_font_size(
   font_size : Double,
 ) -> CodeEditorOptions {
   { ..self, font_size, }
+}
+
+///|
+/// Returns a copy with CodeLens rendering enabled or disabled.
+pub fn CodeEditorOptions::with_code_lens(
+  self : CodeEditorOptions,
+  code_lens : Bool,
+) -> CodeEditorOptions {
+  { ..self, code_lens, }
+}
+
+///|
+/// Returns a copy with the optional CodeLens font-family override changed.
+pub fn CodeEditorOptions::with_code_lens_font_family(
+  self : CodeEditorOptions,
+  code_lens_font_family : String?,
+) -> CodeEditorOptions {
+  { ..self, code_lens_font_family, }
+}
+
+///|
+/// Returns a copy with the optional CodeLens font-size override changed.
+pub fn CodeEditorOptions::with_code_lens_font_size(
+  self : CodeEditorOptions,
+  code_lens_font_size : Double?,
+) -> CodeEditorOptions {
+  { ..self, code_lens_font_size, }
 }
 
 ///|
@@ -250,7 +295,7 @@ pub fn CodeEditorOptions::with_render_validation_decorations(
 /// Returns a copy with the tab size changed, normalized to at least one.
 pub fn CodeEditorOptions::with_tab_size(
   self : CodeEditorOptions,
-  tab_size : Int,
+  tab_size : Int32,
 ) -> CodeEditorOptions {
   { ..self, tab_size: tab_size.max(1), }
 }
@@ -288,7 +333,7 @@ pub fn CodeEditorOptions::with_handle_mouse_wheel(
 /// to at least one.
 pub fn CodeEditorOptions::with_line_numbers_min_chars(
   self : CodeEditorOptions,
-  line_numbers_min_chars : Int,
+  line_numbers_min_chars : Int32,
 ) -> CodeEditorOptions {
   { ..self, line_numbers_min_chars: line_numbers_min_chars.max(1), }
 }
@@ -298,7 +343,7 @@ pub fn CodeEditorOptions::with_line_numbers_min_chars(
 /// a non-negative value.
 pub fn CodeEditorOptions::with_line_decorations_width(
   self : CodeEditorOptions,
-  line_decorations_width : Int,
+  line_decorations_width : Int32,
 ) -> CodeEditorOptions {
   { ..self, line_decorations_width: line_decorations_width.max(0), }
 }
@@ -309,7 +354,7 @@ pub fn CodeEditorOptions::with_line_decorations_width(
 /// independently of the editor's folding affordances.
 pub fn CodeEditorOptions::with_additional_line_decorations_width(
   self : CodeEditorOptions,
-  additional_width : Int,
+  additional_width : Int32,
 ) -> CodeEditorOptions {
   {
     ..self,
@@ -367,7 +412,7 @@ fn CodeEditorOptions::soft_wrap_column_for_content_width(
   self : CodeEditorOptions,
   content_width : Double,
   char_width : Double,
-) -> Int {
+) -> Int32 {
   if !self.soft_wrap || content_width <= 0.0 || char_width <= 0.0 {
     0
   } else {
@@ -381,9 +426,9 @@ fn CodeEditorOptions::soft_wrap_column_for_content_width(
 /// not an option field, so it rides in as an argument.
 fn CodeEditorOptions::view_model_options(
   self : CodeEditorOptions,
-  soft_wrap_column : Int,
+  soft_wrap_column : Int32,
   font_info~ : @config.FontInfo,
-  editor_id? : Int = 0,
+  editor_id~ : Int32 = 0,
 ) -> @view_model.ViewModelOptions {
   if self.soft_wrap && soft_wrap_column > 0 {
     ViewModelOptions(

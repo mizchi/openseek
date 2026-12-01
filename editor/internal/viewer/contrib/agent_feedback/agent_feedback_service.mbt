@@ -34,7 +34,7 @@ struct AgentFeedbackService {
   /// stand-in for upstream's `getSessionForFile` scope test (the host knows
   /// which files belong to the session; the viewer only checks membership).
   enabled_resources : Map[String, Bool]
-  mut next_feedback_handle : Int
+  mut next_feedback_handle : Int32
 }
 
 ///|
@@ -74,8 +74,8 @@ pub fn AgentFeedbackService::agent_feedback_handle(
     get_navigation_bearing=(resource, item_ids) => {
       self.get_navigation_bearing(resource, item_ids)
     },
-    add_feedback=(resource, range, text, kind, state) => {
-      self.add_feedback(resource, range, text, kind?, state?)
+    add_feedback=(resource, range, text, kind, state, selected_text) => {
+      self.add_feedback(resource, range, text, kind?, state?, selected_text?)
     },
     mark_feedback_submitted=resource => self.mark_feedback_submitted(resource),
     remove_feedback=(resource, feedback_id) => {
@@ -226,14 +226,16 @@ fn AgentFeedbackService::add_feedback(
   resource : @base_common.Uri,
   range : @base_common.Range,
   text : String,
-  kind? : @agent_feedback_api.AgentFeedbackKind = UserReview,
-  state? : @agent_feedback_api.AgentFeedbackState = Accepted,
+  kind~ : @agent_feedback_api.AgentFeedbackKind = UserReview,
+  state~ : @agent_feedback_api.AgentFeedbackState = Accepted,
+  selected_text? : String,
 ) -> @agent_feedback_api.AgentFeedback {
   let feedback : @agent_feedback_api.AgentFeedback = {
     id: "viewer-feedback-\{self.next_feedback_handle.to_string()}",
     text,
     resource,
     range,
+    selected_text,
     kind,
     replies: [],
     state,
@@ -341,8 +343,7 @@ fn AgentFeedbackService::mark_feedback_submitted(
   let mut agent_review_count = 0
   let mut reply_count = 0
   let submitted : Array[@agent_feedback_api.AgentFeedback] = []
-  for index in 0..<items.length() {
-    let item = items[index]
+  for index, item in items {
     guard item.state == Accepted else { continue }
     match item.kind {
       UserReview => user_count += 1

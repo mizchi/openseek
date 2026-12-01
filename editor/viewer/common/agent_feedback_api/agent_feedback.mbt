@@ -6,32 +6,40 @@
 ///|
 /// The origin of a feedback item. The upstream `PRReview` case is absent
 /// because the viewer has no pull-request machinery.
+#derive(Eq, Debug)
 pub(all) enum AgentFeedbackKind {
   UserReview
   AgentReview
-} derive(Eq, Debug)
+}
 
 ///|
 /// Lifecycle state for one feedback item.
+#derive(Eq, Debug)
 pub(all) enum AgentFeedbackState {
   Created
   Accepted
   Submitted
   Resolved
-} derive(Eq, Debug)
+}
 
 ///|
 /// One file-scoped feedback item. `range` is expressed in model coordinates;
 /// mutations replace the stored value so change events remain observable.
+/// `selected_text` preserves the user's rendered selection when it differs
+/// from that source range. Markdown image-only selections capture their mapped
+/// source instead. `None` means no snapshot was supplied; hosts may use source
+/// context when a supplied snapshot has no visible text.
+#derive(Debug)
 pub(all) struct AgentFeedback {
   id : String
   text : String
   resource : @base_common.Uri
   range : @base_common.Range
+  selected_text : String?
   kind : AgentFeedbackKind
   replies : Array[String]
   state : AgentFeedbackState
-} derive(Debug)
+}
 
 ///|
 pub extend AgentFeedback with Debug::{to_repr}

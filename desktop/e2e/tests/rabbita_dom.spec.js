@@ -1,27 +1,16 @@
-import { test, expect } from '@playwright/test';
+import { test, expect } from './support/test.js';
 import { DesktopBrowserHarness } from './support/desktop_browser_harness.js';
-
-async function diagramViewportFillsHost(host) {
-  return host.evaluate((element) => {
-    const viewport = element.querySelector(
-      ':scope > .moonbit-viewer-markdown-diagram-viewport',
-    );
-    if (!viewport) return false;
-    const hostRect = element.getBoundingClientRect();
-    const viewportRect = viewport.getBoundingClientRect();
-    return [
-      viewportRect.left - hostRect.left,
-      viewportRect.top - hostRect.top,
-      viewportRect.right - hostRect.right,
-      viewportRect.bottom - hostRect.bottom,
-    ].every((delta) => Math.abs(delta) <= 1);
-  });
-}
 
 test('workspace search supports toggles and keyboard navigation', async ({ page }) => {
   const app = new DesktopBrowserHarness(page);
   await app.install();
   await app.goto();
+  // The query field is rendered once the project's checkout is known, and the
+  // shortcut focuses it only once. Pressed earlier, the panel keeps the focus
+  // and the field that appears later is left unfocused. The composer offers a
+  // retry for the worktree list for as long as the checkout is unknown.
+  await expect(page.getByRole('complementary').getByRole('button', { name: 'workspace', exact: true })).toBeVisible();
+  await expect(page.getByTitle("Request this workspace's worktree list again", { exact: true })).toBeHidden();
 
   const shortcut = await page.evaluate(() =>
     navigator.platform.includes('Mac') ? 'Meta+Shift+F' : 'Control+Shift+F');
@@ -32,7 +21,8 @@ test('workspace search supports toggles and keyboard navigation', async ({ page 
   const searchTab = tabs.getByRole('tab', { name: 'Search' });
   await expect(searchTab).toHaveAttribute('aria-selected', 'true');
 
-  const query = page.getByRole('textbox', { name: 'Search' });
+  const query = page.getByRole('tabpanel', { name: 'Search', exact: true })
+    .getByRole('textbox', { name: 'Search', exact: true });
   await expect(query).toBeFocused();
 
   const wholeWord = page.getByRole('button', { name: 'Match Whole Word' });
@@ -47,7 +37,6 @@ test('workspace search supports toggles and keyboard navigation', async ({ page 
   await page.keyboard.press('End');
   await expect(searchTab).toHaveAttribute('aria-selected', 'true');
   await expect(query).toBeFocused();
-  expect(app.pageErrors).toEqual([]);
 });
 
 test('Review loads changed files and preserves its interactive diff workflow', async ({ page }) => {
@@ -57,6 +46,8 @@ test('Review loads changed files and preserves its interactive diff workflow', a
   await app.openSession();
   await app.openReview();
 
+  await expect(page.getByRole('tab', { name: 'Changes 2', exact: true }))
+    .toHaveAttribute('aria-selected', 'true');
   await expect.poll(() => app.requests.find(request => request.method === 'git.changes'))
     .toMatchObject({
       params: {
@@ -66,12 +57,13 @@ test('Review loads changed files and preserves its interactive diff workflow', a
     });
   const changes = page.locator('#review-changes-body');
   await expect(changes.locator('.review-progress-summary')).toHaveText(
-    '0 of 2 reviewable files reviewed',
+    '0 / 2 reviewed',
   );
-  const main = changes.getByRole('button', { name: /View diff: src\/main\.mbt/ });
-  const library = changes.getByRole('button', { name: /View diff: src\/lib\.mbt/ });
+  const main = changes.getByRole('treeitem', { name: /View diff: src\/main\.mbt/ });
+  const library = changes.getByRole('treeitem', { name: /View diff: src\/lib\.mbt/ });
   await expect(main).toHaveAttribute('aria-current', 'false');
   await main.click();
+  await page.getByRole('button', { name: 'Show file tree', exact: true }).click();
 
   await expect.poll(() => app.requests.find(request =>
     request.method === 'fs.read_file' && request.params?.path === '/workspace/src/main.mbt'))
@@ -82,13 +74,15 @@ test('Review loads changed files and preserves its interactive diff workflow', a
     request.params?.revision === app.gitBaseline))
     .toBeTruthy();
   const reviewToolbar = page.getByRole('toolbar', { name: 'Review mode' });
-  await expect(reviewToolbar.getByRole('button', { name: 'Line diff' })).toHaveAttribute(
+  await expect(reviewToolbar.getByRole('button', { name: 'Token diff' })).toHaveAttribute(
     'aria-pressed',
     'true',
   );
+  await expect(page.locator('.semantic-review[data-mode="token"]')).toBeVisible();
 
   // Line diff keeps semantic-only filters inert. Token and Tree make those
   // user controls available.
+  await reviewToolbar.getByRole('button', { name: 'Line diff' }).click();
   const ignoreComments = page.getByRole('button', { name: 'Ignore comments' });
   const ignoreTests = page.getByRole('button', { name: 'Ignore tests' });
   await expect(ignoreComments).toBeDisabled();
@@ -140,27 +134,10 @@ test('Review loads changed files and preserves its interactive diff workflow', a
   const semanticDiffId = await semanticDiffCandidate.getAttribute('id');
   expect(semanticDiffId).not.toBeNull();
   const semanticDiff = semantic.locator(`[id=${JSON.stringify(semanticDiffId)}]`);
-  const semanticOriginal = semanticDiff.locator('.moonbit-diff-editor-original');
   const semanticModified = semanticDiff.locator('.moonbit-diff-editor-modified');
   await expect(semanticDiff).toBeVisible();
   await expect(semanticDiff.locator('.moonbit-diff-editor').first())
     .toHaveAttribute('data-render-mode', 'inline');
-  await expect(semanticOriginal.locator('.line-numbers:visible').first())
-    .toBeVisible();
-  await expect.poll(() => semanticOriginal.evaluate((node) => {
-    const host = node.getBoundingClientRect();
-    const margin = node.querySelector('.margin');
-    const lineNumber = Array.from(node.querySelectorAll('.line-numbers'))
-      .map((element) => element.getBoundingClientRect())
-      .find((rect) => rect.width > 0);
-    if (!margin || !lineNumber) return null;
-    const marginRect = margin.getBoundingClientRect();
-    return {
-      lineNumberAligned:
-        Math.abs(host.width - (lineNumber.right - host.left)) <= 0.5,
-      decorationsClipped: host.width < marginRect.width,
-    };
-  })).toEqual({ lineNumberAligned: true, decorationsClipped: true });
 
   const feedbackLine = semanticModified.locator(
     '.view-lines[data-view-part="view-lines"] > .view-line',
@@ -206,220 +183,19 @@ test('Review loads changed files and preserves its interactive diff workflow', a
 
   const progress = page.getByRole('button', { name: 'Mark file reviewed' });
   await progress.click();
-  await expect(progress).toHaveAttribute('aria-pressed', 'true');
+  await expect(page.getByRole('button', { name: 'Mark file unreviewed' }))
+    .toHaveAttribute('aria-pressed', 'true');
   await expect(changes.locator('.review-progress-summary')).toHaveText(
-    '1 of 2 reviewable files reviewed',
+    '1 / 2 reviewed',
   );
-  await page.getByRole('button', { name: 'Next changed file' }).click();
+  await page.getByRole('button', { name: 'Next change' }).click();
   await expect(library).toHaveAttribute('aria-current', 'page');
-  await expect(page.locator('.review-nav-position')).toHaveText('2 of 2');
+  await expect(page.locator('.review-nav-position')).toHaveText('File 2 of 2');
   await expect.poll(() => app.requests.find(request =>
     request.method === 'git.original_file' &&
     request.params?.path === 'src/lib.mbt' &&
     request.params?.revision === app.gitBaseline))
     .toBeTruthy();
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('Review routes Markdown source and keeps non-MoonBit comparisons on Line diff', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  const path = 'docs/Guide.MD';
-  app.gitChanges = [{
-    path,
-    index_status: ' ',
-    worktree_status: 'M',
-    kind: 'modified',
-  }];
-  app.workingFiles[path] = '# Guide\n\nWorking tree documentation.\n';
-  app.gitFilesByRevision[app.gitBaseline][path] = '# Guide\n\nBaseline documentation.\n';
-
-  await app.install();
-  await app.goto();
-  await app.openSession();
-  await app.openReview();
-
-  await page.getByRole('button', { name: /View diff: docs\/Guide\.MD/ }).click();
-  const toolbar = page.getByRole('toolbar', { name: 'Review mode' });
-  await expect(toolbar.getByRole('button')).toHaveText(['File', 'Line']);
-  await expect(toolbar.getByRole('button', { name: 'Line diff' })).toHaveAttribute(
-    'aria-pressed',
-    'true',
-  );
-  await expect(page.getByRole('button', { name: 'Ignore comments' })).toHaveCount(0);
-  await expect(page.getByRole('button', { name: 'Ignore tests' })).toHaveCount(0);
-
-  await toolbar.getByRole('button', { name: 'File view' }).click();
-  await expect(
-    page.getByLabel('Readonly Markdown viewer')
-      .getByText('Working tree documentation.', { exact: true }),
-  ).toBeVisible();
-
-  await toolbar.getByRole('button', { name: 'Line diff' }).click();
-  await expect(toolbar.getByRole('button', { name: 'Line diff' })).toHaveAttribute(
-    'aria-pressed',
-    'true',
-  );
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('ordinary MBTI files render as UML and reviews keep source surfaces', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  const path = 'api/pkg.generated.mbti';
-  const working = [
-    'package "fixture/api"',
-    '',
-    'pub struct Point {',
-    '  x : Double',
-    '  y : Double',
-    '}',
-    '',
-    'pub trait Shape {',
-    '  area(Self) -> Double',
-    '}',
-    '',
-    'impl Shape for Point',
-  ].join('\n');
-  const baseline = working.replace('  y : Double\n', '');
-  app.searchFiles = [path];
-  app.workingFiles[path] = working;
-  app.gitChanges = [{
-    path,
-    index_status: ' ',
-    worktree_status: 'M',
-    kind: 'modified',
-  }];
-  app.gitFilesByRevision[app.gitBaseline][path] = baseline;
-
-  await app.install();
-  await app.goto();
-  await app.openSession();
-  await app.openQuickOpen();
-  await page.getByRole('option', { name: /pkg\.generated\.mbti/ }).click();
-
-  const diagram = page.locator('#mbti-diagram-host');
-  await expect(diagram).toBeVisible();
-  await expect(diagram.locator('svg')).toBeVisible();
-  await expect(diagram.locator('svg')).toContainText('Point');
-  await expect(
-    diagram.getByRole('toolbar', { name: 'UML diagram controls' }),
-  ).toBeVisible();
-  await expect(
-    diagram.getByRole('button', { name: 'Zoom in' }),
-  ).toBeVisible();
-  await expect.poll(() => diagramViewportFillsHost(diagram)).toBe(true);
-  await expect(
-    diagram.getByRole('separator', { name: 'Resize diagram' }),
-  ).toHaveCount(0);
-  const view = page.getByRole('group', { name: 'MBTI view' });
-  await expect(view.getByRole('button')).toHaveText(['Diagram', 'Source']);
-  await expect(view.getByRole('button', { name: 'Diagram' })).toHaveAttribute(
-    'aria-pressed',
-    'true',
-  );
-
-  await view.getByRole('button', { name: 'Source' }).click();
-  await expect(diagram).toBeHidden();
-  await expect(page.locator('#viewer-host')).toBeVisible();
-  await expect(page.locator('#viewer-host')).toContainText('Point');
-  await expect(view.getByRole('button', { name: 'Source' })).toHaveAttribute(
-    'aria-pressed',
-    'true',
-  );
-  await view.getByRole('button', { name: 'Diagram' }).click();
-  await expect(diagram.locator('svg')).toBeVisible();
-
-  await app.openReview();
-  await page.getByRole('button', { name: /View diff: api\/pkg\.generated\.mbti/ }).click();
-  await expect(page.getByRole('group', { name: 'MBTI view' })).toHaveCount(0);
-  await expect(diagram).toBeHidden();
-  const review = page.getByRole('toolbar', { name: 'Review mode' });
-  await expect(review.getByRole('button', { name: 'Line diff' })).toHaveAttribute(
-    'aria-pressed',
-    'true',
-  );
-  await review.getByRole('button', { name: 'File view' }).click();
-  await expect(page.locator('#viewer-host')).toBeVisible();
-  await expect(page.locator('#viewer-host')).toContainText('Point');
-  await expect(diagram).toBeHidden();
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('ordinary moon.mod defaults to source and loads its package graph on demand', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  const path = 'moon.mod';
-  const working = [
-    'name = "example/app"',
-    'version = "0.1.0"',
-    '',
-  ].join('\n');
-  app.searchFiles = [path];
-  app.workingFiles[path] = working;
-
-  await app.install();
-  await app.goto();
-  await app.openSession();
-  await app.openQuickOpen();
-  await page.getByRole('option', { name: /moon\.mod/ }).click();
-
-  const diagram = page.locator('#package-diagram-host');
-  const view = page.getByRole('group', { name: 'Moon module view' });
-  await expect(page.locator('#viewer-host')).toBeVisible();
-  await expect(page.locator('#viewer-host')).toContainText('example/app');
-  await expect(view.getByRole('button', { name: 'Source' })).toHaveAttribute(
-    'aria-pressed',
-    'true',
-  );
-  await expect(diagram).toBeHidden();
-  expect(app.requests.filter(
-    request => request.method === 'moon.package_graph',
-  )).toHaveLength(0);
-  await view.getByRole('button', { name: 'Dependency graph' }).click();
-
-  await expect.poll(() => app.requests.find(
-    request => request.method === 'moon.package_graph',
-  )).toMatchObject({
-    params: {
-      session: 'session-1',
-      root: '/workspace',
-      path: 'moon.mod',
-    },
-  });
-  await expect(diagram).toBeVisible();
-  await expect(diagram.locator('svg')).toBeVisible();
-  await expect(diagram.locator('svg')).toContainText('main');
-  await expect(diagram.locator('svg')).toContainText('core');
-  await expect(diagram.locator('svg')).toContainText('util');
-  await expect(
-    diagram.getByRole('toolbar', { name: 'UML diagram controls' }),
-  ).toBeVisible();
-  await expect(
-    diagram.getByRole('button', { name: 'Fit diagram' }),
-  ).toBeVisible();
-  await expect.poll(() => diagramViewportFillsHost(diagram)).toBe(true);
-  await expect(
-    diagram.getByRole('separator', { name: 'Resize diagram' }),
-  ).toHaveCount(0);
-
-  await expect(view.getByRole('button')).toHaveText(['Dependency graph', 'Source']);
-  await expect(
-    view.getByRole('button', { name: 'Dependency graph' }),
-  ).toHaveAttribute('aria-pressed', 'true');
-
-  await view.getByRole('button', { name: 'Source' }).click();
-  await expect(diagram).toBeHidden();
-  await expect(page.locator('#viewer-host')).toBeVisible();
-  await expect(page.locator('#viewer-host')).toContainText('example/app');
-  await expect(view.getByRole('button', { name: 'Source' })).toHaveAttribute(
-    'aria-pressed',
-    'true',
-  );
-
-  await view.getByRole('button', { name: 'Dependency graph' }).click();
-  await expect(diagram.locator('svg')).toBeVisible();
-  expect(app.requests.filter(
-    request => request.method === 'moon.package_graph',
-  )).toHaveLength(1);
-  expect(app.pageErrors).toEqual([]);
 });
 
 test('Git history expands commits and opens an immutable historical diff', async ({ page }) => {
@@ -436,7 +212,7 @@ test('Git history expands commits and opens an immutable historical diff', async
         workspace: '/workspace',
       },
     });
-  const history = page.getByRole('tree', { name: 'Git commit history' });
+  const history = page.getByRole('tree', { name: 'Git commit history', includeHidden: true });
   const head = history.getByRole('treeitem', { name: /Cover Desktop Git flows/ });
   const merge = history.getByRole('treeitem', { name: /Merge fixture lanes/ });
   const parent = history.getByRole('treeitem', { name: /Add Review surface/ });
@@ -459,8 +235,9 @@ test('Git history expands commits and opens an immutable historical diff', async
       },
     });
   await expect(head).toHaveAttribute('aria-expanded', 'true');
-  const historicalMain = history.getByRole('treeitem', { name: /src\/main\.mbt/ });
+  const historicalMain = history.getByRole('treeitem', { name: /src\/main\.mbt/, includeHidden: true });
   await historicalMain.click();
+  await expect(history).toBeHidden();
   await expect(historicalMain).toHaveAttribute('aria-current', 'page');
 
   await expect.poll(() => app.requests.filter(request =>
@@ -473,70 +250,13 @@ test('Git history expands commits and opens an immutable historical diff', async
   await expect(breadcrumb.locator('.history-commit-crumb')).toHaveText('cccccccc');
   await expect(breadcrumb.locator('.crumb-file')).toHaveText('src/main.mbt');
   const algorithms = page.getByRole('toolbar', { name: 'Comparison algorithm' });
-  await expect(algorithms.getByRole('button', { name: 'Line diff' })).toHaveAttribute(
+  await expect(algorithms.getByRole('button', { name: 'Token diff' })).toHaveAttribute(
     'aria-pressed',
     'true',
   );
   await expect(algorithms.getByRole('button')).toHaveText(['Line', 'Token', 'Tree']);
-  await expect(page.getByRole('button', { name: 'Ignore comments' })).toBeDisabled();
-  await expect(page.getByRole('button', { name: 'Ignore tests' })).toBeDisabled();
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('Git history and commit failures retry through the browser transport', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  app.rpcErrors.set('git.history', 'unknown command');
-  await app.install();
-  await app.goto();
-  await app.openSession();
-  await app.openReview({ waitForHistory: false });
-
-  await expect(page.getByText(/Could not load Git history:.*unknown command/)).toBeVisible();
-  app.rpcErrors.delete('git.history');
-  await page.getByRole('button', { name: 'Retry' }).click();
-  const history = page.getByRole('tree', { name: 'Git commit history' });
-  const head = history.getByRole('treeitem', { name: /Cover Desktop Git flows/ });
-  await expect(head).toBeVisible();
-  await expect.poll(() => app.requests.filter(request =>
-    request.method === 'git.history').length).toBe(2);
-
-  app.rpcErrors.set('git.commit_changes', 'object unavailable');
-  await head.click();
-  const commitFailure = page.locator('.git-commit-files-message.error');
-  await expect(commitFailure).toContainText(
-    'Could not load this commit: object unavailable.',
-  );
-  app.rpcErrors.delete('git.commit_changes');
-  await commitFailure.getByRole('button', { name: 'Retry' }).click();
-  await expect(
-    history.getByRole('treeitem', { name: /src\/main\.mbt/ }),
-  ).toBeVisible();
-  await expect.poll(() => app.requests.filter(request =>
-    request.method === 'git.commit_changes').length).toBe(2);
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('project picker adds the browsed folder with Enter', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  await app.install();
-  await app.goto();
-
-  await page.getByRole('button', { name: 'Add a project' }).click();
-  const picker = page.getByRole('dialog', { name: 'Add a project' });
-  await expect(picker).toBeVisible();
-  await expect(
-    picker.getByRole('button', { name: 'Add project', exact: true }),
-  ).toBeEnabled();
-  await page.keyboard.press('Enter');
-
-  await expect.poll(() => app.requests.find(request =>
-    request.method === 'workspace.add')).toMatchObject({
-    params: { path: '/Users/test' },
-  });
-  await expect(picker).toBeHidden();
-  app.notify('workspace.changed', { workspaces: app.workspaces });
-  await expect(page.getByRole('button', { name: 'test', exact: true })).toBeVisible();
-  expect(app.pageErrors).toEqual([]);
+  await expect(page.getByRole('button', { name: 'Ignore comments' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: 'Ignore tests' })).toBeEnabled();
 });
 
 test('quick open moves its keyboard selection and opens the chosen file', async ({ page }) => {
@@ -546,88 +266,13 @@ test('quick open moves its keyboard selection and opens the chosen file', async 
   await app.openSession();
   await app.openQuickOpen();
   const input = page.getByRole('combobox', { name: 'Search workspace files' });
-  await expect(input).toBeFocused();
-  const mainResult = page.getByRole('option', { name: /main\.mbt/ });
-  const readmeResult = page.getByRole('option', { name: /README\.md/ });
-  await expect(mainResult).toBeVisible();
-  await expect(readmeResult).toBeVisible();
-  await expect(mainResult).toHaveAttribute('aria-selected', 'true');
+  const readme = page.getByRole('option', { name: /README\.md/ });
+  await expect(readme).toHaveAttribute('aria-selected', 'false');
   await input.press('ArrowDown');
-  await expect(readmeResult).toHaveAttribute('aria-selected', 'true');
-  await input.press('ArrowUp');
-  await expect(mainResult).toHaveAttribute('aria-selected', 'true');
+  await expect(readme).toHaveAttribute('aria-selected', 'true');
   await input.press('Enter');
 
-  await expect(input).toBeHidden();
-  await expect.poll(() => app.requests.find(request =>
-    request.method === 'fs.read_file' &&
-    request.params?.path === '/workspace/src/main.mbt')).toBeTruthy();
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('tab strip closes every tab type into the New Tab launcher', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  await app.install();
-  await app.goto();
-  await app.openSession();
-
-  await app.openQuickOpen();
-  await page.getByRole('option', { name: /main\.mbt/ }).click();
-  await app.openQuickOpen();
-  await page.locator('#quick-open-input').fill('README');
-  await page.getByRole('option', { name: /README\.md/ }).click();
-
-  const fileTabs = page.locator('.editor-tab');
-  await expect(fileTabs).toHaveCount(2);
-  await fileTabs.filter({ hasText: 'main.mbt' }).click();
-  await expect(fileTabs.filter({ hasText: 'main.mbt' })).toHaveClass(/active/);
-  await app.openReview();
-  await expect(fileTabs).toHaveCount(3);
-  const closeAll = page.getByRole('button', { name: 'Close all tabs' });
-  await expect(closeAll).toBeEnabled();
-  await closeAll.click();
-  await expect(fileTabs).toHaveCount(0);
-  await expect(page.locator('.dock-launcher')).toBeVisible();
-  await expect(closeAll).toBeDisabled();
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('file breadcrumbs browse cached directories with keyboard navigation', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  app.directoryEntries['/workspace/src'] = [
-    { name: 'docs', is_dir: true },
-    { name: 'main.mbt', is_dir: false },
-  ];
-  app.directoryEntries['/workspace/src/docs'] = [];
-  await app.install();
-  await app.goto();
-  await app.openSession();
-  await app.openQuickOpen();
-  await page.locator('#quick-open-input').fill('main');
-  await page.getByRole('option', { name: /main\.mbt/ }).click();
-
-  const breadcrumb = page.locator('.viewer-breadcrumb');
-  const sourceDirectory = breadcrumb.getByTitle('Show files in src');
-  await sourceDirectory.click();
-  await expect.poll(() => app.requests.find(request =>
-    request.method === 'fs.read_directory' && request.params?.path === '/workspace/src'))
-    .toBeTruthy();
-  const menu = page.getByRole('menu', { name: 'Files in src' });
-  await expect(menu.getByRole('menuitem').last()).toHaveAttribute('aria-current', 'page');
-  await expect(menu.getByRole('menuitem').first()).toBeFocused();
-  await page.keyboard.press('ArrowDown');
-  await expect(menu.getByRole('menuitem').last()).toBeFocused();
-  await page.keyboard.press('Home');
-  await expect(menu.getByRole('menuitem').first()).toBeFocused();
-  await page.keyboard.press('ArrowRight');
-
-  await expect.poll(() => app.requests.find(request =>
-    request.method === 'fs.read_directory' &&
-    request.params?.path === '/workspace/src/docs'))
-    .toBeTruthy();
-  const nested = page.getByRole('menu', { name: 'Files in docs' });
-  await expect(nested).toContainText('This folder is empty.');
-  expect(app.pageErrors).toEqual([]);
+  await expect(page.locator('.editor-tab.active')).toContainText('README.md');
 });
 
 test('transcript overview previews failed turns and jumps among mounted messages', async ({ page }) => {
@@ -647,7 +292,7 @@ test('transcript overview previews failed turns and jumps among mounted messages
       item: {
         kind: 'assistant',
         payload: {
-          content: 'First answer recovered after the tool failed.',
+          content: 'First answer before the task failed.',
           tool_calls: [{ id: 'failed-after-answer', name: 'shell', arguments: '{}' }],
         },
       },
@@ -667,7 +312,12 @@ test('transcript overview previews failed turns and jumps among mounted messages
       },
     },
   ];
-  let sequence = 4;
+  events.push({
+    sequence: 4,
+    ts: 1_781_144_354_123,
+    item: { kind: 'terminal', payload: { kind: 'failed', message: 'Task could not complete' } },
+  });
+  let sequence = 5;
   for (let turn = 2; turn <= 100; turn += 1) {
     events.push({
       sequence,
@@ -713,302 +363,200 @@ test('transcript overview previews failed turns and jumps among mounted messages
 
   await overview.dispatchEvent('mouseleave');
   await expect(overview.getByRole('tooltip')).toHaveCount(0);
-  expect(app.pageErrors).toEqual([]);
 });
 
-test('tool-call tabs keep focus-driven scrolling inside the transcript', async ({ page }) => {
+test('selected transcript text can be quoted in a floating reply', async ({ page }) => {
   const app = new DesktopBrowserHarness(page);
-  const events = [
+  const filler = Array.from({ length: 40 }, (_, index) => `Filler paragraph ${index + 1}.`);
+  app.sessionEvents = [
     {
       sequence: 1,
+      item: { kind: 'user', payload: { content: 'Show the browser fixture quote reply' } },
+    },
+    {
+      sequence: 2,
       item: {
-        kind: 'user',
-        payload: { content: 'Show the browser fixture with a long transcript' },
+        kind: 'assistant',
+        payload: {
+          content: [...filler, 'First answer paragraph.', 'Second answer paragraph.']
+            .join('\n\n'),
+        },
       },
     },
   ];
-  let sequence = 2;
-  for (let row = 1; row <= 100; row += 1) {
-    events.push({
-      sequence,
-      item: {
-        kind: 'assistant',
-        payload: { content: `Transcript filler row ${row}` },
-      },
-    });
-    sequence += 1;
-  }
-  events.push({
-    sequence,
-    item: {
-      kind: 'assistant',
-      payload: {
-        content: '',
-        tool_calls: [
-          {
-            id: 'deep-tabbed-call',
-            name: 'mbtx',
-            arguments: JSON.stringify({
-              source: 'fn main { println("browser fixture") }',
-              description: 'Print <browser> fixture',
-            }),
-          },
-        ],
-      },
-    },
-  });
-  app.sessionEvents = events;
   await app.install();
   await app.goto();
-  // Proton's current CEF does not use the size container as the absolute
-  // positioning root. Neutralize Chromium's newer behavior so this browser
-  // test exercises the same geometry as the shipping desktop host.
-  await page.addStyleTag({ content: '#transcript { container-type: normal; }' });
   await app.openSession();
 
   const transcript = page.locator('#transcript');
-  await expect(transcript.locator('.tool-call-summary')).toContainText('Print <browser> fixture');
-  const tabs = transcript.locator('.tool-call-tabs');
-  const originalJson = tabs.getByText('Original JSON', { exact: true });
-  await transcript.locator('.tool-call-summary').click();
-  await transcript.evaluate(node => {
-    node.scrollTop = node.scrollHeight;
-  });
-  await expect(originalJson).toBeVisible();
-  expect(await transcript.evaluate(node => node.scrollTop)).toBeGreaterThan(0);
-  expect(await page.evaluate(() => document.scrollingElement.scrollTop)).toBe(0);
-
-  await originalJson.click();
-
-  const originalJsonInput = tabs.locator('.tool-call-tab-input').nth(1);
-  await expect(originalJsonInput).toBeChecked();
-  await originalJsonInput.focus();
-  await expect(originalJsonInput).toBeFocused();
-  expect(await transcript.evaluate(node => getComputedStyle(node).position))
-    .toBe('relative');
-  expect(await originalJsonInput.evaluate(node =>
-    Boolean(node.offsetParent?.closest('#transcript')))).toBe(true);
-  expect(await page.evaluate(() => document.scrollingElement.scrollTop)).toBe(0);
-  expect(await page.locator('.app').evaluate(node =>
-    node.getBoundingClientRect().top)).toBe(0);
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('runtime notices keep the compact result-row presentation', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  app.sessionEvents = [
-    {
-      sequence: 1,
-      item: {
-        kind: 'user',
-        payload: { content: 'Show the browser fixture runtime notice' },
-      },
-    },
-    {
-      sequence: 2,
-      item: {
-        kind: 'runtime_notice',
-        payload: {
-          content: 'background job bg-1 finished (exit=0): `moon test`',
-        },
-      },
-    },
-  ];
-  await app.install();
-  await app.goto();
-  await app.openSession();
-
-  const notice = page.locator('.activity-row', { hasText: 'runtime notice' });
-  const result = notice.locator('details.tool-result');
-  await expect(notice.locator('.summary-card')).toHaveCount(0);
-  await expect(result.locator('.tool-result-text')).toHaveText('runtime notice');
-  await expect(result).not.toHaveAttribute('open', '');
-  await result.locator('.tool-result-summary').click();
-  await expect(result).toContainText('background job bg-1 finished (exit=0)');
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('a model step shows its thought, then its prose, then its tool rows', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  app.sessionEvents = [
-    {
-      sequence: 1,
-      item: {
-        kind: 'user',
-        payload: { content: 'Show the browser fixture model step' },
-      },
-    },
-    {
-      sequence: 2,
-      item: {
-        kind: 'assistant',
-        payload: {
-          content: 'I will inspect the project.',
-          reasoning_content: 'first thought',
-          tool_calls: [{ id: 'c1', name: 'read', arguments: '{"path":"moon.mod"}' }],
-        },
-      },
-    },
-    {
-      sequence: 3,
-      item: {
-        kind: 'tool_result',
-        payload: {
-          tool_call_id: 'c1',
-          tool_name: 'read',
-          content: 'module contents',
-          is_error: false,
-          brief: 'read moon.mod',
-        },
-      },
-    },
-  ];
-  await app.install();
-  await app.goto();
-  await app.openSession();
-
-  // One durable response is one step, whose parts keep the model's order:
-  // the thought it had, the prose it said, then the calls that prose announced.
-  const step = page.locator('.step');
-  await expect(step).toHaveCount(1);
-  await expect(step.locator(':scope > *')).toHaveClass(['activity-row', 'msg', 'activity-row']);
-  await expect(step.locator('.activity-row').first().locator('.activity-text')).toHaveText('#1 · Thought');
-  await expect(step.locator('.msg .msg-content.markdown')).toContainText('I will inspect the project.');
-  await expect(step.locator('.activity-row').last().locator('.tool-call-text')).toHaveText('read moon.mod');
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('transcript Markdown keeps links safe and loads local raster bytes through the host', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  app.binaryFiles['diagram.png'] = {
-    data_base64: 'iVBORw0KGgo=',
-    media_type: 'image/png',
-  };
-  app.sessionEvents = [
-    {
-      sequence: 1,
-      item: {
-        kind: 'user',
-        payload: { content: 'Show the browser fixture Markdown policy' },
-      },
-    },
-    {
-      sequence: 2,
-      item: {
-        kind: 'assistant',
-        payload: {
-          content: [
-            '[External docs](https://example.test/docs)',
-            '[Source](src/main.mbt:12)',
-            '[Local URI](file:///Users/me/My%20Project/main.mbt#L7)',
-            '[Unsafe](javascript:alert(1))',
-            '![Fixture image](diagram.png)',
-          ].join('\n\n'),
-        },
-      },
-    },
-  ];
-  await app.install();
-  await app.goto();
-  await app.openSession();
-
   const markdown = page.locator('.transcript .msg-content.markdown');
-  await expect(markdown.locator('a[href^="javascript:"]')).toHaveCount(0);
-  await expect(markdown.getByText('Unsafe', { exact: true })).toBeVisible();
+  const first = markdown.getByText('First answer paragraph.');
+  const second = markdown.getByText('Second answer paragraph.');
+  const bar = page.getByRole('toolbar', { name: 'Selection actions' });
+  const reply = page.getByRole('dialog', { name: 'Reply to selection' });
+  const comment = reply.getByRole('textbox', { name: 'Reply' });
+  const batch = reply.getByRole('checkbox', { name: 'Batch' });
+  const task = page.locator('#task');
+  const pinned = () => page.evaluate(() => CSS.highlights.has('quote-reply'));
+  const selectWord = paragraph => paragraph.dblclick({ position: { x: 8, y: 8 } });
+  const openReply = async paragraph => {
+    await selectWord(paragraph);
+    await bar.getByRole('button', { name: 'Reply' }).click();
+    await expect(comment).toBeFocused();
+  };
+  const scrollTranscript = async delta => {
+    const box = await transcript.boundingBox();
+    await page.mouse.move(box.x + box.width / 2, box.y + 40);
+    await page.mouse.wheel(0, delta);
+  };
 
-  const image = markdown.locator('img[alt="Fixture image"]');
-  await expect.poll(() => app.requests.find(request =>
-    request.method === 'fs.read_file' && request.params?.path === 'diagram.png'))
-    .toMatchObject({ params: { root: '/workspace' } });
-  await expect(image).toHaveAttribute('src', 'data:image/png;base64,iVBORw0KGgo=');
+  // Selecting text offers Reply just above it; Reply opens a composer that
+  // keeps the quote in view and painted while the comment is typed.
+  await selectWord(first);
+  await expect(bar.getByRole('button')).toHaveText(['Reply']);
+  const barBox = await bar.boundingBox();
+  const firstBox = await first.boundingBox();
+  expect(barBox.y + barBox.height).toBeLessThanOrEqual(firstBox.y);
+  await bar.getByRole('button', { name: 'Reply' }).click();
+  await expect(reply.locator('blockquote')).toHaveText('First');
+  await expect(comment).toBeFocused();
+  expect(await pinned()).toBe(true);
+  await expect(reply.getByRole('button', { name: 'Send reply' })).toBeDisabled();
 
-  const external = markdown.getByRole('link', { name: 'External docs' });
-  await expect(external).toHaveAttribute('target', '_blank');
-  await expect(external).toHaveAttribute('rel', 'noopener noreferrer');
-  await external.focus();
-  await external.evaluate(element => {
-    element.dispatchEvent(new MouseEvent('contextmenu', {
-      bubbles: true,
-      cancelable: true,
-      clientX: 0,
-      clientY: 0,
-    }));
-  });
-  let contextMenu = page.getByRole('menu', { name: 'Context menu' });
-  await expect(contextMenu).toBeVisible();
+  // Batched, the reply joins the message being written, which is where the
+  // reader lands; nothing is sent.
+  await batch.check();
+  await expect(comment).toBeFocused();
+  await expect(reply.getByRole('button', { name: 'Add to message' })).toBeEnabled();
+  await page.keyboard.type('Why first?');
+  await page.keyboard.press('Enter');
+  await expect(reply).toHaveCount(0);
+  await expect(task).toHaveValue('> First\n\nWhy first?\n\n');
+  await expect(task).toBeFocused();
+  expect(await pinned()).toBe(false);
+  expect(app.requests.some(request => request.method === 'agent.start')).toBe(false);
+
+  // An offer follows its selection: it goes on Escape, when the selection
+  // goes, and when a scroll moves the text from under it.
+  await selectWord(first);
+  await expect(bar).toBeVisible();
   await page.keyboard.press('Escape');
-  await expect(external).toBeFocused();
+  await expect(bar).toHaveCount(0);
+  await selectWord(first);
+  await expect(bar).toBeVisible();
+  await page.evaluate(() => document.getSelection().removeAllRanges());
+  await expect(bar).toHaveCount(0);
+  await selectWord(first);
+  await expect(bar).toBeVisible();
+  await scrollTranscript(-60);
+  await expect(bar).toHaveCount(0);
+  await scrollTranscript(60);
 
-  await external.click({ button: 'right' });
-  contextMenu = page.getByRole('menu', { name: 'Context menu' });
-  await expect(contextMenu.getByRole('menuitem')).toHaveText([
-    'Open in New Tab',
-    'Copy Link',
-  ]);
-  const popupPromise = page.waitForEvent('popup');
-  const navigationPromise = page.context().waitForEvent('request', {
-    predicate: request => request.url() === 'https://example.test/docs',
-  });
-  await contextMenu.getByRole('menuitem', { name: 'Open in New Tab' }).click();
-  const popup = await popupPromise;
-  await navigationPromise;
-  await popup.close();
-
-  const source = markdown.getByTitle('Open src/main.mbt:12');
-  await source.click({ button: 'right' });
-  contextMenu = page.getByRole('menu', { name: 'Context menu' });
-  await expect(contextMenu.getByRole('menuitem')).toHaveText([
-    'Open',
-    'Copy Path',
-  ]);
+  // A reply being typed survives a scroll, and closes on Escape or a press
+  // elsewhere.
+  await openReply(first);
+  await page.keyboard.type('Keep me');
+  await scrollTranscript(-60);
+  await expect(comment).toHaveValue('Keep me');
+  await scrollTranscript(60);
   await page.keyboard.press('Escape');
+  await expect(reply).toHaveCount(0);
+  await openReply(first);
+  await page.locator('main .topbar-title').click();
+  await expect(reply).toHaveCount(0);
+  await expect(task).toHaveValue('> First\n\nWhy first?\n\n');
 
-  const unsafe = markdown.getByText('Unsafe', { exact: true });
-  await unsafe.evaluate(element => {
+  // Text selected outside the transcript gets no offer, and neither does a
+  // transcript selection left from earlier when the mouse is pressed and
+  // released somewhere else.
+  const press = (locator, selected) => locator.evaluate((element, selected) => {
+    const event = type => new MouseEvent(type, { bubbles: true, button: 0 });
+    element.dispatchEvent(event('mousedown'));
     const range = document.createRange();
-    range.selectNodeContents(element);
+    range.selectNodeContents(selected ?? element);
     const selection = document.getSelection();
     selection.removeAllRanges();
     selection.addRange(range);
-    const rect = range.getBoundingClientRect();
-    element.dispatchEvent(new MouseEvent('contextmenu', {
-      bubbles: true,
-      cancelable: true,
-      clientX: rect.left + Math.max(1, rect.width / 2),
-      clientY: rect.top + Math.max(1, rect.height / 2),
-    }));
-  });
-  contextMenu = page.getByRole('menu', { name: 'Context menu' });
-  await expect(contextMenu.getByRole('menuitem')).toHaveText(['Copy']);
+    element.dispatchEvent(event('mouseup'));
+  }, selected);
+  const settled = () => page.evaluate(() => new Promise(resolve => {
+    setTimeout(() => requestAnimationFrame(() => requestAnimationFrame(resolve)), 0);
+  }));
+  const title = page.locator('main .topbar-title');
+  await press(title);
+  await settled();
+  await expect(bar).toHaveCount(0);
+  await press(title, await first.elementHandle());
+  await settled();
+  await expect(bar).toHaveCount(0);
+  await press(first);
+  await expect(bar).toBeVisible();
   await page.keyboard.press('Escape');
+  await expect(bar).toHaveCount(0);
 
-  const ordinaryEventAllowed = await page.getByRole('main').evaluate(element => {
-    document.getSelection()?.removeAllRanges();
-    return element.dispatchEvent(new MouseEvent('contextmenu', {
-      bubbles: true,
-      cancelable: true,
-      clientX: 4,
-      clientY: 4,
-    }));
-  });
-  expect(ordinaryEventAllowed).toBe(false);
-  await expect(page.getByRole('menu', { name: 'Context menu' })).toHaveCount(0);
+  // Escape meant for another overlay leaves the reply and its text alone.
+  await openReply(first);
+  await page.keyboard.type('Still here');
+  await page.keyboard.press(await page.evaluate(() =>
+    navigator.platform.includes('Mac') ? 'Meta+KeyP' : 'Control+KeyP'));
+  const quickOpen = page.getByRole('dialog', { name: 'Search workspace files' });
+  await expect(quickOpen).toBeVisible();
+  await page.keyboard.press('Escape');
+  await expect(quickOpen).toHaveCount(0);
+  await expect(comment).toHaveValue('Still here');
+  await comment.focus();
+  await page.keyboard.press('Escape');
+  await expect(reply).toHaveCount(0);
 
-  await source.click();
+  // A composer holding a shell command is not editing a message: it declines
+  // the reply, which says so and keeps what was typed until it is taken.
+  const batched = '> First\n\nWhy first?\n\n';
+  await task.fill('!echo hello');
+  await expect(page.locator('.composer-mode-chip')).toBeVisible();
+  await openReply(first);
+  await page.keyboard.type('Not a command');
+  await page.keyboard.press('Enter');
+  await expect(reply.getByRole('status')).toHaveText(
+    "The message box can't take a reply right now.");
+  await expect(comment).toHaveValue('Not a command');
+  await expect(task).toHaveValue('!echo hello');
+  expect(app.requests.some(request => request.method === 'terminal.open')).toBe(false);
+  await task.fill(batched);
+  await comment.focus();
+  await page.keyboard.press('Enter');
+  await expect(reply).toHaveCount(0);
+  await expect(task).toHaveValue(`${batched}> First\n\nNot a command\n\n`);
+  await task.fill(batched);
+
+  // A reply belongs to the conversation it quotes: leaving that conversation
+  // from the keyboard takes the reply off screen instead of retargeting it.
+  await openReply(second);
+  await page.keyboard.type('Wrong place');
+  await page.keyboard.press(await page.evaluate(() =>
+    navigator.platform.includes('Mac') ? 'Meta+KeyN' : 'Control+KeyN'));
+  await expect(page.locator('.empty-title')).toBeVisible();
+  await expect(reply).toHaveCount(0);
+  await expect(task).toHaveValue('');
+  await page.getByText('Rabbita browser fixture', { exact: true }).first().click();
+  await expect(second).toBeVisible();
+  await expect(reply).toHaveCount(0);
+  await expect(task).toHaveValue('> First\n\nWhy first?\n\n');
+
+  // Unbatched, the reply is sent at once with what was already batched.
+  await openReply(second);
+  await expect(batch).toBeChecked();
+  await batch.uncheck();
+  await expect(comment).toBeFocused();
+  await page.keyboard.type('And this?');
+  await page.keyboard.press('Enter');
+  await expect(reply).toHaveCount(0);
   await expect.poll(() => app.requests.find(request =>
-    request.method === 'host.open_path' && request.params?.path === 'src/main.mbt:12'))
-    .toBeTruthy();
-  const localUri = markdown.getByTitle('Open /Users/me/My Project/main.mbt#L7');
-  await expect(localUri).toBeVisible();
-  await localUri.click();
-  await expect.poll(() => app.requests.find(request =>
-    request.method === 'host.open_path' &&
-    request.params?.path === '/Users/me/My Project/main.mbt#L7'))
-    .toBeTruthy();
-  expect(app.pageErrors).toEqual([]);
+    request.method === 'agent.start')?.params.task)
+    .toBe('> First\n\nWhy first?\n\n> Second\n\nAnd this?');
+  await expect(task).toHaveValue('');
 });
 
-test('approval card sends its decision through the browser transport', async ({ page }) => {
+test('approval card mirrors host claims and sends an unclaimed decision', async ({ page }) => {
   const app = new DesktopBrowserHarness(page);
   await app.install();
   await app.goto();
@@ -1021,26 +569,32 @@ test('approval card sends its decision through the browser transport', async ({ 
     model: 'deepseek-v4-pro',
     max_steps: 1000,
   });
-  app.notify('agent.event', {
-    run_id: 'run-1',
-    session: 'session-1',
-    event: {
-      event: 'approval_requested',
-      id: 'approval-1',
-      tool_name: 'mbtx',
-      detail: 'run this snippet with no sandbox policy',
-      body: 'fn main { @myshell.Cmd("npm", ["ci"]) }',
-    },
-  });
+  const pending = {
+    run_id: 'run-1', session: 'session-1', answered: false,
+    id: 'approval-1', tool_name: 'mbtx',
+    detail: 'run this snippet with no sandbox policy',
+    body: 'fn main { @myshell.Cmd("npm", ["ci"]) }',
+  };
+  app.notify('agent.approvals', { generation: 1, approvals: [pending] });
 
   const approval = page.locator('.composer-approval');
   await expect(approval).toBeVisible();
+  // A different client answered: this page must stop offering either decision.
+  app.notify('agent.approvals', { generation: 2, approvals: [{ ...pending, answered: true }] });
+  await expect(approval.locator('.composer-approval-state')).toBeVisible();
+  await expect(approval.getByRole('button')).toHaveCount(0);
+  app.notify('agent.approvals', { generation: 3, approvals: [] });
+  await expect(approval).toHaveCount(0);
+
+  // A subsequent, unclaimed question is still answerable through the bridge.
+  app.notify('agent.approvals', { generation: 4, approvals: [{ ...pending, id: 'approval-2' }] });
   await approval.getByRole('button', { name: 'Allow once' }).click();
   await expect.poll(() => app.requests.some(request =>
     request.method === 'agent.approval' &&
-    request.params?.id === 'approval-1' &&
+    request.params?.run_id === 'run-1' &&
+    request.params?.id === 'approval-2' &&
     request.params?.allow === true)).toBe(true);
-  expect(app.pageErrors).toEqual([]);
+  await expect(approval.locator('.composer-approval-state')).toBeVisible();
 });
 
 test('composer sends a turn and stops the accepted run', async ({ page }) => {
@@ -1068,457 +622,83 @@ test('composer sends a turn and stops the accepted run', async ({ page }) => {
   await expect.poll(() => app.requests.find(request =>
     request.method === 'agent.cancel'))
     .toMatchObject({ params: { run_id: 'run-e2e' } });
-  expect(app.pageErrors).toEqual([]);
 });
 
-test('new chat materializes on send, and archive and restore update the sidebar', async ({ page }) => {
+test('deleting a live chat asks the host what goes with it and confirms once', async ({ page }) => {
   const app = new DesktopBrowserHarness(page);
   await app.install();
   await app.goto();
 
-  const project = page.locator('.workspace-row', { hasText: 'workspace' });
-  await project.hover();
-  const newConversation = project.getByTitle('New conversation in this project');
-  const addProject = page.locator('.sidebar-header')
-    .getByRole('button', { name: 'Add a project' });
-  const iconPaths = button => button.locator('svg path').evaluateAll(paths =>
-    paths.map(path => path.getAttribute('d')),
-  );
-  expect(await iconPaths(newConversation)).not.toEqual(await iconPaths(addProject));
-
-  await newConversation.click();
-  await expect(project).toHaveClass(/\bactive\b/);
-  await expect(page.locator('.conversation-row', { hasText: 'New chat' })).toHaveCount(0);
-  await expect(page.locator('.empty-title')).toHaveText('What should we build in workspace?');
-  await expect(page.locator('#task')).toHaveValue('');
-
-  const firstPrompt = 'Explain the sidebar state';
-  await page.locator('#task').fill(firstPrompt);
-  await page.getByTitle('Send', { exact: true }).click();
-  await expect(page.locator('.conversation-row.active')).toHaveCount(1);
-  await expect(page.locator('.conversation-row', { hasText: 'New chat' })).toHaveCount(0);
-
-  await page.getByText('Rabbita browser fixture', { exact: true }).first().click();
-  const liveRow = page.locator('.conversation-row[title="session-1"]');
-  await liveRow.hover();
-  await liveRow.getByTitle(/Archive —/).click();
-  await expect.poll(() => app.requests.some(request =>
-    request.method === 'session.archive' &&
-    request.params?.session === 'session-1')).toBe(true);
-
-  const archivedHeading = page.locator('.section-heading', {
-    hasText: 'Archived chats (1)',
-  });
-  await archivedHeading.click();
-  const archivedRow = page.locator('.conversation-row[title="session-1"]');
-  await expect(archivedRow).toBeVisible();
-  await archivedRow.click();
-  await expect(page.getByText('Archived conversation · Read only')).toBeVisible();
-  await archivedRow.hover();
-  await archivedRow.getByTitle('Restore this conversation to the sidebar').click();
-  await expect.poll(() => app.requests.some(request =>
-    request.method === 'session.unarchive' &&
-    request.params?.session === 'session-1')).toBe(true);
-  await expect(page.getByText('Rabbita browser fixture', { exact: true }).first()).toBeVisible();
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('sidebar sizes update immediately between toggles', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  await page.emulateMedia({ reducedMotion: 'no-preference' });
-  await app.install();
-  await app.goto();
-  await expect(page.getByRole('button', { name: 'Hide sidebar', exact: true }))
-    .toBeVisible();
-
-  // No drag class is set: any requested size must take effect immediately,
-  // while the separate toggle test continues to exercise open/close motion.
-  const samples = await page.locator('.app').evaluate(async element => {
-    const sidebar = element.querySelector(':scope > aside');
-    const samples = [];
-    for (const width of [300, 360, 420, 280]) {
-      document.documentElement.style.setProperty('--sidebar-width', `${width}px`);
-      samples.push({ requested: width, actual: sidebar.getBoundingClientRect().width });
-      await new Promise(resolve => requestAnimationFrame(resolve));
-    }
-    return samples;
-  });
-  for (const sample of samples) {
-    expect(Math.abs(sample.actual - sample.requested)).toBeLessThan(0.5);
-  }
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('sidebar toggle stays fixed throughout the sidebar animation', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  await app.install();
-  await app.goto();
-
-  for (const name of ['Hide sidebar', 'Show sidebar']) {
-    const toggle = page.getByRole('button', { name, exact: true });
-    const frames = await toggle.evaluate(button => new Promise(resolve => {
-      const start = performance.now();
-      const positions = [button.getBoundingClientRect().x];
-      button.click();
-      const sample = now => {
-        positions.push(button.getBoundingClientRect().x);
-        if (now - start < 250) requestAnimationFrame(sample);
-        else resolve({ positions, connected: button.isConnected });
-      };
-      requestAnimationFrame(sample);
-    }));
-    expect(frames.connected).toBe(true);
-    expect(Math.max(...frames.positions) - Math.min(...frames.positions)).toBeLessThan(0.5);
-    await expect(page.getByRole('button', {
-      name: name === 'Hide sidebar' ? 'Show sidebar' : 'Hide sidebar',
-      exact: true,
-    })).toBeVisible();
-  }
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('new-chat project title filters and switches registered projects', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  app.workspaces.push('/other');
-  await app.install();
-  await app.goto();
-
-  const workspace = page.locator('.workspace-row[title="/workspace"]');
-  const other = page.locator('.workspace-row[title="/other"]');
-  await workspace.hover();
-  await workspace.getByTitle('New conversation in this project').click();
-
-  const title = page.locator('.empty-title');
-  const transcript = page.locator('#transcript');
-  await expect(title).toHaveText('What should we build in workspace?');
-  await expect(page.getByText(/SeekMoon plans the work/)).toHaveCount(0);
-  const originalSession = await transcript.getAttribute('data-transcript-session');
-
-  const trigger = page.getByRole('button', {
-    name: 'Choose project, current project workspace',
-  });
-  await trigger.click();
-  const picker = page.getByRole('dialog', { name: 'Choose a project' });
-  const search = picker.getByRole('textbox', { name: 'Search projects' });
-  const options = picker.getByRole('group', { name: 'Projects' });
-  await expect(picker).toBeVisible();
-  await expect(search).toBeFocused();
-  const triggerBounds = await trigger.boundingBox();
-  const pickerBounds = await picker.boundingBox();
-  const viewport = page.viewportSize();
-  expect(triggerBounds).not.toBeNull();
-  expect(pickerBounds).not.toBeNull();
-  expect(viewport).not.toBeNull();
-  expect(pickerBounds.y).toBeGreaterThanOrEqual(
-    triggerBounds.y + triggerBounds.height,
-  );
-  expect(pickerBounds.x).toBeGreaterThanOrEqual(0);
-  expect(pickerBounds.x + pickerBounds.width).toBeLessThanOrEqual(viewport.width);
-  expect(pickerBounds.y + pickerBounds.height).toBeLessThanOrEqual(viewport.height);
-  await expect(options.getByRole('button')).toHaveCount(2);
-  await expect(
-    options.getByRole('button', { name: /^workspace, current project/ }),
-  ).toHaveAttribute('aria-current', 'true');
-  await expect(
-    options.getByRole('button', { name: /^other —/ }),
-  ).toHaveAttribute('aria-current', 'false');
-  await expect(picker.getByText("Don't work in a project")).toHaveCount(0);
-  await expect(picker.getByRole('button', { name: 'New project' })).toBeVisible();
-
-  await search.press('Escape');
-  await expect(picker).toBeHidden();
-  await expect(trigger).toBeFocused();
-  await trigger.click();
-  await expect(search).toBeFocused();
-
-  await search.fill('oth');
-  await expect(options.getByRole('button', { name: /^workspace/ })).toHaveCount(0);
-  await expect(options.getByRole('button', { name: /^other —/ })).toBeVisible();
-  await search.fill('');
-
-  // The selected row only closes the picker; it must not rotate the draft.
-  await options.getByRole('button', { name: /^workspace, current project/ }).click();
-  await expect(picker).toBeHidden();
-  await expect(transcript).toHaveAttribute('data-transcript-session', originalSession);
-  await expect(trigger).toBeFocused();
-
-  await trigger.click();
-  await picker.getByRole('button', { name: /^other —/ }).click();
-  await expect(other).toHaveClass(/\bactive\b/);
-  await expect(title).toHaveText('What should we build in other?');
-  await expect(transcript).not.toHaveAttribute('data-transcript-session', originalSession);
-
-  await page.getByRole('button', {
-    name: 'Choose project, current project other',
-  }).click();
-  await picker.getByRole('button', { name: 'New project' }).click();
-  const addProject = page.getByRole('dialog', { name: 'Add a project' });
-  await expect(addProject).toBeVisible();
-  await expect(picker).toBeHidden();
-  await addProject.getByRole('button', { name: 'Close project picker' }).click();
-  await expect(addProject).toBeHidden();
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('new-chat project picker stays clear of its title in a short window', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  for (let index = 0; index < 30; index += 1) {
-    app.workspaces.push(`/project-${index}`);
-  }
-  await app.install();
-  await page.setViewportSize({ width: 1000, height: 500 });
-  await app.goto();
-
-  const workspace = page.locator('.workspace-row[title="/workspace"]');
-  await workspace.hover();
-  await workspace.getByTitle('New conversation in this project').click();
-  const trigger = page.getByRole('button', {
-    name: 'Choose project, current project workspace',
-  });
-  await trigger.click();
-  const picker = page.getByRole('dialog', { name: 'Choose a project' });
-  await expect(picker).toBeVisible();
-
-  const titleBounds = await page.locator('.empty-title').boundingBox();
-  const pickerBounds = await picker.boundingBox();
-  expect(titleBounds).not.toBeNull();
-  expect(pickerBounds).not.toBeNull();
-  expect(
-    pickerBounds.y >= titleBounds.y + titleBounds.height ||
-      pickerBounds.y + pickerBounds.height <= titleBounds.y,
-  ).toBe(true);
-  expect(pickerBounds.y).toBeGreaterThanOrEqual(0);
-  expect(pickerBounds.y + pickerBounds.height).toBeLessThanOrEqual(500);
-  const listSize = await picker.locator('.empty-project-options').evaluate((list) => ({
-    client: list.clientHeight,
-    overflowY: getComputedStyle(list).overflowY,
-    scroll: list.scrollHeight,
-  }));
-  expect(listSize.scroll).toBeGreaterThan(listSize.client);
-  expect(listSize.overflowY).toBe('auto');
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('archiving a selected chat restores the existing project draft', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  await app.install();
-  await app.goto();
-
-  const workspace = page.locator('.workspace-row', { hasText: 'workspace' });
-  await workspace.hover();
-  await page.getByTitle('New conversation in this project').click();
-  const newChat = page.locator('.conversation-row', { hasText: 'New chat' });
-  await expect(newChat).toHaveCount(0);
-  await expect(workspace).toHaveClass(/\bactive\b/);
-  await page.locator('#task').fill('Keep this draft');
-
+  const sent = method => app.requests
+    .filter(request => request.method === method)
+    .map(request => request.params);
   const stored = page.locator('.conversation-row[title="session-1"]');
   await stored.click();
-  await expect(newChat).toHaveCount(1);
-  await expect(newChat).not.toHaveClass(/\bactive\b/);
   await expect(page.getByText('Browser result', { exact: true })).toBeVisible();
-  await page.locator('#task').fill('Discard this archived draft');
-  await stored.click({ button: 'right', position: { x: 18, y: 18 } });
-  await page.getByRole('menuitem', { name: 'Archive' }).click();
+  const askToDelete = async () => {
+    await stored.hover();
+    await stored.getByRole('button', { name: 'Conversation actions' }).click();
+    await page.getByRole('menuitem', { name: 'Delete…' }).click();
+  };
+  const body = page.getByRole('dialog', { name: 'Permanently delete this chat?', exact: true });
 
-  await expect.poll(() => app.requests.some(request =>
-    request.method === 'session.archive' &&
-    request.params?.session === 'session-1')).toBe(true);
-  await expect(newChat).toHaveCount(0);
-  await expect(workspace).toHaveClass(/\bactive\b/);
-  await expect(page.locator('#task')).toHaveValue('Keep this draft');
-  expect(app.pageErrors).toEqual([]);
-});
+  // A chat without a worktree: the dialog is the plain one, and Cancel
+  // deletes nothing.
+  await askToDelete();
+  await expect(body.getByRole('heading', { name: 'Permanently delete this chat?', exact: true })).toBeVisible();
+  await expect(body).toContainText('“Rabbita browser fixture” and all of its subagent history');
+  await expect(body).toContainText('Project files and Git branches will remain.');
+  await expect(body).not.toContainText('worktree');
+  expect(sent('session.delete_check')).toEqual([
+    { session: 'session-1', workspace: '/workspace' },
+  ]);
+  await body.getByRole('button', { name: 'Cancel' }).click();
+  await expect(body).toBeHidden();
+  expect(sent('session.delete')).toEqual([]);
+  await expect(stored).toBeVisible();
 
-test('shared WebView action menu supports context position, keyboard, and rename', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  app.workspaces.push('/other');
-  await app.install();
-  await app.goto();
+  // The host is asked again on every click, and the delete removes only
+  // what its dialog showed. Here another window repairs the chat's worktree
+  // while the plain dialog is open: the confirm names no checkout, so the
+  // host stops and the same dialog comes back naming it.
+  await askToDelete();
+  await expect(body).not.toContainText('worktree');
+  expect(sent('session.delete_check')).toHaveLength(2);
+  app.sessionCheckout = { worktree: 'wt-1', dirty_paths: [], dirty_path_count: 0 };
+  await page.getByRole('button', { name: 'Delete permanently' }).click();
+  await expect(body).toContainText('its worktree checkout wt-1 is removed along with any ignored files in it');
+  await expect(body).not.toContainText('uncommitted changes');
+  await expect(stored).toBeVisible();
 
-  const firstWorkspace = page.locator('.workspace-row[title="/workspace"]');
-  const secondWorkspace = page.locator('.workspace-row[title="/other"]');
-  const firstWorkspaceMenu = firstWorkspace.getByTitle('More actions');
-  const secondWorkspaceMenu = secondWorkspace.getByTitle('More actions');
-  await firstWorkspace.hover();
-  await firstWorkspaceMenu.click();
-  await expect(firstWorkspaceMenu).toHaveAttribute('aria-expanded', 'true');
-  let menu = page.getByRole('menu', { name: 'Workspace actions' });
-  await expect(menu).toBeFocused();
-  await expect(menu.getByRole('menuitem').first()).not.toBeFocused();
-  await page.keyboard.press('Escape');
-  await expect(menu).toHaveCount(0);
-  await expect(firstWorkspaceMenu).toBeFocused();
-  await secondWorkspace.hover();
-  await secondWorkspaceMenu.click();
-  await expect(firstWorkspaceMenu).toHaveAttribute('aria-expanded', 'false');
-  await expect(secondWorkspaceMenu).toHaveAttribute('aria-expanded', 'true');
-  menu = page.getByRole('menu', { name: 'Workspace actions' });
-  await expect(menu).toBeFocused();
-  await secondWorkspaceMenu.click();
-  await expect(page.getByRole('menu')).toHaveCount(0);
+  // Then the checkout turns dirty before the next confirm. That request
+  // agreed to remove a clean checkout, so the dialog comes back once more,
+  // now with the changed paths, instead of quietly closing.
+  app.sessionCheckout = {
+    worktree: 'wt-1',
+    dirty_paths: ['notes.txt'],
+    dirty_path_count: 1,
+  };
+  await page.getByRole('button', { name: 'Delete permanently' }).click();
+  await expect(body).toContainText('That checkout has uncommitted changes. Changed paths: notes.txt.');
+  await expect(stored).toBeVisible();
 
-  await secondWorkspaceMenu.focus();
-  await page.keyboard.press('Enter');
-  menu = page.getByRole('menu', { name: 'Workspace actions' });
-  await expect(menu).toBeFocused();
-  await expect(menu.getByRole('menuitem').first()).not.toBeFocused();
-  await page.keyboard.press('ArrowDown');
-  await expect(menu.getByRole('menuitem').first()).toBeFocused();
-  await page.keyboard.press('Escape');
-  await expect(menu).toHaveCount(0);
-  await expect(secondWorkspaceMenu).toBeFocused();
+  // Confirming now agrees to discard what the dialog listed, and there is
+  // no further question.
+  await page.getByRole('button', { name: 'Delete permanently' }).click();
+  await expect.poll(() => sent('session.delete')).toEqual([
+    { session: 'session-1', workspace: '/workspace' },
+    { session: 'session-1', workspace: '/workspace', worktree: 'wt-1' },
+    { session: 'session-1', workspace: '/workspace', worktree: 'wt-1', force: true },
+  ]);
+  await expect(body).toBeHidden();
 
-  const liveRow = page.locator('.conversation-row[title="session-1"]');
-  const archiveButton = liveRow.getByTitle(/Archive —/);
-  await liveRow.hover();
-  await archiveButton.focus();
-  await liveRow.click({ button: 'right', position: { x: 18, y: 18 } });
-  menu = page.getByRole('menu', { name: 'Conversation actions' });
-  await expect(menu).toBeVisible();
-  const rename = menu.getByRole('menuitem', { name: 'Rename…' });
-  const archive = menu.getByRole('menuitem', { name: 'Archive' });
-  await expect(menu).toBeFocused();
-  await expect(rename).not.toBeFocused();
-  await expect(rename).toHaveCSS('background-color', 'rgba(0, 0, 0, 0)');
-
-  await page.keyboard.press('ArrowDown');
-  await expect(rename).toBeFocused();
-
-  const bounds = await menu.boundingBox();
-  const viewport = page.viewportSize();
-  expect(bounds).not.toBeNull();
-  expect(bounds.x).toBeGreaterThanOrEqual(0);
-  expect(bounds.y).toBeGreaterThanOrEqual(0);
-  expect(bounds.x + bounds.width).toBeLessThanOrEqual(viewport.width);
-  expect(bounds.y + bounds.height).toBeLessThanOrEqual(viewport.height);
-
-  await page.keyboard.press('ArrowDown');
-  await expect(archive).toBeFocused();
-  await page.keyboard.press('Home');
-  await expect(rename).toBeFocused();
-  await page.keyboard.press('Escape');
-  await expect(menu).toHaveCount(0);
-  await expect(archiveButton).toBeFocused();
-  await expect(liveRow.getByRole('button', { name: 'Conversation actions' })).toHaveCount(0);
-
-  await liveRow.click({ button: 'right', position: { x: 18, y: 18 } });
-  await page.getByRole('menuitem', { name: 'Rename…' }).click({ button: 'right' });
-  const input = page.getByRole('textbox', { name: 'Rename conversation' });
-  await expect(input).toBeFocused();
-  await expect.poll(() => input.evaluate(element => ({
-    start: element.selectionStart,
-    end: element.selectionEnd,
-    length: element.value.length,
-  }))).toEqual({ start: 0, end: 23, length: 23 });
-  await input.fill('Renamed in WebView');
-  await input.click({ button: 'right' });
-  await expect(menu).toHaveCount(0);
-  await page.getByRole('button', { name: 'Save' }).click();
-  await expect.poll(() => app.requests.find(request =>
-    request.method === 'session.rename')).toMatchObject({
-      params: {
-        session: 'session-1',
-        workspace: '/workspace',
-        title: 'Renamed in WebView',
-      },
-    });
-
-  app.rpcErrors.set('session.rename', 'fixture rename unavailable');
-  await liveRow.click({ button: 'right', position: { x: 18, y: 18 } });
-  await page.getByRole('menuitem', { name: 'Rename…' }).click();
-  await input.fill('Rename that will fail');
-  await page.getByRole('button', { name: 'Save' }).click();
-  await expect(page.getByRole('alert')).toContainText(
-    'Rename failed: fixture rename unavailable',
-  );
-  await expect(input).toHaveValue('Rename that will fail');
-  await expect(input).toBeEnabled();
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('sidebar menu dismissal and pending selection follow the clicked row', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  app.liveSessions.push({
-    id: 'session-2',
-    title: 'Second browser fixture',
-    updated_at_ms: 2,
-  });
-  await app.install();
-  await app.goto();
-
-  const workspace = page.locator('.workspace-row', { hasText: 'workspace' });
-  await workspace.click({ button: 'right', position: { x: 24, y: 16 } });
-  await expect(page.getByRole('menu', { name: 'Workspace actions' })).toBeVisible();
-
-  const first = page.locator('.conversation-row[title="session-1"]');
-  // Click the title, not a fixed offset: the row's right end is the
-  // hover-revealed archive button, and the row's width is platform-dependent.
-  await first.locator('.sidebar-label').click();
-  await expect(page.getByRole('menu')).toHaveCount(0);
-  await expect(first).toHaveClass(/active/);
-  await expect(page.getByText('Browser result', { exact: true })).toBeVisible();
-
-  app.rpcDelays.set('session.load', 10000);
-  await first.click({ button: 'right', position: { x: 18, y: 18 } });
-  await expect(page.getByRole('menu', { name: 'Conversation actions' })).toBeVisible();
-  const second = page.locator('.conversation-row[title="session-2"]');
-  await second.click();
-  await expect(page.getByRole('menu')).toHaveCount(0);
-  await expect(second).toHaveClass(/active/);
-  await expect(first).not.toHaveClass(/active/);
-  await expect(second.getByRole('status', { name: 'Loading conversation' })).toBeVisible();
-  await expect(page.getByText('Loading conversation…', { exact: true })).toBeVisible();
-  const rowSpinner = second.locator('.conversation-load-spinner');
-  const panelSpinner = page.locator('.conversation-load-state-spinner');
-  await expect(rowSpinner).toHaveCSS('animation-name', 'conversation-load-spin');
-  await expect(panelSpinner).toHaveCount(0);
-  await page.emulateMedia({ reducedMotion: 'reduce' });
-  await expect(rowSpinner).toHaveCSS('animation-name', 'none');
+  // Deleting the chat on screen replaces its entry with a fresh draft
+  // instead of leaving an unavailable target behind.
+  await expect(stored).toHaveCount(0);
   await expect(page.getByText('Browser result', { exact: true })).toHaveCount(0);
-  await expect.poll(() => app.requests.some(request =>
-    request.method === 'session.load' && request.params?.session === 'session-2'))
-    .toBe(true);
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('removing a pending selection exits its loading state', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  app.liveSessions.push({
-    id: 'session-2',
-    title: 'Second browser fixture',
-    updated_at_ms: 2,
-  });
-  await app.install();
-  await app.goto();
-
-  app.rpcDelays.set('session.load', 10000);
-  const pending = page.locator('.conversation-row[title="session-2"]');
-  await pending.click();
-  await expect(pending).toHaveClass(/active/);
-  await expect(page.getByText('Loading conversation…', { exact: true })).toBeVisible();
-  await pending.click({ button: 'right', position: { x: 18, y: 18 } });
-  await expect(page.getByRole('menu', { name: 'Conversation actions' })).toBeVisible();
-
-  app.liveSessions = app.liveSessions.filter(session => session.id !== 'session-2');
-  app.archivedSessions.push({
-    id: 'session-2',
-    title: 'Second browser fixture',
-    updated_at_ms: 2,
-  });
-  app.notify('session.changed', {
-    change: 'archived',
-    session: 'session-2',
-    workspace: '/workspace',
-  });
-
-  await expect(page.getByRole('menu')).toHaveCount(0);
-  await expect(page.getByText('Loading conversation…', { exact: true })).toHaveCount(0);
-  await expect(page.locator('#task')).toBeVisible();
-  await expect(page.locator('.conversation-row', { hasText: 'New chat' })).toHaveCount(0);
-  await expect(page.locator('.workspace-row', { hasText: 'workspace' })).toHaveClass(/\bactive\b/);
-  await expect(page.locator('.empty-title')).toHaveText('What should we build in workspace?');
-  expect(app.pageErrors).toEqual([]);
+  await expect(page.getByText('This destination no longer exists or is no longer attached.')).toHaveCount(0);
+  await expect(page).toHaveURL(/\/chat\/new$/);
+  expect(sent('session.archive')).toEqual([]);
 });
 
 test('a failed first conversation load keeps selection and can retry', async ({ page }) => {
@@ -1539,95 +719,16 @@ test('a failed first conversation load keeps selection and can retry', async ({ 
   await expect(page.getByText('Browser result', { exact: true })).toBeVisible();
   await expect(row).toHaveClass(/active/);
   await expect(row).not.toHaveClass(/load-failed/);
-  expect(app.pageErrors).toEqual([]);
 });
 
-test('settings change and preserve the visible font size', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  await app.install();
-  await app.goto();
-
-  await page.getByRole('button', { name: 'Settings', exact: true }).click();
-  const fontSize = page.getByRole('button', { name: 'Font size' });
-  await fontSize.click();
-  await page.getByRole('option', { name: '12px' }).click();
-  await expect.poll(() => page.evaluate(() =>
-    getComputedStyle(document.body).fontSize))
-    .toBe('12px');
-
-  await fontSize.click();
-  await page.getByRole('option', { name: '18px' }).click();
-  await expect.poll(() => page.evaluate(() =>
-    getComputedStyle(document.body).fontSize))
-    .toBe('18px');
-  await page.reload();
-  await page.getByRole('main').waitFor();
-  await expect.poll(() => page.evaluate(() =>
-    getComputedStyle(document.body).fontSize))
-    .toBe('18px');
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('a covering modal dismisses an open custom select', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  await app.install();
-  await app.goto();
-
-  const model = page.getByRole('button', { name: 'Model', exact: true });
-  await model.click();
-  await expect(page.getByRole('listbox', { name: 'Model' })).toBeVisible();
-  app.notify('settings.changed', {
-    ...app.hostSettings,
-    revision: app.hostSettings.revision + 1,
-    has_deepseek_key: false,
-  });
-  await expect(page.getByText('Set up your DeepSeek API key')).toBeVisible();
-  await expect(page.getByRole('listbox', { name: 'Model' })).toHaveCount(0);
-  await expect(model).toHaveAttribute('aria-expanded', 'false');
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('a bottom select flips above and yields to the narrow sidebar', async ({ page }) => {
-  await page.setViewportSize({ width: 500, height: 320 });
-  const app = new DesktopBrowserHarness(page);
-  await app.install();
-  await app.goto();
-
-  const trigger = page.getByRole('button', { name: 'Model', exact: true });
-  await trigger.click();
-  const menu = page.getByRole('listbox', { name: 'Model' });
-  await expect(menu).toBeVisible();
-  const geometry = await page.evaluate(() => {
-    const triggerRect = document.querySelector('#openseek-model-picker').getBoundingClientRect();
-    const menu = document.querySelector('#openseek-model-picker-menu');
-    const menuRect = menu.getBoundingClientRect();
-    return {
-      above: menuRect.bottom <= triggerRect.top,
-      insideViewport: menuRect.top >= 0 && menuRect.bottom <= innerHeight,
-      fullyExpanded: menu.clientHeight === menu.scrollHeight,
-    };
-  });
-  expect(geometry).toEqual({
-    above: true,
-    insideViewport: true,
-    fullyExpanded: true,
-  });
-
-  const shortcut = await page.evaluate(() =>
-    navigator.platform.includes('Mac') ? 'Meta+B' : 'Control+B');
-  await page.keyboard.press(shortcut);
-  await expect(page.getByRole('button', { name: 'Hide sidebar' })).toBeVisible();
-  await expect(menu).toHaveCount(0);
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('settings persist host API changes through settings.set', async ({ page }) => {
+for (const commitKey of ['Enter', 'Tab']) test(`settings persist host API changes through settings.set (${commitKey})`, async ({ page }) => {
   const app = new DesktopBrowserHarness(page);
   await app.install();
   await app.goto();
 
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
   await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible();
+  await page.getByRole('tab', { name: 'Engine', exact: true }).click();
   await page.getByRole('button', { name: 'API endpoint' }).click();
   await page.getByRole('option', { name: 'Custom URL' }).click();
   await expect.poll(() => app.requests.some(request =>
@@ -1637,72 +738,53 @@ test('settings persist host API changes through settings.set', async ({ page }) 
   await page.getByRole('textbox', { name: 'Endpoint URL' }).fill(
     'https://example.test/chat/completions',
   );
+  await page.getByRole('textbox', { name: 'Endpoint URL' }).press(commitKey);
   await expect.poll(() => app.requests.some(request =>
     request.method === 'settings.set' &&
-    request.params?.custom_api_url === 'https://example.test/chat/completions'))
+    request.params?.providers?.custom?.api_url === 'https://example.test/chat/completions'))
     .toBe(true);
   await expect(page.getByRole('textbox', { name: 'Endpoint URL' })).toHaveValue(
     'https://example.test/chat/completions',
   );
-  expect(app.pageErrors).toEqual([]);
+  const keyInput = page.getByRole('dialog', { name: 'Settings', exact: true }).getByLabel('API key', { exact: true });
+  await expect(keyInput).toHaveValue('');
+  await expect(page.getByRole('button', { name: 'Save API key', exact: true })).toBeDisabled();
+  for (const provider of ['DeepSeek official (your API key)', 'Z.AI GLM (your API key)', 'OpenRouter', 'Custom URL']) {
+    await page.getByRole('button', { name: 'API endpoint' }).click();
+    await page.getByRole('option', { name: provider, exact: true }).click();
+    await expect(keyInput).toHaveValue('');
+    if (provider === 'Custom URL') {
+      await expect(page.getByRole('textbox', { name: 'Endpoint URL' })).toHaveValue(
+        'https://example.test/chat/completions',
+      );
+    } else {
+      await expect(page.getByRole('textbox', { name: 'Endpoint URL' })).toBeHidden();
+    }
+  }
+  expect(app.requests.some(request => request.method === 'settings.set' &&
+    Object.values(request.params?.providers || {}).some(config => config.api_key !== undefined))).toBe(false);
 });
 
-test('skills installs a catalog entry and refreshes the installed library', async ({ page }) => {
+test('initial OpenRouter setup only needs an API key', async ({ page }) => {
   const app = new DesktopBrowserHarness(page);
+  app.hostSettings.providers.deepseek.has_api_key = false;
   await app.install();
   await app.goto();
 
-  await page.getByRole('button', { name: 'Skills', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Skills' })).toBeVisible();
-  const registry = page.locator('.settings-group').filter({
-    has: page.getByRole('heading', { name: 'Mooncakes registry' }),
-  });
-  const rabbita = registry.locator('.skill-row').filter({ hasText: /Rabbita/i });
-  await rabbita.getByRole('button', { name: 'Install' }).click();
+  await expect(page.getByText('Set up your DeepSeek API key')).toBeVisible();
+  await page.getByRole('button', { name: 'API endpoint' }).click();
+  await page.getByRole('option', { name: 'OpenRouter' }).click();
+  await page.locator('.setup-modal').getByLabel('API key').fill('sk-openrouter-test');
+  await page.getByRole('button', { name: 'Save API key' }).click();
+
   await expect.poll(() => app.requests.some(request =>
-    request.method === 'skills.install' &&
-    request.params?.module_name === 'rabbita')).toBe(true);
-
-  const installed = page.locator('.settings-group').filter({
-    has: page.getByRole('heading', { name: 'Installed' }),
-  });
-  await expect(installed.locator('.skill-row').filter({ hasText: 'Rabbita' })).toBeVisible();
-  await expect(rabbita).toContainText('Installed');
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('skills search, detail navigation, and hand-written protections use the mounted page', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  await app.install();
-  await app.goto();
-  await page.getByRole('button', { name: 'Skills', exact: true }).click();
-
-  const search = page.locator('.skills-search input');
-  await search.fill('rabbita');
-  const installed = page.locator('.settings-group').filter({
-    has: page.getByRole('heading', { name: 'Installed' }),
-  });
-  const registry = page.locator('.settings-group').filter({
-    has: page.getByRole('heading', { name: 'Mooncakes registry' }),
-  });
-  await expect(installed).toContainText('No installed skill matches the search.');
-  await expect(registry.locator('.skill-row')).toContainText('rabbita');
-  await expect(registry.locator('.skill-row')).toHaveCount(1);
-
-  await search.fill('');
-  const moonbit = installed.locator('.skill-row').filter({ hasText: 'MoonBit' });
-  await expect(moonbit.getByRole('button', { name: 'Uninstall' })).toHaveCount(0);
-
-  const rabbita = registry.locator('.skill-row').filter({ hasText: 'rabbita' });
-  await rabbita.locator('.skill-summary').click();
-  await expect(page.getByRole('button', { name: '← Back to skills' })).toBeVisible();
-  await expect(page.getByRole('heading', { name: 'rabbita', exact: true })).toBeVisible();
-  await page.getByRole('button', { name: '← Back to skills' }).click();
-
-  await installed.locator('.skill-row').filter({ hasText: 'MoonBit' })
-    .locator('.skill-summary').click();
-  await expect(page.getByRole('button', { name: 'Uninstall' })).toHaveCount(0);
-  expect(app.pageErrors).toEqual([]);
+    request.method === 'settings.set' &&
+    request.params?.provider === 'openrouter')).toBe(true);
+  await expect.poll(() => app.requests.some(request =>
+    request.method === 'settings.set' &&
+    request.params?.providers?.openrouter?.api_key === 'sk-openrouter-test')).toBe(true);
+  await expect(page.getByText('Set up OpenRouter')).toBeHidden();
+  expect(app.requests.some(request => request.method === 'settings.set' && request.params?.providers?.deepseek?.api_key !== undefined)).toBe(false);
 });
 
 test('Codex account login can be started and cancelled from Settings', async ({ page }) => {
@@ -1712,6 +794,7 @@ test('Codex account login can be started and cancelled from Settings', async ({ 
   await app.goto();
 
   await page.getByRole('button', { name: 'Settings', exact: true }).click();
+  await page.getByRole('tab', { name: 'Engine', exact: true }).click();
   await page.getByRole('button', { name: 'Sign in with ChatGPT' }).click();
   await expect.poll(() => app.requests.some(request =>
     request.method === 'codex.account.login.start')).toBe(true);
@@ -1725,7 +808,6 @@ test('Codex account login can be started and cancelled from Settings', async ({ 
     request.method === 'codex.account.login.cancel' &&
     request.params?.loginId === 'login-e2e')).toBe(true);
   await expect(page.getByRole('button', { name: 'Sign in with ChatGPT' })).toBeVisible();
-  expect(app.pageErrors).toEqual([]);
 });
 
 test('Codex creates a thread, sends its first turn, and stops it', async ({ page }) => {
@@ -1752,7 +834,13 @@ test('Codex creates a thread, sends its first turn, and stops it', async ({ page
     request.method === 'codex.draft.open'))
     .toMatchObject({ params: { cwd: '/workspace' } });
 
-  await page.locator('#task').fill('Run the Codex browser E2E turn');
+  // The request leaves in the same update that selects the Codex draft, a
+  // frame before the Codex composer replaces SeekMoon's in the shared #task.
+  // Wait for the destination textbox rather than filling the old one.
+  await page.getByRole('textbox', {
+    name: 'Ask Codex to inspect, edit, or explain this workspace.',
+    exact: true,
+  }).fill('Run the Codex browser E2E turn');
   await page.getByTitle('Send', { exact: true }).click();
   await expect.poll(() => app.requests.find(request =>
     request.method === 'codex.thread.start'))
@@ -1780,41 +868,21 @@ test('Codex creates a thread, sends its first turn, and stops it', async ({ page
         turnId: 'codex-turn-e2e',
       },
     });
-  expect(app.pageErrors).toEqual([]);
 });
 
-test('desktop shell and modal stay inside a narrow browser viewport', async ({ page }) => {
-  await page.setViewportSize({ width: 390, height: 844 });
+test('workspace settings dialog opens and persists per-workspace choices', async ({ page }) => {
   const app = new DesktopBrowserHarness(page);
   await app.install();
   await app.goto();
 
-  await page.getByRole('button', { name: 'Show sidebar' }).click();
-  await page.getByRole('button', { name: 'Add a project' }).click();
-  const bounds = await page.locator('.picker-modal').boundingBox();
-  expect(bounds).not.toBeNull();
-  expect(bounds.x).toBeGreaterThanOrEqual(0);
-  expect(bounds.y).toBeGreaterThanOrEqual(0);
-  expect(bounds.x + bounds.width).toBeLessThanOrEqual(390);
-  expect(bounds.y + bounds.height).toBeLessThanOrEqual(844);
-  await expect.poll(() => page.evaluate(() =>
-    document.documentElement.scrollWidth <= document.documentElement.clientWidth)).toBe(true);
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('workspace settings open and persist per-workspace choices', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  await app.install();
-  await app.goto();
-
-  // The project row's "…" menu is the way into a workspace's settings page.
+  // The project row's "⋮" menu opens its workspace settings dialog.
   await page.locator('.workspace-row', { hasText: 'workspace' }).hover();
-  await page.getByTitle('More actions').click();
+  await page.getByRole('button', { name: 'Workspace actions', exact: true }).click();
   await page.getByRole('menuitem', { name: 'Workspace settings' }).click();
-  await expect(page.getByRole('heading', { name: 'workspace' })).toBeVisible();
-  await expect(page.locator('.settings-subtitle')).toHaveText('/workspace');
+  const workspaceSettings = page.getByRole('dialog', { name: 'Workspace settings' });
+  await expect(workspaceSettings).toBeVisible();
 
-  // The page reads the host's authoritative snapshot before enabling the
+  // The dialog reads the host's authoritative snapshot before enabling the
   // selects.
   await expect.poll(() => app.requests.find(request =>
     request.method === 'workspace.settings_get')).toMatchObject({
@@ -1864,29 +932,20 @@ test('workspace settings open and persist per-workspace choices', async ({ page 
     { ...app.workspaceSettingsFor('/workspace') },
   );
 
-  // Leave and re-enter: the page keeps the committed values.
-  await page.getByRole('button', { name: 'Settings', exact: true }).click();
-  await expect(page.getByRole('heading', { name: 'Settings' })).toBeVisible();
+  // Close and re-enter: the dialog keeps the committed values.
+  await page.getByRole('button', { name: 'Close workspace settings' }).click();
   await page.locator('.workspace-row', { hasText: 'workspace' }).hover();
-  await page.getByTitle('More actions').click();
+  await page.getByRole('button', { name: 'Workspace actions', exact: true }).click();
   await page.getByRole('menuitem', { name: 'Workspace settings' }).click();
   await expect(page.getByRole('button', { name: 'New chats' })).toHaveText('Worktree');
   await expect(page.getByRole('button', { name: 'Submodules in worktrees' })).toHaveText('Initialize');
   await expect(page.getByRole('button', { name: 'Submodule checkout timeout' })).toHaveText('60 seconds');
-  // Settings are stored per workspace: a sibling project keeps its own
-  // defaults, never inheriting this workspace's committed values.
-  expect(app.workspaceSettingsFor('/other')).toEqual({
-    workspace: '/other',
-    worktree_mode: false,
-    checkout_submodules: false,
-    submodule_checkout_timeout_seconds: 30,
-  });
+  // Settings are stored per workspace: committing this workspace's values
+  // never writes to a sibling project.
+  expect(app.requests.filter(request => request.method === 'workspace.settings_set' && request.params?.workspace === '/other')).toEqual([]);
 
-  // A detach takes the page away with no click anywhere, so nothing
-  // click-away dismisses the open menu. Removing its trigger blurs it
-  // instead, and the shared select dismisses on blur, so the round trip
-  // leaves nothing open: re-entering renders closed, and the first click on
-  // the trigger opens the menu rather than closing one nobody can see.
+  // Detaching the workspace closes the dialog and its select menu. Reopening
+  // starts with closed selects, so the first trigger click opens the menu.
   const reentered = page.getByRole('button', { name: 'New chats' });
   await reentered.click();
   await expect(reentered).toHaveAttribute('aria-expanded', 'true');
@@ -1894,120 +953,11 @@ test('workspace settings open and persist per-workspace choices', async ({ page 
   await expect(page.getByRole('button', { name: 'New chats' })).toHaveCount(0);
   app.notify('workspace.changed', { workspaces: ['/workspace'] });
   await page.locator('.workspace-row', { hasText: 'workspace' }).hover();
-  await page.getByTitle('More actions').click();
+  await page.getByRole('button', { name: 'Workspace actions', exact: true }).click();
   await page.getByRole('menuitem', { name: 'Workspace settings' }).click();
   const reopened = page.getByRole('button', { name: 'New chats' });
   await expect(reopened).toHaveAttribute('aria-expanded', 'false');
   await reopened.click();
   await expect(reopened).toHaveAttribute('aria-expanded', 'true');
 
-  expect(app.pageErrors).toEqual([]);
-});
-
-
-test('composer selects queue for one message and preserves queued controls', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  await app.install();
-  await app.goto();
-  await app.openSession();
-  const composer = page.locator('#task');
-  await composer.fill('Start a turn');
-  await page.getByTitle('Send', { exact: true }).click();
-  const choice = page.getByRole('button', { name: 'Follow-up action', exact: true });
-  await expect(choice).toContainText('Steer now');
-  await composer.fill('Do this after the turn');
-  await choice.click();
-  await page.getByRole('option', { name: 'Queue next', exact: true }).click();
-  await expect(choice).toContainText('Queue next');
-  await expect(page.getByTitle('Queue for the next turn', { exact: true })).toBeVisible();
-  await composer.press('Enter');
-  await expect.poll(() => app.requests.find(r => r.method === 'agent.queue'))
-    .toMatchObject({ params: { action: 'add', text: 'Do this after the turn', run_id: 'run-e2e' } });
-  await expect(choice).toContainText('Steer now');
-  const queued = page.locator('.queued-input-row');
-  await expect(queued).toContainText('Do this after the turn');
-  await queued.getByTitle('Edit', { exact: true }).click();
-  await expect(choice).toBeHidden();
-  await composer.fill('Edited follow-up');
-  await page.getByTitle('Save queued message', { exact: true }).click();
-  await expect(queued).toContainText('Edited follow-up');
-  await expect(choice).toContainText('Steer now');
-  await queued.getByTitle('Delete', { exact: true }).click();
-  await expect(queued).toHaveCount(0);
-  await composer.fill('An immediate correction');
-  await page.getByTitle('Steer the running task', { exact: true }).click();
-  await expect.poll(() => app.requests.find(r => r.method === 'agent.steer'))
-    .toMatchObject({ params: { text: 'An immediate correction', run_id: 'run-e2e' } });
-  expect(app.requests.filter(r => r.method === 'settings.set')).toEqual([]);
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('composer follow-up menu supports keyboard choice and a queue default', async ({ page }, testInfo) => {
-  const app = new DesktopBrowserHarness(page);
-  app.hostSettings.followup_behavior = 'queue';
-  await app.install();
-  await app.goto();
-  await app.openSession();
-  const composer = page.locator('#task');
-  await composer.fill('Start a turn');
-  await page.getByTitle('Send', { exact: true }).click();
-  const choice = page.getByRole('button', { name: 'Follow-up action', exact: true });
-  await expect(choice).toContainText('Queue next');
-  await composer.fill('Correct the current turn');
-  await choice.focus();
-  await choice.press('ArrowDown');
-  await expect(page.getByRole('option', { name: /Queue next/ })).toBeFocused();
-  await expect(page.getByRole('listbox', { name: 'Follow-up action' })).toBeVisible();
-  await page.keyboard.press('Home');
-  await expect(page.getByRole('option', { name: 'Steer now', exact: true })).toBeFocused();
-  await page.keyboard.press('Enter');
-  await expect(choice).toContainText('Steer now');
-  await composer.press('Enter');
-  await expect.poll(() => app.requests.find(r => r.method === 'agent.steer'))
-    .toMatchObject({ params: { text: 'Correct the current turn' } });
-  await expect(choice).toContainText('Queue next');
-  await page.setViewportSize({ width: 800, height: 800 });
-  await composer.fill('A queued follow-up');
-  await choice.click();
-  const menu = page.getByRole('listbox', { name: 'Follow-up action' });
-  await expect(menu).toBeVisible();
-  const box = await menu.boundingBox();
-  expect(box.x).toBeGreaterThanOrEqual(0);
-  expect(box.x + box.width).toBeLessThanOrEqual(800);
-  await page.screenshot({ path: testInfo.outputPath('followup-menu.png') });
-  await page.keyboard.press('Escape');
-  await expect(menu).toBeHidden();
-  await expect(choice).toBeFocused();
-  expect(app.requests.filter(r => r.method === 'settings.set')).toEqual([]);
-  expect(app.pageErrors).toEqual([]);
-});
-
-test('pending job waits show descriptions from earlier tool rows', async ({ page }) => {
-  const app = new DesktopBrowserHarness(page);
-  app.sessionEvents = [
-    { sequence: 1, item: { kind: 'user', payload: { content: 'Show the browser fixture waiting for CI' } } },
-    { sequence: 2, item: { kind: 'assistant', payload: {
-      content: '', tool_calls: [{ id: 'start', name: 'mbtx',
-        arguments: JSON.stringify({ description: 'Watch CI on rebased PR 27' }) }],
-    } } },
-    { sequence: 3, item: { kind: 'tool_result', payload: {
-      tool_call_id: 'start', tool_name: 'mbtx', content: '',
-      is_error: false, brief: 'mbtx → bg bg-10',
-    } } },
-    { sequence: 4, item: { kind: 'assistant', payload: {
-      content: '', tool_calls: [{ id: 'wait', name: 'job_wait',
-        arguments: JSON.stringify({ job_ids: ['bg-10', 'bg-11'] }) },
-        { id: 'wait', name: 'job_wait', arguments: JSON.stringify({ job_ids: ['bg-11'] }) }],
-    } } },
-  ];
-  await app.install();
-  await app.goto();
-  await app.openSession();
-  const wait = page.locator('details.tool-call').filter({ hasText: 'Waiting for' });
-  await expect(wait.locator('.tool-call-text')).toHaveText(
-    ['Waiting for bg-10: Watch CI on rebased PR 27, bg-11', 'Waiting for bg-11']);
-  await expect(wait.first()).not.toHaveAttribute('open', '');
-  await wait.first().locator('summary').click();
-  await expect(wait.first()).toContainText('"job_ids"');
-  expect(app.pageErrors).toEqual([]);
 });

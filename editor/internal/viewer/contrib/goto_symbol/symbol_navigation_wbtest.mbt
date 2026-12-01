@@ -1,7 +1,7 @@
 ///|
 priv struct SymbolNavigationTestDefinitionProvider {
   locations : Array[@language.Location]
-  calls : Ref[Int]
+  calls : Ref[Int32]
   tokens : Array[@language.CancellationToken]
   started : @async.Semaphore?
   release : @async.Semaphore?
@@ -21,7 +21,7 @@ impl @language.DefinitionProvider for SymbolNavigationTestDefinitionProvider wit
     None => ()
   }
   match self.release {
-    Some(release) => release.acquire() catch { _ => return [] }
+    Some(release) => release.acquire()
     None => ()
   }
   self.locations.copy()
@@ -30,7 +30,7 @@ impl @language.DefinitionProvider for SymbolNavigationTestDefinitionProvider wit
 ///|
 priv struct SymbolNavigationTestReferencesProvider {
   locations : Array[@language.Location]
-  calls : Ref[Int]
+  calls : Ref[Int32]
 }
 
 ///|
@@ -47,8 +47,8 @@ impl @language.ReferencesProvider for SymbolNavigationTestReferencesProvider wit
 ///|
 priv struct SymbolNavigationTestHost {
   model : @model.TextModel
-  surface_generation : Ref[Int]
-  prepare_calls : Ref[Int]
+  surface_generation : Ref[Int32]
+  prepare_calls : Ref[Int32]
   opened : Array[@language.Location]
   open_modes : Array[@navigation_api.OpenLocationMode]
   peek_modes : Array[@references.ReferencesPeekMode]
@@ -96,7 +96,7 @@ fn symbol_navigation_test_model() -> @model.TextModel {
 ///|
 fn symbol_navigation_test_anchor(
   model : @model.TextModel,
-  surface_generation : Int,
+  surface_generation : Int32,
 ) -> SymbolNavigationAnchor {
   SymbolNavigationAnchor::from_model(
     model,
@@ -109,7 +109,7 @@ fn symbol_navigation_test_anchor(
 ///|
 fn symbol_navigation_test_host(
   model : @model.TextModel,
-  surface_generation : Ref[Int],
+  surface_generation : Ref[Int32],
 ) -> SymbolNavigationTestHost {
   {
     model,
@@ -170,10 +170,12 @@ async test "shared DefinitionAction applies zero one and multi-result policy onc
   let host = symbol_navigation_test_host(model, surface_generation)
   let calls = Ref(0)
   let first : @language.Location = {
+    is_test: None,
     uri: @base_common.Uri::file("/first.mbt"),
     range: Range(3, 2, 3, 8),
   }
   let second : @language.Location = {
+    is_test: None,
     uri: @base_common.Uri::file("/second.mbt"),
     range: Range(9, 4, 9, 10),
   }
@@ -252,6 +254,7 @@ async test "forced Peek and ReferencesAction share policy but query only their p
   let definition_calls = Ref(0)
   let references_calls = Ref(0)
   let location : @language.Location = {
+    is_test: None,
     uri: model.uri,
     range: Range(1, 5, 1, 11),
   }
@@ -314,6 +317,7 @@ async test "cancellation model version and surface generation suppress stale res
   let calls = Ref(0)
   let tokens : Array[@language.CancellationToken] = []
   let target : @language.Location = {
+    is_test: None,
     uri: @base_common.Uri::file("/target.mbt"),
     range: Range(4, 2, 4, 8),
   }

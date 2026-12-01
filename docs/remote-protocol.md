@@ -36,24 +36,53 @@ Closing the Proton application cancels these owners together. A request may
 post work to them, but cancelling or reloading that request cannot orphan a
 socket, subprocess, or watcher.
 
+The host's notification hub publishes directly into each transport's bounded
+inbox. Registration supplies the destination and its notification mapping;
+the owner unregisters on exit, including cancellation. Desktop control,
+browser, filesystem, and terminal producers use the same window inbox, while
+remote responses and notifications share their connection's outbound queue.
+No notification-reader task races these sources or forwards hub events.
+
+Publication never waits for a client. A full inbox pauses that subscription
+and signals overflow once, while other subscriptions continue receiving.
+Desktop retains a 4,096-message inbox and queues one recovery marker after
+the accepted prefix. Consuming that marker resumes hub delivery before
+emitting `agent.connected`, so snapshot requests cannot race a paused
+subscription. A remote client's 64-frame outbound queue closes its socket on
+overflow, including when the writer is blocked in a send; reconnect starts a
+new subscription and resync. Paused subscriptions do not replay missed events.
+
 ## Transport
 
-All HTTP lives at the relay. Browser releases are versioned alongside Desktop
-releases; JSON/WS APIs live under `/v1`:
+All HTTP lives at the relay, which serves one current Browser bundle to every
+host. Public account, device, and share management APIs use `/v2`.
+The host control tunnel and the private local Dev console retain `/v1`:
 
 | Route | What |
 |---|---|
-| `GET /console/` | The server-selected Browser release |
-| `GET /console/releases/v<version>/index.html` | One published Browser bundle. `?device=<id>` is required and fixes the page/tab to that device; optional `?workspace=<path>` selects where its first conversation lands. Packaged Desktop links here with its installed version |
+| `GET /device/<device>/…`, `GET /cloud…` | Client page routes; each serves the current Browser document without redirecting the requested location. Packaged Desktop links a device to `/device/<device>/chat` |
+| `GET /assets/…` | The current Browser bundle's resources, at the same path as in the packaged Desktop host and local console |
+| `GET /console/` | Redirects to the current release's `/console/releases/v<version>/index.html`, preserving the query |
+| `GET /console/releases/v<version>/…` | One published release's own files, kept so links from older Desktop builds keep opening their release |
 | `GET /d/<device>/…` | Retired: `302` to `/console/?device=<device>` with the original query appended, so old deep links keep their device target |
 | `GET /healthz` | Relay liveness probe, `200 ok` |
-| `/v1/auth/*`, `/v1/devices…` | The relay's own auth and device APIs (see Authentication) |
+| `/v2/auth/account/*`, `/v2/auth/session`, `/v2/auth/login` | Account sign-in and browser session recovery (see Authentication) |
+| `/v2/auth/me`, `/v2/auth/logout`, `/v2/devices…` | Account and device APIs, including `POST /v2/devices` registration |
 
 Everything else — commands, queries, and host-pushed events — travels over
-`GET /v1/devices/<device>/ws`, upgraded from the same origin the bundle was
+`GET /v2/devices/<device>/ws`, upgraded from the same origin the bundle was
 served from and spliced through to the host. A browser page takes its one
-`<device>` from the required `?device=` query and verifies it against
-`GET /v1/devices`; other roster devices need their own page/tab. Frames are
+`<device>` from the page route (or the legacy `?device=` entry query) and verifies it against
+`GET /v2/devices`; other roster devices need their own page/tab. The host's
+first notification, `agent.connected`, carries its `protocol` revision. A page
+starts its automatic resync only once that revision matches its own; a host
+built for another revision (or one that predates the field) has its socket
+closed, and every page except Cloud shows it as unavailable. An explicit
+device refresh retries the handshake for online hosts. A rejected handshake
+does not start an automatic retry loop.
+Requests are not gated at the transport, so a manual read made in the moment
+before `agent.connected` arrives can still reach such a host. There is no
+compatibility layer for older hosts. Frames are
 JSON text, shaped as **JSON-RPC 2.0**:
 
 ```jsonc
@@ -71,8 +100,10 @@ JSON text, shaped as **JSON-RPC 2.0**:
 Request `id`s are client-assigned and client-scoped (a monotonic counter is
 fine). Responses may arrive out of order relative to other requests — the
 `id` is the correlation. Batch requests are not supported. A request frame
-larger than 1 MiB is closed with WebSocket code 1009; operation payloads carry
-prompts, paths, and settings, never transcript snapshots or file contents.
+larger than 128 MiB is closed with WebSocket code 1009. This accommodates four
+20 MiB Codex image attachments after base64 encoding plus the prompt and JSON
+envelope. The reader grows incrementally and stops at the first excess byte;
+small requests do not allocate the full image allowance.
 
 Remote delivery trims high-volume transcript objects whose canonical form is
 delivered by `session.event`. Every Desktop API run names a durable session, so
@@ -126,33 +157,69 @@ Auth terminates **at the relay**; the JSON-RPC wire above carries no
 credentials and is unchanged by it. Device ids are stable database ids,
 not secrets — the barrier is ownership:
 
-- **Browsers** sign in with GitHub OAuth at the relay (`/v1/auth/login` →
-  callback → `session` cookie, HttpOnly/SameSite=Lax, 7-day sliding).
-  The data WebSocket upgrade on `/v1/devices/<device>/ws` requires a
-  session whose user **owns** that device; anything else is 401/404.
-- **Hosts** register over the control WebSocket with an `odt_` **device
-  token** issued by the relay at sign-in time. The relay stores only a
-  keyed hash; revoking a device invalidates the token and disconnects any
-  live tunnel.
-- **Desktop sign-in** is loopback OAuth with PKCE (RFC 8252 shape): the
-  host starts a one-shot listener on `127.0.0.1:<random>`, opens the
-  system browser at `<server>/v1/auth/desktop/start?state&code_challenge&
-  port&name`, the signed-in user clicks **Allow** once, the browser
-  bounces a one-time code to the listener, and the host swaps it (plus
-  its PKCE verifier; the challenge is standard S256 — the unpadded
-  base64url of `sha256(verifier)`, RFC 7636) at
-  `POST /v1/auth/desktop/exchange` for `{device_token, device, user}` —
-  the exchange **is** device registration. The host persists the token
-  (`auth.json` in its runtime dir, 0600). Development overrides:
-  `OPENSEEK_DEVICE_TOKEN` + `OPENSEEK_RELAY_URL` pin the connector config
-  directly (bypassing sign-in), and `OPENSEEK_SERVER_URL` points the
-  sign-in flow at an ad-hoc server regardless of the settings' selection.
+- **Accounts** use one `ts_` session for Cloud, shares, and account-level
+  device operations, issued by `https://moonbit365.com`.
+  `GET /v2/auth/me` and `POST /v2/auth/logout` select an explicit Bearer
+  before cookies; an invalid Bearer never falls back to a cookie. Existing
+  v1 endpoints retain their legacy contract for older clients. The configured
+  GitHub callback stays at `/v1/auth/callback`; it is not a client management
+  API. Explicit sign-in always allows GitHub account selection. Restoring an
+  existing credential does not open a browser. Network and service failures
+  preserve the credential; an authenticated request's 401 retires it.
+- **Desktop sign-in** uses a one-shot `127.0.0.1:<port>` listener and S256
+  PKCE. `GET /v2/auth/account/start?state&code_challenge&code_challenge_method=S256&port`
+  returns an independent `ac_` code to `/cb?code&state`.
+  `POST /v2/auth/account/exchange` with `{code,code_verifier}` returns
+  `{token,user:{user_id,login,avatar_url}}`. It does not register a device.
+  The host saves version-2 `auth.json` atomically with mode 0600. A packaged
+  Dev build deliberately does not persist auth because it shares the runtime
+  directory with the shipped app. Old device-only files and independent
+  Cloud credentials require explicit sign-in instead of being merged.
+- **Browsers** log in through `/v2/auth/login?prompt=select_account&return_to=…`.
+  Same-origin `POST /v2/auth/session` obtains the existing browser account
+  credential for Bearer requests; it does not mint a separate Cloud token.
+  The frontend restores that credential from browser storage.
+  Each connection or reconnection requests a fresh ticket with
+  `POST /v2/devices/<device>/connect-ticket` and the current account Bearer.
+  The result `{ticket,expires_in:60}` authorizes exactly one
+  `/v2/devices/<device>/ws?ticket=<encoded ticket>` upgrade. Explicit ticket
+  failure never falls back to cookie identity; long-lived tokens never enter
+  the WebSocket URL. Retired subscriptions discard late ticket responses.
+- **Remote access** is independently enabled with account-authenticated
+  `POST /v2/devices` (`{name,hostname?}`), returning
+  `{device_token,device:{id,name}}`. Only the `odt_` device token registers
+  the host control tunnel. Disabling remote access revokes that device and
+  preserves the account (`DELETE /v2/devices/<id>`). Device lists use
+  `GET /v2/devices`. Desktop logout also retires its account session;
+  browser logout never disables the computer it was viewing.
+  `OPENSEEK_DEVICE_TOKEN` plus `OPENSEEK_RELAY_URL` retain their explicit
+  debug override: this connection is environment-managed, has no ordinary
+  switch, and survives account logout. It never authenticates Cloud or shares.
+- **Development console** (`.dev` builds only): the host also serves its
+  own frontend bundle on `http://127.0.0.1:27183/` (an ephemeral port when
+  that one is taken) and answers
+  the console's account routes for itself — `/v1/auth/me`, a `/v1/devices`
+  roster naming this host as device `host`, and `/v1/devices/host/ws`
+  carrying the protocol above. The entry URL (Settings → Remote access →
+  Local console) is `/?device=host&token=<per-launch token>`; the document
+  response to it sets an HttpOnly `SameSite=Strict` session cookie named
+  after the port (browsers key cookies by host, so two development hosts
+  must not share one), and the URL stays complete rather than redirecting
+  the token away, so it can be reloaded or pasted into another browser
+  while the launch lasts. The session is the launch, not an account: the
+  gate's `GET /v1/auth/login` returns the page to the console and
+  `POST /v1/auth/logout` returns it to the gate, and neither moves the
+  token or the cookie. Every account route and the socket require that
+  cookie and, when a browser sends one, an `Origin` equal to the console's
+  own. Loopback cookies reach every port on the host, which is inherent to
+  local tools and not defended against. The window never uses this origin,
+  and a release build never opens the port.
 
 The relay's server implementation and HTTP surface (OAuth routes, the devices
-API, and schema) live in the openseek-api repository; its
-`docs/relay-auth-design.md` specifies that account layer. This repository keeps
-only the desktop-side connection code in `desktop/internal/remote` and the four
-control-frame definitions in `desktop/tunnel`.
+API, and schema) live in the openseek-api repository, which also documents
+that account layer. This repository keeps
+only the desktop-side connection code in `desktop/backend/remote` and the four
+control-frame definitions in `desktop/backend/tunnel`.
 
 ## Errors
 
@@ -161,12 +228,13 @@ control-frame definitions in `desktop/tunnel`.
 | `-32700` | unparsable frame | — |
 | `-32600` | not a valid JSON-RPC request | — |
 | `-32601` | unknown method | 404 unknown op |
-| `-32602` | params failed to decode | 400 `PayloadError` |
-| `-32000` | engine error (`EngineError` — busy conversation, spawn failure, …) | 409 |
-| `-32001` | host error (`HostError` — bad path, LSP failure, …) | 409 |
-| `-32603` | internal error | 500 |
+| `-32602` | params failed to decode, or a `PayloadError` | 400 `PayloadError` |
+| `-32000` | the method ran and failed (a busy conversation, a refused path, a git refusal, an unexpected failure, …) | 409 / 500 |
 
-`error.message` is the user-facing text. `error.data` is unused for now.
+`error.message` is the user-facing text: the failing error's own message.
+Clients show it and do not branch on the code, so failures of every kind
+share `-32000`; an error type a method raises needs only a message written
+for the person reading it. `error.data` is unused for now.
 
 ## Connection lifecycle: reconnect = resync
 
@@ -182,10 +250,10 @@ moment it exists; whatever a client missed while disconnected it recovers by
 re-reading state:
 
 1. Connect the WebSocket. The host sends `agent.connected` as the connection's
-   first notification — `{stage}`, where `stage` is `"accepted"` (the
-   transport took this client; the engine pump may still be between
-   generations) or `"serving"` (the pump entered a serving generation and
-   accepts runs). Both mean the same thing to a client: re-read your state.
+   first notification — `{protocol}`, its `HostProtocolRevision` — and again
+   when its engine pump enters a serving generation. Each means the same thing
+   to a client whose revision matches: re-read your state. Any other field is
+   ignored, so every host's `agent.connected` decodes.
    Every conversation belongs to a registered workspace, so a broadcast store
    root names its own project (`<project>/.openseek`) and needs no anchor
    value here. The host then starts forwarding the remote delivery stream.
@@ -261,7 +329,10 @@ On `agent.start` the host echoes it unchanged in the corresponding
 `agent.started`; on `agent.steer` it is echoed in that submission's eventual
 `steer_applied` or `steer_dropped` event. This identifies the exact live
 submission that owns the returned run or receipt, even when two steers have
-identical text. The `agent.started` echo establishes run ownership but not
+identical text. The host passes the steer ID through the engine command and
+runtime queue; an applied steer records it on its durable `User` item. Receipt
+routing uses that ID only, never message text. Untagged receipts cannot settle
+a tagged pending steer. The `agent.started` echo establishes run ownership but not
 durability—it is emitted before the host writes the prompt. An `agent.start`
 result of `accepted` proves the complete stdin command was written, not that
 the User item reached the store; the durable proof is the `session.event`
@@ -273,11 +344,10 @@ This is lifecycle correlation only; durable transcript items still come from
 
 | method | params | result |
 |---|---|---|
-| `agent.start` | `{task, session, submission_id?, model?, thinking?, max_steps?, workspace?}` — `session` is a required non-blank durable conversation id. `thinking`, when present, is `no`, `high`, or `max`. No credentials or store path are accepted: the host resolves settings and durable placement; `workspace` is honored only when registered. A session bound to one of the workspace's worktrees (`worktree.create` binds at creation) runs in that checkout — the start never names or mutates worktrees | `{run_id, status, …}` — `accepted` after the complete prompt command is written; a post-`started` write failure returns `failed`, while pre-`started` failures use the error response. Every reply that returns names the run it opened; the host does not deduplicate a resent `submission_id` |
+| `agent.start` | `{task, session, submission_id?, model?, thinking?, approval?, max_steps?, workspace?}` — `session` is a required non-blank durable conversation id. `thinking`, when present, is `no`, `high`, or `max`; `approval`, when present, is `ask`, `review`, or `yolo`. No credentials or store path are accepted: the host resolves settings and durable placement; `workspace` is honored only when registered. A session bound to one of the workspace's worktrees (`worktree.create` binds at creation) runs in that checkout — the start never names or mutates worktrees | `{run_id, status, …}` — `accepted` after the complete prompt command is written; a post-`started` write failure returns `failed`, while pre-`started` failures use the error response. Every reply that returns names the run it opened; the host does not deduplicate a resent `submission_id` |
 | `agent.cancel` | `{run_id?}` (absent = the latest run) | `{run_id?}` — the run the cancellation reached, absent when no turn was open. Absence is an answer, not a failure: a Stop racing a turn that just ended wanted the run over, and it is. The call fails only when the cancellation could not be delivered, which means the turn is still running and nobody asked it to stop. Delivery is not the end of the turn — the run ends through its own `agent.finished` |
 | `agent.steer` | `{text, run_id?, submission_id?}` | steer outcome |
-| `agent.compact` | `{session, model?, thinking?, max_steps?, workspace?}` — `agent.start` minus `task`: a conversation resumed after a restart has no live process, and compacting spawns one with these settings | compaction outcome |
-| `agent.goal` | `{session, text?, auto?, model?, thinking?, max_steps?, workspace?}` — sets the session's standing goal to `text`, or clears it when `text` is absent; the engine settings match `agent.compact`'s, and a blank `session` is refused before engine lookup. `auto` arms the engine's autonomous continuation and is **currently rejected**: serve announces the turns it starts with `goal_continue`, which this host does not yet fold into a run's lifecycle, so an autonomous turn would leave the engine looking idle to `agent.start` | `{delivered}` — delivery, not durability: the command reached a live engine's stdin. The goal itself is confirmed by the `[goal]` / `[goal cleared]` runtime-notice arriving as a `session.event` commit, which is also what clients should render from; the engine's `goal_updated` stream event duplicates it |
+| `agent.command` | `{session, command, run_id?, model?, thinking?, approval?, max_steps?, workspace?}` — `command` uses native OpenSeek JSON. Settings restore an idle session when needed. Run-bound commands require an exact run ID belonging to this session; autonomous goal continuation remains unsupported | `{accepted}` acknowledges host admission only. Native events and durable session records confirm the command result; acceptance does not finish a turn or confirm persistence |
 | `agent.runs` | `{known?: [{session, run_id?, submission_id?}]}` — each selector must carry a run or submission id; `{}` remains valid | `{runs: […], settled: […]}` — every in-flight run's `agent.started` params plus selector-matched `{run_id, session, submission_id?, status, exit_code?}` lifecycle settlements. Every settlement a selector names is replayed, whatever its status: how much the run committed is a question the transcript read answers. Active and settled state are captured atomically |
 
 All three engine-spawning requests use the same `thinking` setting. A present
@@ -286,12 +356,18 @@ that environment value and then the `max` default. The setting is part of the
 host's process identity, so changing it replaces an idle process rather than
 silently continuing with the previous reasoning mode.
 
+`approval` works the same way and becomes the engine's `--approval`: `ask`
+sends each permission question to the client as `approval_requested`, and
+`review` lets a reviewer subagent decide first, so only the questions it
+cannot settle reach the client. An absent value is `ask`, which is what every
+host did before the field existed; an older host ignores it.
+
 Notifications:
 
 | method | params |
 |---|---|
 | `agent.started` | `{run_id, submission_id?, session, engine, model, max_steps, session_root?}` — `session_root` is a host-derived durable-store fact, never a client-selected path; the prompt bubble comes from its own `session.event` commit |
-| `agent.event` | `{run_id?, session, event: {…}}` — the engine's event object (`assistant_delta`, `stream_retry`, `tool_result`, `agent_finished`, …); for a correlated steer receipt the host adds its optional `submission_id`. `stream_retry` carries `{attempt, max_attempts, reason}`: it clears only the failed attempt's transient deltas and announces the retry the engine is waiting to make. `run_id` is absent for events emitted before any run of the engine process's lifetime (a compaction on a freshly spawned engine), which route by `session` |
+| `agent.event` | `{run_id?, session, event: {…}}` — the engine's event object (`assistant_delta`, `stream_retry`, `tool_result`, `agent_finished`, …); steer receipts carry the engine-echoed optional `submission_id`. `stream_retry` carries `{attempt, max_attempts, reason}`: it clears only the failed attempt's transient deltas and announces the retry the engine is waiting to make. `run_id` is absent for events emitted before any run of the engine process's lifetime (a compaction on a freshly spawned engine), which route by `session` |
 | `agent.error` | `{message, run_id?, exit_code?, diagnostics?}` |
 | `agent.finished` | `{run_id, status, answer?, exit_code?}` — the run's outcome, published when the engine's stdout event that ends the turn arrives, or at the engine's death for a turn whose event never came (`failed`). The durable record renders the conversation and never settles a run: the two travel independently, so a client may see this before, after, or without the matching `session.event` commit |
 
@@ -300,20 +376,57 @@ Notifications:
 | method | params | result |
 |---|---|---|
 | `session.list` | `{}` | the session index |
+| `session.search` | `{query, include_archived, generation?, limit?}` | `{hits: [{session, workspace, title, archived, updated_at_ms?, title_matched, excerpt?: {text, role, match_start, match_end}}], errors: [string], has_more, generation, cancelled, body_error?: {code, message}}` — literal title and persisted user/assistant message-body search across registered project workspaces on this host (excluding retired standalone chat storage). Trims query whitespace, ignores case, and excludes session IDs, headers, tool calls/results, hidden reasoning, runtime notices, summaries, and terminal metadata. Body search runs the host's pinned `cli/rg` runner through `moonx` with a JSON-escape-aware pattern and verifies decoded visible message text, returning the first verified excerpt per conversation and deduplicating conversations whose title and body both match. Empty queries return no hits. Includes archived records only when requested, orders newest first, bounds results by `limit` (up to 100), cancels older generations on the same connection, reports store failures in `errors`, and reports `cli/rg`/toolchain failures in `body_error` alongside any title hits. |
+| `session.cancel_search` | `{generation}` | `{}` — cancels any active `session.search` on this connection up to `generation` |
 | `session.load` | `{session, workspace?}` — a non-blank workspace must still be registered; omitted/blank locates the session across registered stores, then the global store | `{session: <the durable session JSON>, watermark?}` — current hosts include `watermark`, the highest event `sequence` the snapshot contains (0 for an empty record); older hosts may omit it, in which case clients derive it from the stored events' own sequences. |
 | `session.load_archived` | `{session, workspace?}` — the same store selection rules as `session.load`, but reads only from that store's archived twin | `{session: <the durable session JSON>, watermark?}` without restoring or otherwise changing the archived record |
 | `session.list_archived` | `{}` | the archived index |
+| `session.artifacts_list` | `{session}` | `{artifacts: [{type, url}]}` — the saved PR and remote branch associations for the live OpenSeek session; no metadata lookup. An absent sidecar or a session with no live durable record returns an empty list; read/parse failures are errors |
+| `session.artifacts_remove` | `{session, artifact: {type, url}}` | `{artifacts: [{type, url}]}` — removes this exact type and URL from the latest saved list and returns the remainder. Requires a live durable record; does not close the PR, delete the branch, or change the checkout |
 | `session.rename` | `{session, workspace, title}` — all fields are required; `workspace` must name the registered store that owns the live record, and `title` must be non-blank | `{}` — atomically writes display metadata beside the append-only transcript, so a running conversation can be renamed without rewriting its history |
-| `session.archive` | `{session, force?}` | success returns the archived session index (the legacy `{groups}` shape) and moves the conversation plus every sibling `<session>-sr-N` descendant transcript as one family. A dirty checkout returns `{kind:"needs_force", worktree, dirty_paths, dirty_path_count}` without changing durable state; `dirty_paths` previews up to 8 paths and `dirty_path_count` counts all status rows. Clients show a discard-confirmation dialog and retry with `force` only after explicit confirmation. On success the conversation's checkout goes with it, but its name/branch/session placement remains registered (the branch survives; a `worktree.changed` broadcast reports `present: false`). "Dirty" means tracked modifications or non-ignored untracked files; ignored files count as disposable and are removed with the checkout, matching `git worktree remove`'s own semantics |
+| `session.edit` | `{session, workspace, through?, model, source_title, source_sequence, task, images, attachment_paths, thinking?, approval?, max_steps?}` | `{session, title}` — edits in a fork/new conversation, submits the message, then deletes the unchanged source after the message is saved |
+| `session.fork` | `{session, workspace, through, model, source_title, side_chat?}` — `workspace` must name the registered store that owns the live record; `through` is the `sequence` of the turn-ending event to copy up to; `model` is the model the fork's system prompt is written for; `source_title` is the title the client shows for the original; `side_chat: true` makes the fork a side chat of `session` | `{session, title}` — the new conversation's id, minted by the host, and its title. A side chat is named `<session>-sc-<token>`, `<token>` being 8 random lowercase hex digits, shares the source's checkout, and belongs to the source's family: it is archived, restored, and deleted with it, and clients show it beside the source rather than as a conversation of its own. A side chat cannot open side chats of its own, and is refused once the source has been archived or deleted — also by another host attached to the same project, which takes the store's archive lock for the whole fork. Runs the engine's `sessions fork`, which copies the conversation's own record up to `through` and gives the fork the system prompt a new conversation started in that directory would get. A fork of a workspace-root conversation works in the workspace root. A fork of a worktree conversation gets a worktree of its own (a `worktree.changed` broadcast lists the new row, whose `sessions` is the fork alone): a detached checkout at the original checkout's HEAD, with the original's `base`. The original's uncommitted changes are not carried. The engine's `[session forked]` notice, which follows the copied history, tells the fork's model that its files were not copied; for a fork in a new worktree the host adds (through `sessions fork --notice`) how that checkout was made and up to 20 paths the original had uncommitted. A fork whose record was written is a fork that was made: the reply reports it even when the engine failed afterwards, and a request cancelled after that point still leaves the fork with its worktree, titled, and announced by `session.changed`. Subagent descendant transcripts, job logs, and scratch files are not copied. Refused for a `through` that is not the end of a turn, a subagent transcript, a worktree conversation whose checkout is gone, and a conversation that is archived or moving |
+| `session.archive` | `{session, force?}` | success returns the archived session index (the legacy `{groups}` shape) and moves the conversation plus every sibling `<session>-sr-N` descendant transcript and `<session>-sc-<token>` side chat as one family. If another host attached to the project opened a side chat of the conversation after this archive found the family, the archive is refused with a message asking to try again, and nothing moves. A dirty checkout returns `{kind:"needs_force", worktree, dirty_paths, dirty_path_count}` without changing durable state; `dirty_paths` previews up to 8 paths and `dirty_path_count` counts all status rows. Clients show a discard-confirmation dialog and retry with `force` only after explicit confirmation. On success the conversation's checkout goes with it, but its name/branch/session placement remains registered (the branch survives; a `worktree.changed` broadcast reports `present: false`). A checkout another bound conversation still works in is left untouched — no dirty check, no broadcast — and goes with the last conversation holding it; the archived conversation keeps its placement there. "Dirty" means tracked modifications or non-ignored untracked files; ignored files count as disposable and are removed with the checkout, matching `git worktree remove`'s own semantics |
 | `session.unarchive` | `{session}` | outcome — restores the conversation and every archived subagent descendant record together. A retained worktree placement whose checkout was removed returns as missing, so clients offer Repair before any agent, terminal, or file operation can continue |
-| `session.delete_archived` | `{session, workspace}` | permanently deletes the archived conversation record from the exact host-listed project store and every archived subagent descendant record in that store, then returns the archived index. Its retained worktree placement is removed and broadcast, but project files and the Git branch remain. The operation refuses unknown stores, live records, and running/compacting family members |
+| `session.delete_check` | `{session, workspace}` | `{checkout?}` — read-only: what `session.delete` would remove besides the conversation's records. `checkout` is `{worktree, dirty_paths, dirty_path_count}` when the conversation is the last holder of a worktree whose checkout is on disk in that project, and absent otherwise; `dirty_paths` previews the checkout's uncommitted and untracked paths and is empty for a clean one, whose ignored files are removed all the same. A client asks before it shows its confirmation, so the dialog states what the host will do |
+| `session.delete` | `{session, workspace, worktree?, force?}` | permanently deletes the live conversation record from the exact host-listed project store, with every live subagent descendant and side chat record in that store (refused with a message asking to try again if another host opened a side chat of it after the delete found the family), without a stop in the archive (a descendant archived on its own earlier stays archived as its own row). Success returns `{kind:"deleted"}` and carries no index: each removed identity is announced as `session.changed` with `change:"deleted"`. The conversation's checkout in that project is removed only when no other live conversation holds it; its own worktree placement is dropped and broadcast; project files and committed work remain. The request agrees to exactly what the caller's confirmation showed: `worktree` names the checkout it said would be removed, and `force:true` agrees to discard that checkout's uncommitted changes. If more would go — a checkout the request did not name, or changes it did not agree to discard — nothing changes and the reply is `{kind:"unconfirmed", checkout}` for the caller to confirm again. The operation refuses unknown stores and running/compacting family members |
+| `session.delete_archived` | `{session, workspace}` | permanently deletes the archived conversation record from the exact host-listed project store and every archived subagent descendant record in that store, then returns the archived index. Its retained worktree placement is removed and broadcast — the registry row itself only with its last bound conversation — but project files and the Git branch remain. The operation refuses unknown stores, live records, and running/compacting family members |
+
+- `session.edit` uses the existing completed-answer fork when `through` is present, except that the edit is bound to the source's worktree instead of getting one of its own: it replaces the source, and takes over the checkout once the source is deleted. Editing the first message creates a new identity in the source checkout. Its title makes the identity discoverable before the first send, with no reservation marker or changes to the session log format. The host stages attachments and submits the revised prompt through the normal start path, then waits for that prompt's durable User receipt before deleting the source. The existing deletion claim excludes this host’s source activity, and the source record lock prevents another host from appending between sequence validation and the record move. Deletion reuses `session.delete`, including its existing family behavior, busy checks, follower drain, and checkout protection. Errors propagate normally; there is no automatic resubmission, idempotency cache, or cleanup retry protocol. The frontend disables editing while work is running and keeps the original transcript visible until the request completes. Ordinary `session.fork` remains unchanged and preserves its source.
+
 
 Notifications:
 
 | method | params |
 |---|---|
 | `session.event` | `{session, sequence, session_root, event: {sequence, ts, item}}` — one durably **committed** store event, `event` verbatim as `session.load` carries it in `events`. `session_root` is the durable store root the commit was read from: session ids are not globally unique across stores, so the durable identity is `(session_root, session)` and a client must never merge same-id records from different stores; see *The durable transcript* below |
-| `session.changed` | `{change: "archived" \| "unarchived" \| "deleted" \| "renamed", session, workspace}` — broadcast to every client (the requester included) when a record moves between stores, is permanently deleted, or changes display title; `workspace` is the owning project path, so same-ID records in other project stores remain untouched. A family operation emits one fact for the parent and each descendant subagent record. Recipients apply each store-qualified fact immediately, keep placement facts authoritative over already-in-flight unversioned list replies, and re-read both lists. A new connection starts a fresh list round. |
+| `session.artifacts_changed` | `{session}` — broadcast to connected clients of the writing host after an artifact attachment or removal is saved. Re-read `session.artifacts_list`; this notification carries neither the new list nor PR metadata |
+| `session.changed` | `{change: "archived" \| "unarchived" \| "deleted" \| "renamed" \| "created", session, workspace}` — broadcast to every client (the requester included) when a record moves between stores, is permanently deleted, changes display title, or is created by `session.fork` (`session` is then the new fork); `workspace` is the owning project path, so same-ID records in other project stores remain untouched. A family operation emits one fact for the parent and each descendant subagent record. Recipients apply each store-qualified fact immediately, keep placement facts authoritative over already-in-flight unversioned list replies, and re-read both lists. A new connection starts a fresh list round. |
+
+#### Session artifacts
+
+The `session.artifacts_*` commands above serve authenticated Desktop frontends.
+The agent-facing [host MCP tools](../desktop/backend/mcp/README.md#session-artifacts)
+are `artifacts_list({})` and `artifacts_attach({type, url})`; their session
+identity comes from the bearer grant, never from tool arguments. MCP exposes
+only listing and attachment. Frontends can list and remove artifacts. Each
+attach or UI removal edits the latest saved list under a shared lock, so
+concurrent callers preserve unrelated additions. Neither interface exposes
+whole-list replacement.
+
+Entries in `artifacts.json` beside the transcript contain a required `type`
+(`pull_request` or `branch`) and `url`, under an `artifacts` array. Saving
+normalizes surrounding whitespace and trailing slashes, preserves insertion
+order, and deduplicates by `(type, normalized URL)`. The host validates basic
+HTTPS syntax without remote lookup or checkout changes. Invalid arguments
+leave the list unchanged. Archive/restore moves the sidecar with the session;
+writes share the archive lock and revalidate the live record before committing.
+
+Clients can re-read `session.artifacts_list` after `session.artifacts_changed`.
+The notification carries no metadata; a client that wants an attached pull
+request's title and state asks `github.pull_request_summary` for its URL. Removing an
+artifact changes only the association: it does not close a PR, delete a
+branch, or change a checkout.
 
 #### The durable transcript: snapshots + commits
 
@@ -405,19 +518,23 @@ still signs out a session whose issuer no longer matches the origin.
 
 | method | params | result |
 |---|---|---|
+| `app.info` | `{}` | `{version, console_url?}` — the installed package version and a development build's loopback console URL |
 | `settings.get` | `{}` | the status shape below |
-| `settings.set` | `{provider?, custom_api_url?, deepseek_api_key?, glm_api_key?, custom_api_key?, legacy_migration?}` — absent fields stay unchanged; a present string field is trimmed and, when empty, **clears** the stored value; an unknown `provider` is refused. `legacy_migration:true` is reserved for the bundled desktop's one-time import: once any settings write has claimed the durable store, a replay is acknowledged without changing it. | the status shape below, post-write |
+| `settings.set` | `{provider?, providers?: {[name]: {api_url?, api_key?}}}` — absent or null fields stay unchanged; provider entries merge independently; a present string field is trimmed and, when empty, **clears** the stored value; an unknown `provider` is refused. | the status shape below, post-write |
+| `mcp.status` | `{session}` | what that conversation's engine holds of its MCP servers: `{engine:"stopped"}` when it has no engine running, `{engine:"connecting"}` when its engine is running and has not reported yet, else `{engine:"running", status}`. `status` is the engine's latest `mcp_status` event on the serve protocol, kept by the host and returned unchanged: `{configs, servers}`, each config `{path, state:"loaded"}` or `{path, state:"failed", error}` in the order the engine was given them, each server `{name, transport:"stdio"\|"http", target, state, …}` with `state:"connected"` or `"lost"` plus `tools:[{name, description}]`, `"connecting"`, `"no_tools"`, `"failed"` plus `error`, or `"skipped"`; no configuration at all is `{configs:[], servers:[]}`. The request reads what the host kept: it starts nothing and does not ask the engine. An engine reports as soon as it starts, with its servers `connecting`, and again on every change — a server finishing connecting, or a connected server exiting. Each report also reaches connected clients as an `agent.event` carrying `mcp_status`, which is transient like every notification — a client that shows this state re-reads `mcp.status` when one arrives, and on reconnect. An engine that exits sends nothing more, so a client re-reading later gets `stopped` |
 
 The status shape, also the params of every `settings.changed` notification:
 
 ```jsonc
 {
   "revision": 7,                    // host-process monotonic revision
-  "provider": "deepseek" | "glm" | "custom",
-  "custom_api_url": "https://…",   // absent when unset
-  "has_deepseek_key": false,       // presence only — the key text never leaves the host
-  "has_glm_key": false,
-  "has_custom_key": false
+  "provider": "deepseek" | "glm" | "openrouter" | "custom",
+  "providers": {
+    "deepseek": { "has_api_key": false },
+    "glm": { "has_api_key": false },
+    "openrouter": { "has_api_key": false },
+    "custom": { "api_url": "https://…", "has_api_key": false }
+  } // api_url is absent when unset; key text never leaves the host
 }
 ```
 
@@ -465,16 +582,16 @@ client retains the hint and therefore gets the intended rejection.
 
 Worktrees of a registered workspace: isolated checkouts at
 `<workspace>/.worktrees/<name>` on a fresh branch
-`openseek/<name>` — a conversation's execution environment, bound 1:1: one
-worktree belongs to exactly one conversation (and a conversation runs in at
-most one worktree), while its durable history stays in the workspace's own
-store.
+`openseek/<name>` — a conversation's execution environment. A worktree is
+created for one conversation and a conversation runs in at most one worktree;
+further conversations can be bound to the same worktree and then work in the
+same checkout. Durable history stays in the workspace's own store.
 
 | method | params | result |
 |---|---|---|
-| `worktree.list` | `{workspace}` | `{worktrees: [{name, branch, base, session?, path, present}]}` — read-only; `session` is the bound conversation, recorded at creation; a checkout deleted outside the app reports `present: false` |
+| `worktree.list` | `{workspace}` | `{worktrees: [{name, branch?, base, sessions, codex_thread?, path, present}]}` — read-only; `sessions` lists every bound OpenSeek conversation (always present, empty for a worktree owned by a Codex thread, which names `codex_thread` instead); a checkout deleted outside the app reports `present: false` |
 | `worktree.create` | `{workspace, session}` | `{name, worktrees: […]}` — creation IS the binding: the worktree belongs to `session` from birth, and the session doubles as the idempotency key, so retrying a lost reply returns the existing binding instead of a second checkout. The session must be genuinely NEW — durable history in any store, a binding in any workspace's registry, or an in-flight first turn all refuse. The workspace must be the repository's toplevel — a repository-subdirectory workspace refuses worktrees. The host generates the name (`wt-N`, the smallest free across the registry, the `.worktrees` directory, and `openseek/*` branches); clients never name worktrees. Serialized with workspace detachment |
-| `worktree.remove` | `{workspace, name, force?}` | the updated list — refused while the bound conversation's operation or run is active, and on uncommitted changes unless `force`; the branch always survives. A registry entry whose checkout is already gone is pruned. The bundled UI never calls this — archiving the conversation is how a worktree ends — but the op remains for protocol clients and orphan cleanup |
+| `worktree.remove` | `{workspace, name, force?}` | the updated list — refused while any bound conversation's operation or run is active, and on uncommitted changes unless `force`; the branch always survives. A registry entry whose checkout is already gone is pruned. The bundled UI never calls this — archiving the conversation is how a worktree ends — but the op remains for protocol clients and orphan cleanup |
 
 Notifications:
 
@@ -488,6 +605,12 @@ Notifications:
 |---|---|---|
 | `git.branch` | `{session, cwd?, base_hint?}` | `{branch?, diffstat?}` — the checked-out branch of the conversation's working directory (detached HEAD reads as its short hash), and the branch's whole line delta. `base_hint` is the branch this work merges into: the host measures from `origin/<base_hint>` when that ref exists, otherwise from `origin/HEAD`, and clients that know a pull request's base send it because nothing local can derive one. `diffstat` is `{added, removed, files, base?, partial}`, measured from where the branch left that ref all the way to the working tree — committed and uncommitted alike, untracked files included. `base` names the ref actually measured from and is absent when the repository offered none, leaving the count to cover uncommitted work alone; `partial` marks a count that stopped short of every untracked file, so it reads as a floor rather than a total. Both fields are absent when the directory is not a git repository or git is unavailable, and `diffstat` alone is absent when the diff itself failed |
 | `git.pull_request` | `{session, cwd?}` | `{pull_request?, compare_url?, branch?}` — what GitHub says about the branch that working directory has checked out, read through the user's own `gh` CLI. No `gh`, no authentication, no GitHub remote, and a detached HEAD all answer with nothing rather than an error. `branch` is the branch the host read from `HEAD`, so a checkout that moved mid-request is detectable. `pull_request` is `{number, title, state, draft, url, base, additions, deletions, changed_files, checks?}`, where `base` is the branch it merges into (the exact value for `git.branch`'s `base_hint`) and `checks` is `{passed, failed, pending}` over the head commit's rollup. `compare_url` is offered instead, for a branch with no pull request that the resolved repository already has |
+
+### github.*
+
+| method | params | result |
+|---|---|---|
+| `github.pull_request_summary` | `{url}` | `{pull_request?}` — what GitHub says about the pull request at `url`, read through the user's own `gh` CLI against the repository the URL names, with no checkout or session involved. `pull_request` has the shape `git.pull_request` answers with, without `checks`. The URL is untrusted data (an agent may have attached it), so the lookup drops `GH_ENTERPRISE_TOKEN`/`GITHUB_ENTERPRISE_TOKEN` unless the URL's host is `GH_HOST`. A URL that is not a pull request's answers `{}`; a missing `gh`, a failed or timed-out lookup, and unreadable output are errors |
 
 ### fs.* — host file access
 
@@ -534,9 +657,9 @@ The protocol is intentionally single-root: `../`, `~/`, and absolute search
 locations are rejected instead of escaping `root`. Includes are emitted first
 and every default or request exclusion follows, so an exclusion wins when both
 match. The Host accepts at most 20,000 occurrences and sets `limit_hit` when the
-cap is reached. A connection teardown cancels every process it owns. Installed
-builds resolve only their packaged ripgrep; a `PATH` fallback is permitted
-solely for a detected development layout.
+cap is reached. A connection teardown cancels every process it owns. The Host runs the
+pinned `cli/rg` package (ripgrep ported to MoonBit) through the selected
+MoonBit toolchain's `moonx`; installed builds do not bundle a native ripgrep.
 
 ### terminal.* — connection-scoped PTYs
 
@@ -559,7 +682,7 @@ has an independent terminal-id namespace.
 
 | method | params | result |
 |---|---|---|
-| `terminal.open` | `{session, workspace?, cols, rows}` — resolves the conversation's workspace on the host — a session no attached workspace owns is refused rather than given a directory | `{id}` |
+| `terminal.open` | `{session, workspace?, cols, rows, command?}` — resolves the conversation's workspace on the host — a session no attached workspace owns is refused rather than given a directory. With `command` (one shell command line: a composer `!` command) the session runs that instead of the interactive login shell — `$SHELL -c` on POSIX, PowerShell on Windows, with the packaged tools first on the path — and ends when it does; `terminal.exit` then carries the command's exit code, negative when a signal ended it | `{id}` |
 | `terminal.input` | `{id, data}` \| `{id, data_base64}` | `{}` |
 | `terminal.resize` | `{id, cols, rows}` | `{}` |
 | `terminal.ack` | `{id, sequence}` | `{}` |
@@ -607,56 +730,132 @@ Notification:
 
 ### moonide.* — workspace navigation
 
-Both methods accept an absolute editor `root`, a source `path` relative to that
-root, and positive, one-based `line` and `column` numbers. The root is the
-actual main checkout, linked worktree, or Codex cwd displayed by the editor;
-it need not be an attached OpenSeek workspace. The host passes the position to
-`moon ide --loc`, and runs the bundled `moon` from that root (`moon` on `PATH`
-only for a bare development host without a packaged toolchain seed). Result
-paths are canonicalized for physical containment, then mapped back under the
-supplied root's lexical spelling so they match existing file/model identities.
-The CLI's line and column values are returned unchanged; malformed or
-root-escaping locations are omitted.
+All three methods accept the owning `session`, an absolute editor `root`, and a
+source `path` relative to that root. Definition and References additionally
+accept positive, one-based `line` and `column` numbers. The root is the actual
+main checkout, linked worktree, or Codex cwd displayed by the editor; it need
+not be an attached OpenSeek workspace. The host runs the bundled `moon` from
+that root (`moon` on `PATH` only for a bare development host without a packaged
+toolchain seed). Result paths are canonicalized for physical containment, then
+mapped back under the supplied root's lexical spelling so they match existing
+file/model identities. Navigation result lines and columns remain one-based;
+CodeLens source ranges and action positions remain zero-based LSP coordinates.
+Malformed, unknown, or root-escaping rows are omitted.
 
 | method | params | result |
 |---|---|---|
-| `moonide.definition` | `{root, path, line, column}` (`root` absolute, `path` relative; positive 1-based position) | `{locations: [{path, start_line, start_column, end_line, end_column}]}` — absolute paths under the supplied lexical root, with Moon IDE's numeric ranges |
-| `moonide.references` | `{root, path, line, column}` (`root` absolute, `path` relative; positive 1-based position) | `{locations: [{path, start_line, start_column, end_line, end_column}]}` — absolute paths under the supplied lexical root, with Moon IDE's numeric ranges |
+| `moonide.definition` | `{session, root, path, line, column}` (`root` absolute, `path` relative; positive 1-based position) | `{kind:"locations", locations: [{path, start_line, start_column, end_line, end_column}]}` or `{kind:"error", message}` — operational failures preserve their diagnostic text; absolute paths under the supplied lexical root, with Moon IDE's numeric ranges |
+| `moonide.references` | `{session, root, path, line, column}` (`root` absolute, `path` relative; positive 1-based position) | `{kind:"locations", locations: [{path, start_line, start_column, end_line, end_column}]}` or `{kind:"error", message}` — operational failures preserve their diagnostic text; absolute paths under the supplied lexical root, with Moon IDE's numeric ranges |
+| `moonide.codelens` | `{session, root, path}` (`root` absolute, `path` relative) | `{lenses: [{range, title, action}]}` — `range` and `action.position` use zero-based LSP coordinates. `action` is either `{kind:"local", position, locations}` with canonical one-based locations, or `{kind:"outside", position}` |
 
 ### skills.*
+
+Every `skills.*` operation returns failures as `{error: string}` replies,
+preserving the detailed reason across both the local Proton bridge and remote
+JSON-RPC. Each operation's concrete reply type owns its success/error variants;
+these are ordinary command replies, with no transport-level wrapper.
 
 | method | params | result |
 |---|---|---|
 | `skills.catalog` | `{}` | `{skills: […]}` — the registry's installable skills |
-| `skills.installed` | `{}` | `{skills: […]}` — the global library's contents |
-| `skills.install` | `{module_name, version, package_path?}` | `{installed}` |
+| `skills.installed` | `{}` | `{skills: […], builtin_errors: [{registry: {module_name}, message}]}` — the global library and current startup sync failures |
+| `skills.content` | `{module_name, version}` | `{content}` — the published SKILL.md |
+| `skills.installed_content` | `{id}` | `{content}` — the installed SKILL.md |
+| `skills.install` | `{module_name, version}` | `{installed}` |
 | `skills.uninstall` | `{id}` | `{removed}` |
+| `skills.set_enabled` | `{id, enabled: boolean}` | `{ok: true}` — move an installed entry into or out of `skills/.disabled/` |
+
+`module_name` is the standalone skill's `owner/name` in the registry. Installed
+entries with a standalone installation record include `registry: {module_name}`;
+other entries omit `registry`. Every installed entry includes a required
+`enabled: boolean`, derived from its location. Both enabled and disabled entries
+are listed and can be previewed; hand-written entries can also be toggled.
+Every installed entry also includes a required `builtin: boolean`, derived from
+its standard directory, registry identity, and the current host built-in list.
+Built-in entries can be toggled and updated; `skills.uninstall` returns an error
+directing the user to disable them instead. The installed-library success reply
+includes a required `builtin_errors` array (empty on success), whose entries pair
+a registry identity with a startup-sync failure message. These failures coexist
+with installed entries, including an empty library, and clear when the
+corresponding manual installation or update commits.
+
+Each desktop backend checks the built-in list once at startup in a background
+task. It installs missing entries and updates entries whose source differs from
+the catalog. Existing enablement and installation transactions are preserved;
+if a manual install changes the local source during an automatic download, the
+automatic commit is skipped. A failed sync leaves existing installations usable
+and retries at the next startup; users can refresh the market and install or
+update manually while the app remains open.
+
+The Installed update action reuses `skills.install` with the catalog's module,
+package, and displayed version. The trusted registry guarantees that published
+versions do not move backwards. After matching module and package, clients compare
+the installed `source` with the catalog entry's source label: equal means no
+update; different means an update is available. No version parsing is needed.
+The existing install operation replaces the complete directory and provenance
+through its recoverable transaction in the entry's current enabled or disabled
+directory. The location is resolved after downloading, so toggling while an
+update is in flight preserves the latest enablement state. New installations
+default to enabled. These operations do not refresh saved session prompts.
 
 Notification:
 
 | method | params |
 |---|---|
-| `skills.changed` | `{}` — broadcast after an install or uninstall commits; every client re-reads `skills.installed`, including clients that did not make the request |
+| `skills.changed` | `{}` — broadcast after a library mutation commits or built-in sync failures change; every client re-reads `skills.installed`, including clients that did not make the request |
 
-### auth.* — remote-access sign-in
+### auth.* — account and independent remote access
 
-Desktop-window-only by client convention (same footing as `update.*`):
-these drive the host's own relay registration, which a remote client has
-no business operating. A browser signs in with the relay directly
-(cookie), never through these ops.
+Chat and Work keep their existing shared list, transcript, and composer.
+Cloud requests use the current client's account Bearer directly against
+`https://cloud.moonbitlang.com`; there is no Cloud login, exchange, credential
+store, or `cloud.authorize` bridge command. Normal messages send only `content`,
+using the server's default model credential. Client reader disposal closes SSE
+without cancelling an already-running server task.
+
+The account and remote controls share one Settings panel. The desktop uses
+its local native account; a browser uses its own saved account, never a remote
+computer's credential. Account changes retire the previous account's requests,
+Cloud history, drafts, and browser host connections before loading replacements.
 
 | method | params | result |
 |---|---|---|
-| `auth.status` | `{}` | the status shape below |
-| `auth.connect` | `{}` | the status shape — resolves only when the loopback flow finishes (browser round-trip included), so it can take minutes; errors are the JSON-RPC error response. While signed in it runs no browser flow (an exchange mints a new device row) and only makes sure the connector runs. Refused only when the environment override manages the connector — the relay lives on the SeekMoon origin and no longer depends on the chat provider |
-| `auth.disconnect` | `{}` | the status shape — deletes the local token, best-effort revokes the device at the relay, and stops the connector. Refused in override mode |
-| `auth.cancel` | `{}` | the status shape — aborts an in-flight `auth.connect` (whose own call then fails with "the sign-in was cancelled"); a no-op when nothing is in flight |
+| `account.session` | `{}` | `{session?:{token,user:{user_id,login,avatar_url}}}`; native-window-only, never broadcast or served over a device channel |
+| `auth.status` | `{}` | the presentation-only status shape below |
+| `auth.connect` | `{}` | account sign-in through the fixed issuer; returns status without registering a device or enabling a tunnel. An existing account is reused |
+| `auth.disconnect` | `{}` | retires this desktop client's account and ordinary remote registration; the environment-managed debug connector is unaffected |
+| `auth.cancel` | `{}` | aborts this window's pending account sign-in; no-op otherwise |
+| `remote.access_set` | `{enabled}` | enables or revokes this host's device permission while keeping its account; ordinary UI is desktop-only, environment override refuses this operation |
+| `session.share` | `{generation,source:{session,workspace,title,archived},idempotency_key,authorization}` | native publication of the owning host's capture; window-only `{kind:"local_account",user_id}` or remote `{kind:"upload_grant",upload_token}` authority, with progress returned only to this connection |
+| `session.snapshot` | `{session,workspace,title,archived}` | `{html,json}` captured together by the owning host, with the existing workspace validation and record lock; usable over a device channel |
+| `session.export` | same source fields | existing native-window save-dialog operation for local Work downloads |
+| `session.snapshot_save` | `{session,html}` | window-only save of a client-rendered Cloud snapshot, using the same native dialog and `{path?,opened}` result; unavailable over a device channel |
+
+Work sharing captures and uploads HTML+JSON in the owning host. The native
+window selects its own account; a remote client first requests
+`POST /v2/shares/upload-grants` with its own account Bearer and
+`{device_id,idempotency_key}`, then passes only the returned `sug_` token and
+key to that host. An invalid upload grant is a share failure, not an expired
+account. The local launch-token debug console is not a registered device and
+reports sharing as unsupported; connection, chat and downloads remain available.
+
+Cloud sharing calls `POST /v1/sessions/{id}/share` with the current account
+Bearer and `{idempotency_key}`. Cloud captures visible history and returns a
+link; the frontend does not fetch files to upload. Downloads retain the
+existing snapshot and native-save operations above.
+
+Publication retains public-content confirmation, seven-day expiry, the 20 MiB
+multipart limit, and immutable files/key for its internal HTTP retry. Public
+pages, previews and downloads keep `/v1/shares/<id>…` URLs. Signing in never
+automatically publishes. A disconnected outer operation is not resubmitted;
+an explicit new Share click captures anew with a new key. Channel/generation
+checks and captured credentials fence late results.
 
 The status shape, also the params of every `auth.changed` notification:
 
 ```jsonc
 {
-  "server_url": "https://openseek-api.moonbitlang.cn",
+  "server_url": "https://moonbit365.com",
                                  // signed in: the token's issuer; signed out: the
                                  // SeekMoon relay origin — always present now that
                                  // the relay no longer depends on the chat provider
@@ -664,7 +863,7 @@ The status shape, also the params of every `auth.changed` notification:
   "connected": false,            // control WS currently registered
   "managed_by_env": true,        // present only under the OPENSEEK_RELAY_URL override
   "user":   {"login": "…", "avatar_url": "…"},   // absent when signed out
-  "device": {"id": "d_…", "name": "…", "url": "…/console/releases/v0.1.16/index.html?device=d_…"}  // absent when signed out
+  "device": {"id": "d_…", "name": "…", "url": "…/device/d_…/chat"}  // absent when ordinary remote access is disabled
 }
 ```
 
@@ -700,7 +899,7 @@ Notification:
 
 | method | params | result |
 |---|---|---|
-| `host.open_path` | `{session, cwd?, path}` | `{opened, editor_target?, directory_target?, error?}` — return a viewer-sized UTF-8 text file inside the checkout as `{opened:false, editor_target:{path,line?,column?}}` for the built-in editor; hand other existing paths to the system opener as `{opened:true}`; missing paths and text files outside the checkout return a refusal as `{opened:false, error:"<reason>"}` (older hosts raised instead); an existing literal filename wins before `path:line[:column]` or `path#Lline` suffix parsing; relative input resolves against the conversation's working directory (`cwd` when present, otherwise derived from `session`) |
+| `host.open_path` | `{session, cwd?, path}` | `{opened, editor_target?, directory_target?, error?}` — return any viewer-sized UTF-8 text file as `{opened:false, editor_target:{path,line?,column?}}` for the built-in editor, with `path` an absolute URI path on the responding device; checkout directories return a relative `directory_target`; hand other existing paths to the system opener as `{opened:true}`; missing paths and opener failures return a refusal as `{opened:false, error:"<reason>"}`; an existing literal filename wins before `path:line[:column]` or `path#Lline` suffix parsing; relative input resolves against the conversation's working directory (`cwd` when present, otherwise derived from `session`) |
 | `host.reveal_path` | `{session, cwd?, path}` | `{revealed, error?}` — resolve the reference exactly like `host.open_path`, including cwd fallback and position suffixes, then show the underlying file or directory in the host file manager; a refusal returns `{revealed:false, error:"<reason>"}` instead of raising |
 
 Reserved notification (not yet emitted over the wire):
@@ -721,9 +920,9 @@ browser                    relay (public)                  host (desktop app)
   │                           │   register{device_token,name}  │
   │                           ├── registered{device:"d_…"} ───►│
   │                           │                                │
-  ├─② wss://relay/v1/devices─►│                                │
+  ├─② wss://relay/v2/devices─►│                                │
   │        /d_…/ws            ├──── ③ open{stream:"s1"} ──────►│
-  │   (session cookie)        │                                │
+  │   (one-use ticket)        │                                │
   │                           │◄── ④ data WS: /v1/tunnel/s1 ───┤ one per browser client
   │                           │                                │
   │◄════ ⑤ relay splices ② and ④ frame-for-frame ════════════►│
@@ -735,13 +934,14 @@ Control-channel frames (JSON text over the `/v1/tunnel` WebSocket):
 |---|---|---|
 | `register` | host → relay | `{device_token, name}` — sent once after connecting |
 | `registered` | relay → host | `{device}` — the stable public id; reconnects with the same token reuse it |
-| `fail` | relay → host | `{message}` — registration rejected. A bad or revoked token is terminal: the host stops retrying, surfaces it (`auth.changed`), and waits for a new sign-in |
-| `open` | relay → host | `{stream}` — a client connected to `/v1/devices/<device>/ws`; the host dials `GET /v1/tunnel/<stream>` (upgrade) back |
+| `fail` | relay → host | `{message}` — registration rejected. A bad or revoked device token is terminal for that remote registration: the host stops retrying and surfaces it (`auth.changed`), preserving the account |
+| `open` | relay → host | `{stream}` — a client connected to `/v2/devices/<device>/ws`; the host dials `GET /v1/tunnel/<stream>` (upgrade) back |
+| `notify` | host → relay | `{event}` — something the account's installed consoles should hear about while closed; the relay sends it as Web Push to each of the account's subscriptions. `event` is `{kind:"finished", session, status, answer?}` when a run settles with any status but `cancelled`, or `{kind:"approval", session, tool, detail}` when a run newly asks permission. `answer` and `detail` are cut to 180 characters. The host sends it only while registered and never replays one; a relay that does not know the frame drops it like any other host message |
 
 The data WebSocket (④) carries client protocol frames untouched. On the
 host side each data connection is served by the same JSON-RPC dispatch the
 bridge feeds — the host has no tunnel-specific protocol handling beyond the
-four control frames. Either side closing a spliced socket closes its twin;
+control frames. Either side closing a spliced socket closes its twin;
 a dropped control connection closes every stream of that device.
 
 The relay serves the frontend bundle itself, at `/` (sign-in + the
@@ -756,10 +956,11 @@ changed and why:
 
 - **The host process runs no server.** v1 embedded an HTTP gateway in the
   desktop and pointed the window at `http://127.0.0.1:<port>/`. v2 keeps
-  the original desktop architecture — window on `proton://app/`, in-process
+  the original desktop architecture — local asset window (`https://proton.localhost/`
+  in the current Proton runtime), in-process
   bridge — and adds remote access as a pure outbound feature: dial the
   relay, register, serve each spliced WebSocket. No port, no static file
-  server, no CORS, and the window regains bridge-only capabilities
+  server for host commands, and the window retains native bridge capabilities
   (notification-click focus).
 - **One transport for the wire instead of three.** v1 ran fetch for
   commands, SSE for events, and a bespoke HTTP-over-WebSocket frame
@@ -788,3 +989,66 @@ changed and why:
   public identifier, ownership is enforced at the relay, APIs moved under
   `/v1`, and the browser WS left the page namespace
   (`/d/<device>/api/v1/ws` → `/v1/devices/<device>/ws`).
+
+### OpenSeek approval recovery
+
+`agent.runs` carries `approvals` and `approval_generation` from one synchronous
+host snapshot. Every row includes `answered`: true means the host accepted an
+answer for delivery, while the engine has not yet resolved the question. The
+`agent.approvals` notification carries `{generation, approvals}` from the same
+state owner. Clients subscribe before requesting the snapshot, cache notifications
+until conversations exist, and reject lower generations. Connection replacement
+starts a fresh client generation scope; retired replies cannot update it.
+
+The versioned snapshot is authoritative for approval UI; raw approval events in
+`agent.event` are retained for engine diagnostics. `agent.approval` is accepted
+once only when both `id` and `run_id` name a current, unanswered question. Missing
+run identity, stale identity, or an already accepted answer returns
+`delivered: false`. A refused writer submission leaves the question answerable.
+
+### User questions
+
+The host MCP tool `ask_user` requests information in the calling conversation,
+resolved from its bearer token. Its only argument is `questions`, a nonempty
+array of `{id, title, options?}`. Question IDs must be unique within a request;
+IDs, titles and suggested options must not be blank. Every question supports a
+free-text answer, with or without suggested options. This tool does not grant
+permission and never enters the approval policy or `agent.approval` path.
+
+The tool immediately returns `{id, status: "pending", answers: null}`. The
+question stays open across turn completion and frontend reconnects while the
+host is running. A user's answer or skip arrives as a new input in the
+original conversation, including the request ID and original questions.
+Independent work can continue as soon as the question is posted. Work that
+depends on the answer waits for that input.
+
+Frontend commands and notifications are independent of approvals:
+
+- `user_questions.list` takes `{}` and returns `{generation, requests}`. Each
+  request contains `{id, session, questions}`.
+- `user_questions.answer` takes `{id, session, answers}`. All questions must have
+  nonblank answers, or `answers` must explicitly be `null` to skip the request.
+  The first submission wins. An identical retry succeeds; a conflicting or
+  unknown submission fails. The reply is the latest question snapshot.
+- `user_questions.changed` broadcasts the same snapshot after creation or
+  resolution. Resolved requests disappear from the snapshot.
+
+Clients fetch on connection, reject older snapshot generations, and scope replies
+by connection generation. Question cards display one question at a time with
+previous/next navigation.
+They retain drafts and the current page across snapshot replays, reconnects,
+and conversation switches, and queue separately from permission cards. Selecting
+a suggestion leaves the custom-reply field empty; typing a reply replaces the
+selection. The final send submits all answers together. The close button skips
+the entire request. Requests live for the host process, surviving frontend
+reconnects but not host shutdown. A delivery failure emits a session error and
+is not automatically retried.
+
+## Native SSH working hosts
+
+Desktop SSH uses the same command catalog over WebSocket on a local loopback
+port forwarded with `ssh -L` to `openseek-app-server` on remote loopback TCP.
+The native bridge forwards host-qualified requests and notifications; the
+renderer never connects a remote resource to its local host by fallback.
+See [SSH working hosts](../desktop/backend/ssh/README.md) for bootstrap,
+initialization, process lifetime, installation and validation details.

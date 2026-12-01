@@ -36,65 +36,6 @@ fn icon_restore_panel() -> @html.Html {
 }
 
 ///|
-/// A simple globe for the launcher's Browse row (drawn here, not a
-/// codicon): a circle with one meridian and the equator.
-fn icon_globe() -> @html.Html {
-  @svg.svg(
-    width=16,
-    height=16,
-    view_box="0 0 16 16",
-    attrs=@svg.Attrs::build().fill("none").stroke("currentColor"),
-    [
-      @svg.circle(cx=8, cy=8, r=6),
-      @svg.node(
-        "ellipse",
-        @svg.Attrs::build().cx("8").cy("8").rx("2.6").ry("6"),
-        [],
-      ),
-      @svg.path(d="M2 8h12"),
-    ],
-  )
-}
-
-///|
-/// A compact diff document for the launcher's Review row.
-fn icon_review() -> @html.Html {
-  @svg.svg(
-    width=16,
-    height=16,
-    view_box="0 0 16 16",
-    attrs=@svg.Attrs::build()
-      .fill("none")
-      .stroke("currentColor")
-      .stroke_linecap("round"),
-    [
-      @svg.path(d="M5.5 2.5h7v11h-9v-7"),
-      @svg.path(d="M1 3.5h4M3 1.5v4M1 9.5h4"),
-      @svg.path(d="M7 6.5h3.5M7 9.5h3.5"),
-    ],
-  )
-}
-
-///|
-/// One node fanning out to three: the launcher's Workflows row.
-fn icon_workflows() -> @html.Html {
-  @svg.svg(
-    width=16,
-    height=16,
-    view_box="0 0 16 16",
-    attrs=@svg.Attrs::build()
-      .fill("none")
-      .stroke("currentColor")
-      .stroke_linecap("round"),
-    [
-      @svg.path(d="M2.5 8h4"),
-      @svg.path(d="M6.5 8c2 0 2-4.5 4-4.5M6.5 8c2 0 2 4.5 4 4.5M6.5 8h4"),
-      @svg.path(d="M10.5 3.5h3M10.5 8h3M10.5 12.5h3"),
-    ],
-  )
-}
-
-///|
 /// One strip entry as the root view presents it: the tab's identity plus the
 /// decorations only the owning subsystem knows — the label text, the hover
 /// title, and whether the tab's backing content is missing (a deleted file),
@@ -112,68 +53,111 @@ pub(all) struct TabChip {
 /// browser action hides that row (a remote console has no native views to
 /// host pages with).
 pub(all) struct LauncherActions {
+  host_tools : Bool
   browser : @cmd.Cmd?
   search : @cmd.Cmd
   files : @cmd.Cmd
   review : @cmd.Cmd
+  github : @cmd.Cmd?
   workflows : @cmd.Cmd
+  jobs : @cmd.Cmd?
 }
 
 ///|
 /// The launcher rows shared by the empty-strip pane and the `+` popup: the
 /// kinds of tab the dock can open.
-fn launcher_rows(actions : LauncherActions) -> Array[@html.Html] {
-  let rows : Array[@html.Html] = []
-  if actions.browser is Some(open_browser) {
-    rows.push(
-      @html.button(class="dock-launcher-row", on_click=open_browser, [
-        @icons.icon(icon_globe),
-        @html.span(class="dock-launcher-name", "Browse"),
-        @html.span(class="dock-launcher-hint", "Open a page in a tab"),
-      ]),
+fn LauncherActions::rows(
+  locale~ : @i18n.Locale = English,
+  self : LauncherActions,
+  popup~ : Bool = false,
+) -> Array[@html.Html] {
+  let entries : Array[(String, String, () -> @html.Html, @cmd.Cmd)] = []
+  if self.browser is Some(open_browser) {
+    entries.push(
+      (
+        ui(locale, BrowseLabel),
+        ui(locale, BrowseHint),
+        @icons.icon_globe,
+        open_browser,
+      ),
     )
   }
-  rows.push(
-    @html.button(class="dock-launcher-row", on_click=actions.search, [
-      @icons.icon(@icons.icon_search),
-      @html.span(class="dock-launcher-name", "Search"),
-      @html.span(class="dock-launcher-hint", "Search text across the workspace"),
-    ]),
+  entries.push(
+    (
+      ui(locale, SearchLabel),
+      ui(locale, SearchHint),
+      @icons.icon_search,
+      self.search,
+    ),
   )
-  rows.push(
-    @html.button(class="dock-launcher-row", on_click=actions.files, [
-      @icons.icon(@icons.icon_folder),
-      @html.span(class="dock-launcher-name", "Files"),
-      @html.span(class="dock-launcher-hint", "Open a file from the workspace"),
-    ]),
+  entries.push(
+    (
+      ui(locale, FilesLabel),
+      ui(locale, FilesHint),
+      @icons.icon_folder,
+      self.files,
+    ),
   )
-  rows.push(
-    @html.button(class="dock-launcher-row", on_click=actions.review, [
-      @icons.icon(icon_review),
-      @html.span(class="dock-launcher-name", "Review"),
-      @html.span(class="dock-launcher-hint", "Review changed files and diffs"),
-    ]),
+  entries.push(
+    (
+      ui(locale, ReviewLabel),
+      ui(locale, ReviewHint),
+      @icons.icon_diff_multiple,
+      self.review,
+    ),
   )
-  rows.push(
-    @html.button(class="dock-launcher-row", on_click=actions.workflows, [
-      @icons.icon(icon_workflows),
-      @html.span(class="dock-launcher-name", "Workflows"),
-      @html.span(
-        class="dock-launcher-hint",
-        "Subagents this conversation delegated to",
+  if self.github is Some(action) {
+    entries.push(("GitHub", ui(locale, GithubHint), @icons.icon_github, action))
+  }
+  if self.host_tools {
+    entries.push(
+      (
+        ui(locale, WorkflowsLabel),
+        ui(locale, WorkflowsHint),
+        @icons.icon_organization,
+        self.workflows,
       ),
-    ]),
-  )
-  rows
+    )
+  }
+  if self.jobs is Some(jobs) {
+    entries.push(
+      (ui(locale, JobsLabel), ui(locale, JobsHint), @icons.icon_tasklist, jobs),
+    )
+  }
+  [
+    for (label, hint, image, choose) in entries => {
+      @html.button(
+        class=if popup {
+          "menu-option dock-menu-row"
+        } else {
+          "dock-launcher-row"
+        },
+        on_click=choose,
+        attrs=if popup {
+          @html.Attrs::build().role("menuitem").aria_label(label)
+        } else {
+          @html.Attrs::build()
+        },
+        [
+          @icons.icon(image),
+          @html.span(class="dock-launcher-name", label),
+          @html.span(class="dock-launcher-hint", hint),
+        ],
+      )
+    }
+  ]
 }
 
 ///|
 /// The empty strip's body: a centered launcher menu of the tab kinds the
 /// dock can open (Codex-style). Always rendered — CSS shows it only while
 /// the strip is empty — so the panel's child order stays structural.
-pub fn launcher_pane(actions : LauncherActions) -> @html.Html {
+pub fn launcher_pane(
+  locale~ : @i18n.Locale = English,
+  actions : LauncherActions,
+) -> @html.Html {
   @html.div(class="dock-launcher", [
-    @html.div(class="dock-launcher-menu", launcher_rows(actions)),
+    @html.div(class="dock-launcher-menu", actions.rows(locale~)),
   ])
 }
 
@@ -184,46 +168,55 @@ pub fn launcher_pane(actions : LauncherActions) -> @html.Html {
 /// closes it without activating (the close click must not bubble into the
 /// tab's own handler).
 pub fn tabs_bar(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
-  state : State,
+  state : DockState,
   chips : Array[TabChip],
   actions : LauncherActions,
+  owner~ : @interop.ConversationIdentity,
   menu_open~ : Bool,
   expanded~ : Bool,
   toggle_menu~ : @cmd.Cmd,
-  close_all_tabs~ : @cmd.Cmd,
-  close_all_tabs_disabled~ : Bool,
+  close_menu~ : @cmd.Cmd,
+  close_tabs~ : @cmd.Emit[CloseSelection],
   toggle_expanded~ : @cmd.Cmd,
-  toggle_panel~ : @cmd.Cmd,
 ) -> @html.Html {
-  let tabs : Array[@html.Html] = []
+  let menu : LauncherMenu = { toggle: toggle_menu, dismiss: close_menu, }
+  // Keep each menu trigger's DOM identity when neighbouring tabs close.
+  let tabs : Map[String, @html.Html] = Map([])
   for chip in chips {
     let mut classes = "editor-tab"
-    if state.active == Some(chip.tab) {
+    if state.active is Some(active) && active == chip.tab {
       classes += " active"
     }
     if chip.missing {
       classes += " deleted"
     }
     let tab = chip.tab
-    tabs.push(
-      @html.div(
-        class=classes,
-        title=chip.title,
-        on_click=dispatch(TabActivated(tab)),
-        [
-          @html.span(class="tab-name", chip.label),
-          @html.button(
-            class="tab-close",
-            title="Close",
-            attrs=@html.Attrs::build().on_click(event => {
-              event.stop_propagation()
-              dispatch(TabClosed(tab))
-            }),
-            "×",
-          ),
-        ],
-      ),
+    let target = tab_menu_target(owner, tab)
+    tabs[target] = @html.div(
+      class=classes,
+      title=chip.title,
+      attrs=@action_menu.context_attrs(target)
+        .tabindex(0)
+        .on_keydown(event => {
+          if event.target().to_element() is Some(element) &&
+            element.get_attribute("data-action-menu-context") == Some(target) &&
+            (event.key() == "Enter" || event.key() == " ") {
+            event.prevent_default()
+            dispatch(TabActivated(tab))
+          } else {
+            @cmd.none
+          }
+        }),
+      on_click=dispatch(TabActivated(tab)),
+      [
+        @html.span(class="tab-name", chip.label),
+        @ui.close_button(
+          ui(locale, CloseLabel),
+          on_click=dispatch(TabClosed(tab)),
+        ),
+      ],
     )
   }
   // With an empty strip the body already is the launcher, so the `+` hides
@@ -233,11 +226,11 @@ pub fn tabs_bar(
     @html.div(class="editor-tabs", tabs),
     @html.button(
       class="tab-action tab-close-all",
-      title="Close all tabs",
+      title=ui(locale, CloseAllTabs),
       attrs=@html.Attrs::build()
-        .aria_label("Close all tabs")
-        .disabled(close_all_tabs_disabled)
-        .on_click(_ => close_all_tabs),
+        .aria_label(ui(locale, CloseAllTabs))
+        .disabled(state.tabs.is_empty())
+        .on_click(_ => close_tabs(All)),
       @icons.icon(@icons.icon_close_all),
     ),
     @html.button(
@@ -246,30 +239,50 @@ pub fn tabs_bar(
       } else {
         "tab-action tab-add"
       },
-      title="New tab",
-      on_click=toggle_menu,
+      title=ui(locale, NewTab),
+      attrs=@html.Attrs::build()
+        .id("dock-new-tab")
+        .aria_haspopup("menu")
+        .aria_controls("dock-new-tab-menu")
+        .aria_expanded(menu_open.to_string()),
+      on_click=menu.toggle(),
       @icons.icon(@icons.icon_add),
     ),
     @html.button(
       class="panel-toggle panel-expand",
-      title=if expanded { "Restore panel" } else { "Expand panel" },
+      title=if expanded {
+        ui(locale, RestorePanel)
+      } else {
+        ui(locale, ExpandPanel)
+      },
       attrs=@html.Attrs::build()
-        .aria_label(if expanded { "Restore panel" } else { "Expand panel" })
+        .aria_label(
+          if expanded {
+            ui(locale, RestorePanel)
+          } else {
+            ui(locale, ExpandPanel)
+          },
+        )
         .aria_pressed(expanded.to_string())
         .on_click(_ => toggle_expanded),
       @icons.icon(if expanded { icon_restore_panel } else { icon_expand_panel }),
-    ),
-    @html.button(
-      class="panel-toggle",
-      title="Hide panel",
-      on_click=toggle_panel,
-      @icons.icon(@icons.icon_layout_sidebar_right),
     ),
   ]
   if menu_open {
     // No backdrop element: the frontend package installs a click-away
     // dismissal that does not consume the click that closes it.
-    children.push(@html.div(class="dock-menu", launcher_rows(actions)))
+    children.push(
+      @html.div(
+        class="menu-surface dock-menu",
+        attrs=@html.Attrs::build()
+          .id("dock-new-tab-menu")
+          .role("menu")
+          .aria_label(ui(locale, NewTab))
+          .popover("manual")
+          .on_keydown(event => menu.keydown(event)),
+        actions.rows(locale~, popup=true),
+      ),
+    )
   }
   @html.div(class="editor-tabsbar", children)
 }

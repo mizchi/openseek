@@ -1,20 +1,21 @@
 // Generated using `moon info`, DON'T EDIT IT
-package "bobzhang/openseek/agent_tool/finish/internal/decode"
+package "moonbitlang/openseek/agent_tool/finish/internal/decode"
 
 import {
   "moonbitlang/core/debug",
+  "moonbitlang/core/json",
 }
 
 // Values
-pub fn decode(Json) -> FinishInput
+pub fn decode(@json.Json) -> FinishInput
 
 // Errors
 
 // Types and methods
+#derive(@debug.Debug)
 pub struct FinishInput {
   answer : String
-} derive(@debug.Debug)
-pub fn FinishInput::to_repr(Self) -> @debug.Repr
+}
 
 // Type aliases
 

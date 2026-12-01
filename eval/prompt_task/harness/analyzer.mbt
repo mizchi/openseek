@@ -1,6 +1,7 @@
 ///|
 /// Verdict of one behavioral probe run against a trial's workspace, with the
 /// `reason` it failed ("ok" when it passed).
+#derive(ToJson)
 priv struct ProbeResult {
   name : String
   passed : Bool
@@ -19,6 +20,7 @@ fn ProbeResult::ProbeResult(
 
 ///|
 /// Validation verdict for one trial's finished workspace.
+#derive(ToJson)
 priv struct ValidationResult {
   ran : Bool
   passed : Bool
@@ -82,8 +84,9 @@ pub fn default_toml_validation_probes() -> Array[ValidationProbeSpec] {
 /// Everything recorded about one analyzed agent session. Harness metadata and
 /// workspace validation are attached when the session came from a prompt-task
 /// trial.
+#derive(ToJson)
 priv struct EvalResult {
-  index : Int
+  index : Int32
   prompt_label : String
   success : Bool
   reason : String
@@ -91,33 +94,31 @@ priv struct EvalResult {
   log_path : String
   session_id : String
   events_path : String
-  exit_code : Int
-  steps : Int
-  tool_results : Int
-  tool_errors : Int
-  shell_uses : Int
-  shell_failures : Int
-  runtime_notices : Int
+  exit_code : Int32
+  steps : Int32
+  tool_results : Int32
+  tool_errors : Int32
+  runtime_notices : Int32
   finished : Bool
   finish_message : String
   terminal_status : String
   terminal_message : String
   validation : ValidationResult
-  parse_errors : Int
+  parse_errors : Int32
   partial_tail : Bool
-  moon_check_uses : Int
-  moon_test_uses : Int
-  moon_run_e_mentions : Int
-  moon_run_c_mentions : Int
-  bad_run_e_mentions : Int
-  from_str_mentions : Int
-  parse_int_mentions : Int
-  argparse_mentions : Int
-  old_argparse_mentions : Int
-  c_ffi_mentions : Int
-  env_args_mentions : Int
-  result_style_mentions : Int
-  try_mentions : Int
+  moon_check_uses : Int32
+  moon_test_uses : Int32
+  moon_run_e_mentions : Int32
+  moon_run_c_mentions : Int32
+  bad_run_e_mentions : Int32
+  from_str_mentions : Int32
+  parse_int_mentions : Int32
+  argparse_mentions : Int32
+  old_argparse_mentions : Int32
+  c_ffi_mentions : Int32
+  env_args_mentions : Int32
+  result_style_mentions : Int32
+  try_mentions : Int32
   warnings : String
 }
 
@@ -127,24 +128,24 @@ struct EvalReport {
   model : String
   prompt_label : String
   task_file : String
-  runs : Int
-  concurrency : Int
-  min_successes : Int
-  successes : Int
+  runs : Int32
+  concurrency : Int32
+  min_successes : Int32
+  successes : Int32
   out_dir : String
   results : Array[EvalResult]
 }
 
 ///|
 priv struct EvalContext {
-  index : Int
+  index : Int32
   prompt_label : String
   workspace : String
   log_path : String
   events_path : String
-  exit_code : Int
+  exit_code : Int32
   validation : ValidationResult
-  parse_errors : Int
+  parse_errors : Int32
   partial_tail : Bool
   extra_reasons : Array[String]
   extra_warnings : Array[String]
@@ -263,11 +264,7 @@ async fn analyze_trial(
 ) -> EvalResult {
   let events_path = resolve_events_path(trial)
   let events_missing = !@fs.exists(events_path)
-  let events_text = if events_missing {
-    ""
-  } else {
-    @fs.read_file(events_path).text()
-  }
+  let events_text = if events_missing { "" } else { @fs.read_text(events_path) }
   let parsed = @session_log.parse_events(events_text)
   let session = @session_log.session_from_parse(
     parsed,
@@ -320,10 +317,6 @@ fn eval_session_with_context(
   if context.validation.ran && !context.validation.passed {
     reasons.push(context.validation.reason)
   }
-  let warnings = context.extra_warnings.copy()
-  if base.warnings != "" {
-    warnings.push(base.warnings)
-  }
   let success = reasons.length() == 0
   let text = @session_analyzer.transcript_text(session)
   {
@@ -343,8 +336,6 @@ fn eval_session_with_context(
     steps: base.steps,
     tool_results: base.tool_results,
     tool_errors: base.tool_errors,
-    shell_uses: base.shell_uses,
-    shell_failures: base.shell_failures,
     runtime_notices: base.runtime_notices,
     finished: base.finished,
     finish_message: base.finish_message,
@@ -381,7 +372,7 @@ fn eval_session_with_context(
     @metrics.count_occurrences(text, "Err("),
     try_mentions: @metrics.count_occurrences(text, "try?") +
     @metrics.count_occurrences(text, "try!"),
-    warnings: warnings.join("; "),
+    warnings: context.extra_warnings.join("; "),
   }
 }
 
@@ -468,7 +459,7 @@ async fn run_validation_probe(
     return ProbeResult(name=spec.name, passed=false, reason="command is empty")
   }
   if spec.write_file != "" {
-    @fs.write_file(
+    @fs.write_text(
       workspace_path(workspace, spec.write_file),
       replace_workspace(spec.write_content, workspace),
       create_mode=CreateOrTruncate,
@@ -476,33 +467,40 @@ async fn run_validation_probe(
   }
   let command = replace_workspace(head, workspace)
   let args = [ for arg in rest => replace_workspace(arg, workspace) ]
-  let stdin_redirect : &@process.ProcessInput? = if spec.stdin == "" {
-    None
+  let stdin : @process.ProcessInput = if spec.stdin == "" {
+    Inherit
   } else {
     let stdin_path = workspace +
       "/.openseek-" +
       sanitize_artifact_name(spec.name) +
       "-stdin"
-    @fs.write_file(
+    @fs.write_text(
       stdin_path,
       replace_workspace(spec.stdin, workspace),
       create_mode=CreateOrTruncate,
     )
-    Some(@process.redirect_from_file(stdin_path))
+    FromFile(stdin_path)
   }
-  let (code, stdout, stderr) = @process.collect_output(
+  let result = @process.run(
     command,
     args,
-    stdin?=stdin_redirect,
+    stdin~,
+    stdout=Collect,
+    stderr=Collect,
     cwd=workspace,
   )
-  probe_output_result(spec, code, stdout.text(), stderr.text())
+  probe_output_result(
+    spec,
+    result.exit_code,
+    result.stdout_text(),
+    result.stderr_text(),
+  )
 }
 
 ///|
 fn probe_output_result(
   spec : ValidationProbeSpec,
-  code : Int,
+  code : Int32,
   stdout : String,
   stderr : String,
 ) -> ProbeResult {
@@ -527,8 +525,7 @@ fn probe_output_result(
     ("stdout", spec.stdout_contains, stdout),
     ("stderr", spec.stderr_contains, stderr),
   ]
-  for check in text_checks {
-    let (label, expected, haystack) = check
+  for (label, expected, haystack) in text_checks {
     if expected != "" && !contains_expected_text(haystack, expected) {
       return ProbeResult(
         name=spec.name,
@@ -538,7 +535,7 @@ fn probe_output_result(
     }
   }
   if spec.stdout_json {
-    let trimmed = stdout.trim().to_owned()
+    let trimmed = stdout.trim()
     let _ = @json.parse(trimmed) catch {
       error =>
         return ProbeResult(
@@ -601,7 +598,7 @@ fn summarize(text : String) -> String {
   if one_line.length() <= 240 {
     "\{one_line}"
   } else {
-    "\{one_line.clamped_view(end=240)}..."
+    "\{one_line[:240]}..."
   }
 }
 

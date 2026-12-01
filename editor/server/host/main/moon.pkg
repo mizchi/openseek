@@ -1,6 +1,5 @@
 import {
   "moonbitlang/editor-server/host",
-  "moonbitlang/async",
   "moonbitlang/core/env",
   "moonbitlang/core/string",
 }

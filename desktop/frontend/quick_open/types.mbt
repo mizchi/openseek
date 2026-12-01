@@ -7,10 +7,11 @@
 ///|
 /// Which provider owns the palette. Files are the default provider; a leading
 /// `#` in the visible input selects workspace symbols.
+#derive(Eq)
 pub(all) enum Provider {
   Files
   Symbols
-} derive(Eq)
+}
 
 ///|
 fn Provider::prefix(self : Provider) -> String {
@@ -23,21 +24,23 @@ fn Provider::prefix(self : Provider) -> String {
 ///|
 /// One selectable row. File rows open without a range; symbol rows retain the
 /// precise range returned by MoonIDE.
+#derive(Eq)
 priv enum Item {
   FileRow(@files.Match)
   SymbolRow(@symbols.Symbol)
-} derive(Eq)
+}
 
 ///|
 /// File and symbol queries wait briefly while the user types. `Ready`
 /// deliberately includes an empty result; `Failed` is reserved for
 /// bridge/request failure.
+#derive(Eq)
 priv enum Phase {
   Debouncing
   Loading
   Ready
   Failed
-} derive(Eq)
+}
 
 ///|
 /// One open palette run. `value` is the exact text shown in the input,
@@ -45,38 +48,45 @@ priv enum Phase {
 /// `root` are the conversation identity captured when the run started, so
 /// `reconcile` can tell a shell change from a no-op. `generation` separates
 /// successive queries even when their text is identical.
+#derive(Eq)
 priv struct Open {
-  owner : @interop.ConversationKey
+  owner : @interop.ConversationIdentity
+  cloud_access : @cloud_client.Access?
+  /// Cloud's complete file index once `phase` is `Ready`; empty for Host runs,
+  /// whose rows come from bounded Host queries.
+  cloud_files : Array[@pathx.Relative]
   root : @common.Uri?
   value : String
   items : Array[Item]
-  selected : Int
+  selected : Int32
   phase : Phase
-  generation : Int
-} derive(Eq)
+  generation : Int32
+}
 
 ///|
 /// Frontend half of VS Code's FileQueryCacheState. `active_key` remains usable
 /// while `loading_key` warms a replacement for the same root, so a failed
 /// replacement cannot evict the last good cache. It outlives one palette run:
 /// reopening reuses a compatible warm cache instead of paying for it again.
+#derive(Eq)
 priv struct FileQueryCache {
   owner : @interop.ConversationKey?
   root : @common.Uri?
   active_key : String?
   loading_key : String?
-} derive(Eq)
+}
 
 ///|
 /// The palette's whole state. The shell holds this value but cannot read into
 /// it; every transition goes through `open`, `handle`, or `reconcile`.
+#derive(Eq)
 struct State {
   open : Open?
   /// Page-level counter, kept across close so an old reply cannot become
   /// current again by reopening the palette.
-  generation : Int
+  generation : Int32
   cache : FileQueryCache
-} derive(Eq)
+}
 
 ///|
 pub fn State::empty() -> State {
@@ -99,15 +109,17 @@ pub fn State::is_open(self : State) -> Bool {
 /// The shell data one palette run reads. Rebuilt every render, so a change of
 /// conversation, root, or open editor tabs reaches the palette without the
 /// package knowing how the application derives any of it.
+#derive(Eq)
 struct Input {
-  owner : @interop.ConversationKey
+  owner : @interop.ConversationIdentity
+  cloud_access : @cloud_client.Access?
   root : @common.Uri?
   /// Open editor tabs that still name usable files, ranked ahead of the Host
   /// index. Deleted tabs remain bookmarks in the editor strip and must not
   /// become Quick Open results, so the shell filters them out.
   open_files : Array[@pathx.Relative]
   active_file : @pathx.Relative?
-} derive(Eq)
+}
 
 ///|
 pub fn Input::Input(
@@ -116,70 +128,101 @@ pub fn Input::Input(
   open_files~ : Array[@pathx.Relative],
   active_file~ : @pathx.Relative?,
 ) -> Input {
-  { owner, root, open_files, active_file, }
+  { owner: Host(owner), cloud_access: None, root, open_files, active_file, }
+}
+
+///|
+/// Cloud has a complete file index, independently of a connected engine host.
+pub fn Input::cloud(
+  owner~ : @interop.ConversationIdentity,
+  root~ : @common.Uri,
+  access~ : @cloud_client.Access,
+  open_files~ : Array[@pathx.Relative],
+  active_file~ : @pathx.Relative?,
+) -> Input {
+  {
+    owner,
+    cloud_access: Some(access),
+    root: Some(root),
+    open_files,
+    active_file,
+  }
+}
+
+///|
+/// Cloud symbol queries require access to the selected Cloud workspace.
+pub fn Input::supports(self : Input, provider : Provider) -> Bool {
+  provider is Files || self.owner is Host(_) || self.cloud_access is Some(_)
 }
 
 ///|
 /// A row the user accepted. The palette has already closed itself by the time
 /// this is returned; opening the target is the shell's transition, in the same
 /// root update, so panel reconciliation still sees one message.
+#derive(Eq, @debug.Debug)
 pub(all) struct Accepted {
   path : String
   range : @common.Range?
-} derive(Eq, @debug.Debug)
+}
 
 ///|
 pub(all) enum Msg {
   ValueChanged(String)
+  CloudFilesLoaded(
+    owner~ : @interop.ConversationIdentity,
+    generation~ : Int32,
+    files~ : Array[@pathx.Relative],
+  )
+  CloudFilesFailed(owner~ : @interop.ConversationIdentity, generation~ : Int32)
   FilesDue(
     owner~ : @interop.ConversationKey,
     query~ : String,
-    generation~ : Int
+    generation~ : Int32,
   )
   FileCacheLoaded(
     owner~ : @interop.ConversationKey,
     cache_key~ : String,
-    generation~ : Int
+    generation~ : Int32,
   )
   FileCacheRequestFailed(
     owner~ : @interop.ConversationKey,
     cache_key~ : String,
-    generation~ : Int
+    generation~ : Int32,
   )
   FilesLoaded(
     owner~ : @interop.ConversationKey,
     cache_key~ : String,
     query~ : String,
-    generation~ : Int,
+    generation~ : Int32,
     files~ : Array[@pathx.Relative],
     from_cache~ : Bool,
-    limit_hit~ : Bool
+    limit_hit~ : Bool,
   )
   FilesRequestFailed(
     owner~ : @interop.ConversationKey,
     cache_key~ : String,
     query~ : String,
-    generation~ : Int
+    generation~ : Int32,
   )
   SymbolsDue(
-    owner~ : @interop.ConversationKey,
+    owner~ : @interop.ConversationIdentity,
     query~ : String,
-    generation~ : Int
+    generation~ : Int32,
   )
   SymbolsLoaded(
-    owner~ : @interop.ConversationKey,
+    owner~ : @interop.ConversationIdentity,
     query~ : String,
-    generation~ : Int,
-    items~ : Array[@symbols.Symbol]
+    generation~ : Int32,
+    items~ : Array[@symbols.Symbol],
   )
   SymbolsRequestFailed(
-    owner~ : @interop.ConversationKey,
+    owner~ : @interop.ConversationIdentity,
     query~ : String,
-    generation~ : Int
+    generation~ : Int32,
   )
-  Move(Int)
-  Select(Int)
-  Pick(Int)
+  Move(Int32)
+  Select(Int32)
+  Pick(Int32)
   Dismiss
 }
 
@@ -211,7 +254,11 @@ fn Open::current(self : Open) -> Item? {
 ///|
 /// Rewrite only the provider prefix, preserving the visible query suffix.
 fn value_for_provider(value : String, provider : Provider) -> String {
-  let suffix = if value.has_prefix("#") { value[1:].to_owned() } else { value }
+  let suffix = if value.strip_prefix("#") is Some(rest) {
+    rest.to_owned()
+  } else {
+    value
+  }
   provider.prefix() + suffix
 }
 

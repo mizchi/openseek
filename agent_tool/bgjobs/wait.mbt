@@ -3,7 +3,9 @@
 /// Including the latter closes the exit/notice gap in a turn's finish check.
 pub fn BgJobRuntime::pending(self : BgJobRuntime) -> Array[BgJobSnapshot] {
   [
-    for _, job in self.jobs if !job.completion_published => job.to_snapshot()
+    for _, job in self.jobs if job.phase != Published => {
+      job.to_snapshot(self.persistent_logs)
+    }
   ]
 }
 
@@ -21,9 +23,13 @@ pub async fn BgJobRuntime::wait_any(
       fail("no background job with id \{id}")
     }
   }
-  while !ids.any(id => {
-          self.jobs.get(id) is Some(job) && job.completion_published
-        }) {
+  while !ids.any(id => self.is_published(id)) {
     self.settled.wait()
   }
+}
+
+///|
+/// Whether the job's terminal record and completion notice have been published.
+pub fn BgJobRuntime::is_published(self : BgJobRuntime, id : String) -> Bool {
+  self.jobs.get(id) is Some(job) && job.phase == Published
 }

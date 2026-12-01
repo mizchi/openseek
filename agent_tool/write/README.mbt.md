@@ -39,17 +39,16 @@ MoonBit manifests get a small extra guardrail because bad manifests poison every
 later compiler diagnostic. New projects should write `moon.mod`, not legacy
 `moon.mod.json`; `moon.mod` rewrites that look empty or JSON-style are rejected,
 as are `moon.pkg` rewrites that use JSON-style syntax or `#` comments. Generated
-`*.generated.mbti` interface files are rejected too; refresh them with `moon info`
+`*.generated.mbti` interface files are rejected too; refresh them with `moon check`
 instead.
 
-New syncheck inputs (`.mbt`, `.mbt.md`, `moon.mod`, `moon.pkg`) get a pre-write
+New syncheck inputs (`.mbt`, `.mbt.md`, `.mbtx`, `moon.mod`, `moon.pkg`) get a pre-write
 syntax gate: the content is parsed standalone (`moonc syncheck` in a scratch
 file, no project context needed), and content with lex/parse errors is rejected
 before anything — parent directories included — is created on disk. The call
 fails with the errors and numbered excerpts synthesized from the rejected
-content. A non-parsing file is never a valid intermediate state, and `write`
-refuses to overwrite existing source, so the natural retry is another `write`
-with corrected content. Three or more parse errors switch the retry hint to
+content. A syntax failure cannot be approved; retry `write` with corrected
+content. Replacing existing source additionally requires approval. Three or more parse errors switch the retry hint to
 writing a smaller skeleton first and growing it with `edit`. Type errors never
 trigger the gate — they can be a legitimate transient state during multi-file
 work; in `.mbt.md` only the checked (`mbt check` / `moonbit check`) fenced blocks
@@ -62,7 +61,7 @@ fixtures.
 | --------- | ------ | -------- | ----- |
 | `path`    | string | yes | Filesystem path. Relative paths resolve against the agent process's current working directory. |
 | `content` | string | yes | Full file body. Empty strings are accepted and produce a zero-byte file. |
-| `revert_on_parse_errors` | boolean | no (default `true`) | Reject new syncheck-input content (`.mbt`, `.mbt.md`, `moon.mod`, `moon.pkg`) that fails to lex/parse before anything is written, returning the errors with excerpts. In `.mbt.md` only the checked fenced blocks are parsed. Set `false` only to intentionally create a non-parsing file (e.g. a fixture). |
+| `revert_on_parse_errors` | boolean | no (default `true`) | Reject new syncheck-input content (`.mbt`, `.mbt.md`, `.mbtx`, `moon.mod`, `moon.pkg`) that fails to lex/parse before anything is written, returning the errors with excerpts. In `.mbt.md` only the checked fenced blocks are parsed. Set `false` only to intentionally create a non-parsing file (e.g. a fixture). |
 
 ## Action
 
@@ -72,7 +71,7 @@ The action is always `Respond(ToolOutput(...))` — the agent loop forwards
 has one of these shapes:
 
 - `"ok: wrote <n> line(s) (<m> chars) to <path>"` when a new file is created —
-  `n` is the line count (matching what `read` reports for the same file: empty
+  `n` is the line count (matching what the read workflow reports for the same file: empty
   content is 0 lines, a trailing newline counts a final empty segment) and `m`
   the character count of the written content. When the path already existed the
   line ends with ` (overwrote existing file)` so the model can tell it clobbered
@@ -138,7 +137,23 @@ async test "write tool updates an implementation note through the registry" {
       "ok: wrote 1 line (11 chars) to \{path} (overwrote existing file)",
     )
     assert_false(output.is_error)
-    assert_eq(@fs.read_file(path).text(), "tests green")
+    assert_eq(@fs.read_text(path), "tests green")
   })
 }
 ```
+
+## Scoped operation approval
+
+Direct and PTC calls use the same executor and file-operation gate. A valid
+operation outside a configured write scope can request one-shot approval when
+a channel is present. Parameter, matching, manifest, and syntax failures do not
+request approval. The prompt shows the operation and proposed content; affected
+paths, canonical destinations, and file contents are rechecked after the wait.
+The wait releases the file gate. Approval grants only the exact targets for
+this call, including its guarded rollback, without changing future permissions.
+Without a channel, an out-of-scope operation remains blocked.
+
+Replacing existing `.mbt`/`.mbt.md` source requires the same one-shot operation
+approval, including when addressed through a differently named symlink. The
+candidate is syntax-checked before asking, and the original target/content is
+rechecked afterwards. Without an approval channel, use `edit`/`multi_edit`.

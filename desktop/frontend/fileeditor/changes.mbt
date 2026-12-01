@@ -32,9 +32,9 @@ fn ChangedFile::from_reply(change : @protocol.GitChange) -> ChangedFile? {
 }
 
 ///|
-/// Modern hosts return the chosen comparison boundary: a worktree's task base
-/// or an ordinary branch's fork point. Older hosts retain the immutable HEAD
-/// identity. Keeping this choice in one place prevents a later commit from
+/// Modern hosts return the chosen comparison boundary: a PR base, the current
+/// branch's fork point, or a task base fallback. Older hosts retain the
+/// immutable HEAD identity. Keeping this choice in one place prevents a later commit from
 /// silently rebasing an in-progress review.
 fn git_review_revision(reply : @protocol.GitChangesReply) -> String? {
   match reply.baseline {
@@ -44,40 +44,46 @@ fn git_review_revision(reply : @protocol.GitChangesReply) -> String? {
 }
 
 ///|
-/// Ask the owning host for the checkout's review inventory. Worktree tasks use
-/// their immutable creation commit; ordinary branches with committed work use
-/// their default-branch fork point; otherwise the host retains HEAD status. As
-/// with filesystem calls, a resource hint belonging to another host is
+/// Ask the owning host for the checkout's review inventory. PR bases stay
+/// pinned; other checkouts prefer their default-branch fork point and fall
+/// back to the task's creation commit or HEAD status. As with filesystem
+/// calls, a workspace belonging to another host is
 /// rejected before bridge access.
 fn list_changes(
   dispatch : @cmd.Emit[Msg],
-  owner : @interop.ConversationKey,
-  generation : Int,
+  owner : @interop.ConversationIdentity,
+  generation : Int32,
   workspace~ : @common.Uri?,
+  cloud? : CloudFiles,
+  locale~ : @i18n.Locale = English,
 ) -> @cmd.Cmd {
-  match workspace {
-    Some(resource) if !@resource.belongs_to(resource, owner.channel) =>
-      // `refresh_changes` has already marked this generation in flight. A
-      // silent no-op would wedge the inventory in Loading/refreshing forever;
-      // settle it through the ordinary fenced failure path instead.
-      return dispatch(
-        ChangesFailed(
-          owner~,
-          generation~,
-          message="workspace moved to another host before Git refresh",
-        ),
-      )
-    _ => ()
+  guard owner is @interop.Cloud(..) ||
+    (
+      workspace is Some(root) &&
+      owner
+      .host()
+      .map_or(false, host => @resource.belongs_to(root, host.channel))
+    ) else {
+    // Settle the in-flight request even when its workspace is unavailable.
+    return dispatch(
+      ChangesFailed(
+        owner~,
+        generation~,
+        message="conversation workspace is unavailable on this host",
+      ),
+    )
   }
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
-      let reply = @interop.bridge_request(
-        owner.channel,
+    @js.Promise::from_async(() => {
+      let reply = read_review_source(
+        owner,
+        cloud,
         @commands.git_changes,
         {
-          session: owner.session,
-          workspace: workspace.map(value => value.path),
+          session: owner.session(),
+          workspace: workspace.map_or("", value => value.path),
         },
+        endpoint="changes",
       ) catch {
         error => {
           scheduler.add(
@@ -85,7 +91,7 @@ fn list_changes(
               ChangesFailed(
                 owner~,
                 generation~,
-                message=@interop.bridge_error_text(error),
+                message=review_error_text(error, locale),
               ),
             ),
           )
@@ -96,7 +102,9 @@ fn list_changes(
       // New hosts pin Review to the selected comparison commit. Older hosts
       // omit `baseline`, so keep their exact HEAD identity.
       let revision = git_review_revision(reply)
-      scheduler.add(dispatch(GitHeadObserved(owner~, head=reply.head)))
+      scheduler.add(
+        dispatch(GitHeadObserved(owner~, generation~, head=reply.head)),
+      )
       scheduler.add(
         dispatch(
           ChangesLoaded(
@@ -109,6 +117,7 @@ fn list_changes(
         ),
       )
     })
+    |> ignore
   })
 }
 
@@ -119,16 +128,20 @@ fn list_changes(
 /// conversation switch can discard it without touching the Viewer.
 fn read_git_original(
   dispatch : @cmd.Emit[Msg],
-  owner : @interop.ConversationKey,
-  path : @pathx.Relative,
+  owner : @interop.ConversationIdentity,
+  path : @common.Uri,
   source : @pathx.Relative,
-  generation : Int,
-  background? : Bool = false,
+  generation : Int32,
+  background~ : Bool = false,
   revision~ : String?,
   workspace~ : @common.Uri?,
+  cloud? : CloudFiles,
+  locale~ : @i18n.Locale = English,
 ) -> @cmd.Cmd {
   match workspace {
-    Some(resource) if !@resource.belongs_to(resource, owner.channel) =>
+    Some(resource) if owner
+      .host()
+      .map_or(false, host => !@resource.belongs_to(resource, host.channel)) =>
       return dispatch(
         GitOriginalFailed(
           owner~,
@@ -141,16 +154,18 @@ fn read_git_original(
     _ => ()
   }
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
-      let original = @interop.bridge_request(
-        owner.channel,
+    @js.Promise::from_async(() => {
+      let original = read_review_source(
+        owner,
+        cloud,
         @commands.git_original_file,
         {
-          session: owner.session,
+          session: owner.session(),
           workspace: workspace.map(value => value.path),
           path: source.0,
           revision,
         },
+        endpoint="original-file",
       ) catch {
         error => {
           scheduler.add(
@@ -160,7 +175,7 @@ fn read_git_original(
                 path~,
                 generation~,
                 background~,
-                message=@interop.bridge_error_text(error),
+                message=review_error_text(error, locale),
               ),
             ),
           )
@@ -173,6 +188,7 @@ fn read_git_original(
         ),
       )
     })
+    |> ignore
   })
 }
 
@@ -247,17 +263,50 @@ fn ChangedFile::selectable(self : ChangedFile) -> Bool {
 
 ///|
 /// Explain why an informative row cannot use the ordinary file reader.
-fn ChangedFile::unselectable_title(self : ChangedFile) -> String {
+fn ChangedFile::unselectable_title(
+  locale~ : @i18n.Locale = English,
+  self : ChangedFile,
+) -> String {
   let reason = if self.kind is ChangeSubmodule {
-    "Git submodule; open its nested checkout separately"
+    match locale {
+      SimplifiedChinese => "Git 子模块；请单独打开其检出目录"
+      TraditionalChinese => "Git 子模組；請單獨開啟其檢出目錄"
+      Japanese =>
+        "Git サブモジュールです。個別にチェックアウトを開いてください"
+      English => "Git submodule; open its nested checkout separately"
+      Spanish =>
+        "Submódulo de Git; abre su copia de trabajo anidada por separado"
+    }
   } else if self.kind is ChangeSymlink {
-    "Git symlink; opening its target is disabled"
+    match locale {
+      SimplifiedChinese => "Git 符号链接；无法打开其目标"
+      TraditionalChinese => "Git 符號連結；無法開啟其目標"
+      Japanese =>
+        "Git シンボリックリンクです。リンク先を開く操作は無効です"
+      English => "Git symlink; opening its target is disabled"
+      Spanish => "Enlace simbólico de Git; no está permitido abrir su destino"
+    }
   } else if self.path.0.has_suffix("/") {
-    "untracked directory; open its nested checkout separately"
+    match locale {
+      SimplifiedChinese => "未跟踪的目录；请单独打开其检出目录"
+      TraditionalChinese =>
+        "未跟蹤的目錄；請單獨開啟其檢出目錄"
+      Japanese =>
+        "未追跡のディレクトリです。個別にチェックアウトを開いてください"
+      English => "untracked directory; open its nested checkout separately"
+      Spanish =>
+        "directorio sin seguimiento; abre su copia de trabajo anidada por separado"
+    }
   } else {
-    "change cannot be previewed"
+    match locale {
+      SimplifiedChinese => "无法预览此更改"
+      TraditionalChinese => "無法預覽此更改"
+      Japanese => "この変更をプレビューできません"
+      English => "change cannot be previewed"
+      Spanish => "no se puede previsualizar el cambio"
+    }
   }
-  self.status_title() + " — " + reason
+  "\{self.status_title()} — \{reason}"
 }
 
 ///|
@@ -280,7 +329,7 @@ test "changed-file replies decode presentation categories and rename sources" {
         index_status: "R",
         worktree_status: " ",
         kind: ChangeRenamed,
-      }
+      },
     ),
   )
 }

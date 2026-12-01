@@ -1,21 +1,23 @@
 ///|
 /// One renderable contribution to the content hover widget.
+#derive(Eq, Debug)
 pub(all) enum HoverPart {
   MarkdownHover(
     range~ : @base_common.Range,
     contents~ : Array[@language.HoverContent],
-    ordinal~ : Int
+    ordinal~ : Int32,
   )
   MarkerHover(range~ : @base_common.Range, marker~ : @markers.Marker)
   LoadingHover(range~ : @base_common.Range, message~ : String)
-} derive(Eq, Debug)
+}
 
 ///|
 /// Complete hover result after participant parts have been merged and sorted.
+#derive(Eq, Debug)
 pub struct ComputedHover {
   priv range : @base_common.Range
   parts : Array[HoverPart]
-} derive(Eq, Debug)
+}
 
 ///|
 /// Inputs shared by synchronous and asynchronous hover participants. It carries
@@ -40,7 +42,7 @@ priv struct HoverComputeContext {
 /// pointer position
 /// (`internal/viewer/contrib/hover/browser/hover_events.mbt` extracts them).
 pub struct HoverParticipantHandle {
-  priv ordinal : Int
+  priv ordinal : Int32
   suggest_hover_anchor : ((
     @view_model.InjectedText?,
     @base_common.Range,
@@ -59,7 +61,7 @@ pub struct HoverParticipantHandle {
 /// Monaco's absent-member branches; closures capture any concrete participant
 /// state they need at this construction boundary.
 fn HoverParticipantHandle::HoverParticipantHandle(
-  ordinal : Int,
+  ordinal : Int32,
   compute_sync : (HoverComputeContext) -> Array[HoverPart],
   suggest_hover_anchor? : (
     @view_model.InjectedText?,
@@ -131,8 +133,10 @@ fn MarkerHoverParticipant::compute_sync(
   }
   let max_column = ctx.model.get_line_max_column(line_number)
   let parts : Array[HoverPart] = []
-  for entry in self.marker_decorations.get_live_markers_for_model(ctx.model) {
-    let (range, marker) = entry
+  for
+    (range, marker) in self.marker_decorations.get_live_markers_for_model(
+      ctx.model,
+    ) {
     // `editor.getLineDecorations(lineNumber)`: only decorations touching the
     // anchor line participate.
     if range.start_line_number > line_number ||
@@ -279,13 +283,9 @@ pub fn ContentHoverComputer::create_loading_message(
   anchor : HoverAnchor,
 ) -> HoverPart? {
   for participant in self.participants {
-    match participant.create_loading_message {
-      Some(create_loading_message) =>
-        match create_loading_message(anchor) {
-          Some(message) => return Some(message)
-          None => ()
-        }
-      None => ()
+    if participant.create_loading_message is Some(create_loading_message) &&
+      create_loading_message(anchor) is Some(message) {
+      return Some(message)
     }
   }
   None
@@ -312,8 +312,8 @@ pub async fn ContentHoverComputer::compute_async(
   self : ContentHoverComputer,
   model : @model.TextModel,
   anchor : HoverAnchor,
-  token? : @language.CancellationToken = @language.CancellationToken::none(),
-  is_current? : () -> Bool = () => true,
+  token~ : @language.CancellationToken = @language.CancellationToken::none(),
+  is_current~ : () -> Bool = () => true,
 ) -> ComputedHover? noraise {
   if token.is_cancellation_requested() || !is_current() {
     return None
@@ -321,18 +321,15 @@ pub async fn ContentHoverComputer::compute_async(
   let ctx : HoverComputeContext = { model, anchor, }
   let parts : Array[HoverPart] = []
   for participant in self.participants {
-    match participant.compute_async {
-      Some(compute_async) => {
-        if token.is_cancellation_requested() || !is_current() {
-          return None
-        }
-        let participant_parts = compute_async(ctx, token)
-        if token.is_cancellation_requested() || !is_current() {
-          return None
-        }
-        parts.append(participant_parts)
+    if participant.compute_async is Some(compute_async) {
+      if token.is_cancellation_requested() || !is_current() {
+        return None
       }
-      None => ()
+      let participant_parts = compute_async(ctx, token)
+      if token.is_cancellation_requested() || !is_current() {
+        return None
+      }
+      parts.append(participant_parts)
     }
   }
   computed_hover_from_parts(anchor.range(), parts)
@@ -347,9 +344,9 @@ pub async fn ContentHoverComputer::compute_async_each(
   self : ContentHoverComputer,
   model : @model.TextModel,
   anchor : HoverAnchor,
-  token? : @language.CancellationToken = @language.CancellationToken::none(),
-  is_current? : () -> Bool = () => true,
-  run_tasks? : async (Array[async () -> Unit]) -> Unit = @base_common.run_async_tasks_sequentially,
+  token~ : @language.CancellationToken = @language.CancellationToken::none(),
+  is_current~ : () -> Bool = () => true,
+  run_tasks~ : async (Array[async () -> Unit]) -> Unit = @base_common.run_async_tasks_sequentially,
   emit~ : (Array[HoverPart]) -> Unit,
 ) -> Unit noraise {
   if token.is_cancellation_requested() || !is_current() {
@@ -362,21 +359,19 @@ pub async fn ContentHoverComputer::compute_async_each(
   // runtimes. Emits therefore follow completion order under the host runner.
   let tasks : Array[async () -> Unit] = []
   for participant in self.participants {
-    match participant.compute_async {
-      Some(compute_async) =>
-        tasks.push(() => {
-          if token.is_cancellation_requested() || !is_current() {
-            return
-          }
-          let parts = compute_async(ctx, token)
-          if token.is_cancellation_requested() || !is_current() {
-            return
-          }
-          if parts.length() > 0 {
-            emit(parts)
-          }
-        })
-      None => ()
+    if participant.compute_async is Some(compute_async) {
+      tasks.push(() => {
+        if token.is_cancellation_requested() || !is_current() {
+          return
+        }
+        let parts = compute_async(ctx, token)
+        if token.is_cancellation_requested() || !is_current() {
+          return
+        }
+        if parts.length() > 0 {
+          emit(parts)
+        }
+      })
     }
   }
   run_tasks(tasks) catch {
@@ -407,11 +402,7 @@ fn computed_hover_from_parts(
     return None
   }
   let sorted = sort_hover_parts_stably(parts)
-  let range = for part in sorted; range = fallback_range {
-    continue union_range(range, hover_part_range(part))
-  } nobreak {
-    range
-  }
+  let range = hover_parts_range(sorted, fallback_range)
   Some({ range, parts: sorted, })
 }
 
@@ -420,10 +411,9 @@ fn computed_hover_from_parts(
 /// Carry the arrival index as the final comparator key so equal participant
 /// ordinal/range-start parts retain provider completion order on every target.
 fn sort_hover_parts_stably(parts : Array[HoverPart]) -> Array[HoverPart] {
-  let indexed : Array[(Int, HoverPart)] = []
-  for index, part in parts {
-    indexed.push((index, part))
-  }
+  let indexed : Array[(Int32, HoverPart)] = [
+    for index, part in parts => (index, part)
+  ]
   indexed.sort_by((left, right) => {
     let order = compare_hover_parts(left.1, right.1)
     if order != 0 {
@@ -439,7 +429,7 @@ fn sort_hover_parts_stably(parts : Array[HoverPart]) -> Array[HoverPart] {
 /// Orders hover parts by participant ordinal, then by start offset. Exposed for
 /// the viewer core's hover controller, which merges late-arriving async parts
 /// into an already-shown hover.
-pub fn compare_hover_parts(left : HoverPart, right : HoverPart) -> Int {
+pub fn compare_hover_parts(left : HoverPart, right : HoverPart) -> Int32 {
   let ordinal = hover_part_ordinal(left) - hover_part_ordinal(right)
   if ordinal != 0 {
     ordinal
@@ -452,7 +442,7 @@ pub fn compare_hover_parts(left : HoverPart, right : HoverPart) -> Int {
 }
 
 ///|
-fn hover_part_ordinal(part : HoverPart) -> Int {
+fn hover_part_ordinal(part : HoverPart) -> Int32 {
   match part {
     MarkdownHover(ordinal~, ..) => ordinal
     MarkerHover(_) => 0

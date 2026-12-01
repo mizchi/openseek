@@ -1,4 +1,6 @@
 .moonbit-diff-editor {
+  box-sizing: border-box;
+  padding-inline-start: var(--diff-hunk-action-gutter-width, 0px);
   position: absolute;
   inset: 0;
   display: flex;
@@ -437,3 +439,55 @@
   align-items: center;
   justify-content: center;
 }
+
+.moonbit-diff-hunk-action {
+  position: absolute;
+  left: 2px;
+  width: 20px;
+  display: flex;
+  justify-content: center;
+  z-index: 15;
+}
+
+.moonbit-diff-hunk-action[hidden] {
+  display: none;
+}
+
+.moonbit-diff-hunk-action > button {
+  box-sizing: border-box;
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--vscode-editorLineNumber-foreground);
+  border-radius: 3px;
+  color: var(--vscode-editor-foreground);
+  background: var(--vscode-editor-background);
+  cursor: pointer;
+}
+
+.moonbit-diff-hunk-action > button:focus-visible {
+  outline: 2px solid var(--vscode-focusBorder);
+  outline-offset: 1px;
+}
+
+.moonbit-diff-line-widget { box-sizing: border-box; width: 100%; overflow: hidden; }
+.moonbit-diff-line-action {
+  position: absolute;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  border: 0;
+  border-radius: 4px;
+  background: #0969da;
+  color: white;
+  cursor: pointer;
+}
+.moonbit-diff-line-action > .codicon-add {
+  /* Center the glyph's 13px strokes within its 16px icon box. */
+  transform: translate(0.5px, 0.5px);
+}
+.moonbit-diff-line-action[hidden] { display: none; }

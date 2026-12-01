@@ -129,7 +129,7 @@ impl @language.MarkdownCommentProvider for DiffMarkdownCommentProvider with fn p
   let blocks : Array[@language.MarkdownCommentBlock] = []
   let mut line_number = 1
   while line_number <= snapshot.line_count() {
-    let line = snapshot.get_line_content(line_number).trim().to_owned()
+    let line = snapshot.get_line_content(line_number).trim()
     if !line.has_prefix("///") {
       line_number += 1
       continue
@@ -194,17 +194,19 @@ pub fn run_diff_markdown_comments_test() -> Unit {
   )
   let editor_options = Ref(diff_markdown_comment_editor_options("default"))
   let layout : Ref[@viewer.DiffEditorLayout] = Ref(Inline)
+  let render_markdown_comments = Ref(true)
   let diff_editor = @viewer.DiffEditor::create(
     host,
     services~,
     options=DiffEditorOptions(
       editor_options=editor_options.val,
       layout=layout.val,
+      render_markdown_comments=render_markdown_comments.val,
       automatic_inline=false,
     ),
   )
   let content_height_event_count = Ref(0)
-  let auto_height_enabled = Ref(false)
+  let mut auto_height_enabled = false
   let apply_content_height = content_height => {
     if content_height <= 0.0 {
       return
@@ -218,7 +220,7 @@ pub fn run_diff_markdown_comments_test() -> Unit {
   }
   diff_editor.on_did_change_content_height(content_height => {
     content_height_event_count.val += 1
-    if auto_height_enabled.val {
+    if auto_height_enabled {
       apply_content_height(content_height)
     }
   })
@@ -270,6 +272,7 @@ pub fn run_diff_markdown_comments_test() -> Unit {
         DiffEditorOptions(
           editor_options=editor_options.val,
           layout=layout.val,
+          render_markdown_comments=render_markdown_comments.val,
           automatic_inline=false,
         ),
       )
@@ -288,12 +291,24 @@ pub fn run_diff_markdown_comments_test() -> Unit {
         DiffEditorOptions(
           editor_options=editor_options.val,
           layout=layout.val,
+          render_markdown_comments=render_markdown_comments.val,
+          automatic_inline=false,
+        ),
+      )
+    },
+    enabled => {
+      render_markdown_comments.val = enabled
+      diff_editor.update_options(
+        DiffEditorOptions(
+          editor_options=editor_options.val,
+          layout=layout.val,
+          render_markdown_comments=enabled,
           automatic_inline=false,
         ),
       )
     },
     () => {
-      auto_height_enabled.val = true
+      auto_height_enabled = true
       apply_content_height(diff_editor.get_content_height())
     },
     () => content_height_event_count.val,
@@ -305,20 +320,22 @@ pub fn run_diff_markdown_comments_test() -> Unit {
 extern "js" fn install_diff_markdown_comments_controls(
   set_fixture : (String) -> Unit,
   set_layout : (String) -> Unit,
-  resize : (Int) -> Unit,
+  resize : (Int32) -> Unit,
   set_feedback_enabled : (Bool) -> Unit,
   set_folding_mode : (String) -> Unit,
+  set_render_markdown_comments : (Bool) -> Unit,
   enable_auto_height : () -> Unit,
-  content_height_event_count : () -> Int,
+  content_height_event_count : () -> Int32,
   content_height : () -> Double,
 ) -> Unit =
-  #| (setFixture, setLayout, resize, setFeedbackEnabled, setFoldingMode, enableAutoHeight, contentHeightEventCount, contentHeight) => {
+  #| (setFixture, setLayout, resize, setFeedbackEnabled, setFoldingMode, setRenderMarkdownComments, enableAutoHeight, contentHeightEventCount, contentHeight) => {
   #|   globalThis.__diffMarkdownCommentsControls = Object.freeze({
   #|     set_fixture: setFixture,
   #|     set_layout: setLayout,
   #|     resize,
   #|     set_feedback_enabled: setFeedbackEnabled,
   #|     set_folding_mode: setFoldingMode,
+  #|     set_render_markdown_comments: setRenderMarkdownComments,
   #|     enable_auto_height: enableAutoHeight,
   #|     content_height_event_count: contentHeightEventCount,
   #|     content_height: contentHeight,

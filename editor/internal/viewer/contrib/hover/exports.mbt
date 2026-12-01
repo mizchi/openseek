@@ -12,23 +12,24 @@
 /// `initial_mouse_pos_*` are carried per the source shape; the
 /// mouse-getting-closer seam reads the live recorded pointer instead
 /// (`MouseCloserState`, Phase 4 increment 2).
+#derive(Eq, Debug)
 pub(all) enum HoverAnchor {
   HoverRangeAnchor(
-    priority~ : Int,
-    range~ : @base_common.Range,
-    initial_mouse_pos_x~ : Double?,
-    initial_mouse_pos_y~ : Double?
-  )
-  HoverForeignElementAnchor(
-    priority~ : Int,
-    owner~ : HoverParticipantOwner,
-    injected_text_index~ : Int,
+    priority~ : Int32,
     range~ : @base_common.Range,
     initial_mouse_pos_x~ : Double?,
     initial_mouse_pos_y~ : Double?,
-    supports_marker_hover~ : Bool
   )
-} derive(Eq, Debug)
+  HoverForeignElementAnchor(
+    priority~ : Int32,
+    owner~ : HoverParticipantOwner,
+    injected_text_index~ : Int32,
+    range~ : @base_common.Range,
+    initial_mouse_pos_x~ : Double?,
+    initial_mouse_pos_y~ : Double?,
+    supports_marker_hover~ : Bool,
+  )
+}
 
 ///|
 /// Mints the identity required by the staged foreign-element anchor contract.
@@ -42,18 +43,20 @@ pub fn HoverParticipantOwner::HoverParticipantOwner() -> HoverParticipantOwner {
 ///|
 /// Typed start mode from Monaco's `HoverStartMode`. Numeric enum encodings are
 /// intentionally not observable in the MoonBit API.
+#derive(Eq, Debug)
 pub(all) enum HoverStartMode {
   HoverStartDelayed
   HoverStartImmediate
-} derive(Eq, Debug)
+}
 
 ///|
 /// Typed origin of a hover start from Monaco's `HoverStartSource`.
+#derive(Eq, Debug)
 pub(all) enum HoverStartSource {
   HoverStartMouse
   HoverStartClick
   HoverStartKeyboard
-} derive(Eq, Debug)
+}
 
 ///|
 pub extend HoverAnchor with Debug::{to_repr}

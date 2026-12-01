@@ -17,10 +17,11 @@
 /// A prefix matches whole argument tokens from the front, so `moon` with
 /// `["test"]` allows `moon test --filter x` but not `moon build`.
 ///
-/// The mbtx tool description and the default system prompt
-/// (`prompt/default_prompt.mbt.md`, "Only these programs can be started")
-/// both carry this list in prose. Admitting a command here without adding it
-/// to both costs a turn steps: the model never learns it may use it.
+/// This table is the only place the vocabulary is written. The prose the
+/// model reads is rendered from it by `spawn_list_markdown` into the mbtx
+/// tool description, and the system prompt points at that description rather
+/// than restating it — so admitting a command is this edit and nothing else.
+/// Add the caveats a prefix cannot express to `spawn_notes` below.
 let spawnable_commands : Array[(String, Array[String])] = [
   // The MoonBit toolchain, which is most of what a turn runs. Listed per
   // subcommand rather than as a bare `moon` so the set is reviewable, and so
@@ -44,7 +45,6 @@ let spawnable_commands : Array[(String, Array[String])] = [
   // under policy; it was never a boundary around what the snippet may start.
   ("moon", ["run"]),
   ("moon", ["fmt"]),
-  ("moon", ["info"]),
   ("moon", ["add"]),
   ("moon", ["remove"]),
   ("moon", ["update"]),
@@ -144,6 +144,12 @@ let spawnable_commands : Array[(String, Array[String])] = [
   // guards nothing next to `moon run`, already here and running arbitrary
   // programs, and it refused a plain `git rebase origin/main` in a live turn.
   ("git", ["rebase"]),
+  // Same reasoning as `rebase`: `-s`/`-X` can select a merge program, which
+  // guards nothing next to `moon run`. A worker's change reaches the
+  // launching checkout as a commit, and these are how it is taken:
+  // `cherry-pick` for a linear history, `merge` when a merge commit is wanted.
+  ("git", ["cherry-pick"]),
+  ("git", ["merge"]),
   // Same shape: `submodule foreach` runs an arbitrary command, `worktree
   // move`/`remove --force` relocate or destroy files, and the stash stack is
   // SHARED by every worktree of a repository — a `pop` here can take an entry
@@ -163,8 +169,8 @@ let spawnable_commands : Array[(String, Array[String])] = [
   ("git", ["stash", "show"]),
   // Deliberately absent, matching the forms the shell tool pre-blocked:
   // `am`/`apply` (import arbitrary bytes), `clean` (permanently removes
-  // untracked files), `bisect` (`run` executes a command), `merge`/`pull`/
-  // `cherry-pick` (`-X`/strategy resolve an external merge driver), `mv`,
+  // untracked files), `bisect` (`run` executes a command), `pull`
+  // (`-X`/strategy resolve an external merge driver, and it fetches too), `mv`,
   // `clone`, and the plumbing (`fast-import`, `read-tree`, `update-index`,
   // `filter-branch`). In each of those the dangerous form is selected by a
   // FLAG, which follows the subcommand and so cannot be excluded by a prefix —
@@ -194,21 +200,23 @@ let spawnable_commands : Array[(String, Array[String])] = [
   // which is the already-accepted `moon run` shape; what the prefix buys is
   // that only the review FORM of this program exists in a turn's vocabulary.
   ("codex", ["review"]),
-  // The only two read-only utilities without a MoonBit equivalent worth using:
-  // `rg` searches a whole tree faster than a snippet can walk it, and `diff`
-  // produces a structured comparison. Their mutating counterparts (`rm`, `mv`,
-  // `cp`, `chmod`) are absent because file changes belong to the file tools and
-  // to `@fs`.
+  // The only read-only utility without a MoonBit equivalent worth using:
+  // `diff` produces a structured comparison. Its mutating counterparts (`rm`,
+  // `mv`, `cp`, `chmod`) are absent because file changes belong to the file
+  // tools and to `@fs`. Text search is `moonx cli/rg`, the MoonBit ripgrep
+  // port, so native `rg` is not listed either.
   //
   // `cat`, `ls`, `head`, `tail`, `wc`, `sort`, `uniq`, `grep`, `printf`,
-  // `echo`, `pwd`, `date`, `which` and `uname` were dropped rather than listed.
+  // `echo`, `pwd`, `date` and `which` were dropped rather than listed.
   // Each is a line of MoonBit (`@fs`, string operations, `@env`) that works on
   // every platform, whereas the POSIX binaries do not exist on Windows — so
   // listing them offers the model a path that silently disappears there. It
   // would also cut against this tool's own advice, which is to capture
   // `out.stdout` and filter it in MoonBit instead of reaching for grep and awk.
+  // Proton CLI probes the machine architecture with `uname -m`. This may be
+  // unavailable on Windows.
+  ("uname", ["-m"]),
   ("diff", []),
-  ("rg", []),
   // NOT listed: the general-purpose runners (`sh`, `bash`, `zsh`, `env`,
   // `xargs`, `python`, `node`, `perl`, `make`). Myshell exists so no shell sits
   // between the agent and a process; what the list buys is that going around
@@ -219,14 +227,137 @@ let spawnable_commands : Array[(String, Array[String])] = [
 ]
 
 ///|
+/// The caveats about the spawn allowlist that no `args_prefix` can express:
+/// which forms are deliberately absent, and which options are refused for
+/// sitting before the subcommand where no prefix reaches them. Keyed by
+/// program; a program named here renders its note after its verbs, and one
+/// absent renders its verbs alone.
+///
+/// Only the caveats live here. The verbs do NOT: `spawn_list_markdown`
+/// derives those from `spawnable_commands` itself, so admitting a command is
+/// one edit to one table and the prose that teaches it cannot fall behind.
+let spawn_notes : Map[String, String] = {
+  "moon": "(Not plain `publish`, `login` or `register`.)",
+  "proton_cli": "Set `Cmd.cwd` for the project directory; the global `-C`/`--cwd` options before the subcommand are refused.",
+  "git": "Not `config`. A global option BEFORE the subcommand (`-c`, `-C`, `--git-dir`, `--work-tree`) is refused.",
+  "codex": "(A read-only review of the current branch/diff; not `exec`, `install`, or a bare `codex`.)",
+  "diff": "Structured comparison of two files.",
+  "moonx": "Runs other MoonBit binaries in wasm/sandbox mode.",
+}
+
+///|
+/// Render `spawnable_commands` as the Markdown bullet list the model reads in
+/// the `mbtx` tool description.
+///
+/// This function is why that description no longer restates the allowlist by
+/// hand. The three renderings used to be maintained separately — the table
+/// here, the tool description, and the system prompt — and a command admitted
+/// to the table without both prose edits was a command the model never
+/// learned it could use. Two entries had already drifted that way when this
+/// was written: `moon --version`/`--help` (added to the table after a live
+/// run burned three attempts on the refusal) and `moonx` (present in the
+/// prompt, absent from the tool description).
+///
+/// One bullet per program, in first-appearance order. Single-token prefixes
+/// render as a bare verb list; longer ones group under their first token
+/// (`worktree list|add|prune`) after `plus`, since a multi-token prefix is a
+/// narrower grant than the verb alone and reads as one; a program admitted
+/// with an empty prefix renders as taking any arguments.
+fn spawn_list_markdown() -> String {
+  // `Map` iterates in insertion order, which is the table's first-appearance
+  // order.
+  let by_program : Map[String, Array[Array[String]]] = Map([])
+  for (program, args_prefix) in spawnable_commands {
+    by_program.get_or_init(program, () => []).push(args_prefix)
+  }
+  let bullets : Array[String] = []
+  for program, prefixes in by_program {
+    let singles : Array[String] = []
+    // Multi-token prefixes, grouped under their shared first token in the
+    // order the table lists them: `submodule update` and `submodule status`
+    // become one `submodule update|status` entry rather than two bullets
+    // repeating the verb.
+    let tails : Map[String, Array[String]] = Map([])
+    let mut any_arguments = false
+    for args_prefix in prefixes {
+      match args_prefix {
+        [] => any_arguments = true
+        // A bare verb reads as prose; a bare `--flag` does not, so flags are
+        // set as code the way the surrounding text sets every other literal.
+        [single] =>
+          singles.push(
+            if single.has_prefix("-") {
+              "`\{single}`"
+            } else {
+              single
+            },
+          )
+        [head, .. rest] =>
+          tails.get_or_init(head, () => []).push(rest.join(" "))
+      }
+    }
+    let parts : Array[String] = []
+    if any_arguments {
+      parts.push("any arguments")
+    }
+    if singles.length() > 0 {
+      parts.push(singles.join(", "))
+    }
+    let grouped : Array[String] = []
+    for head, rest in tails {
+      grouped.push("`\{head} \{rest.join("|")}`")
+    }
+    if grouped.length() > 0 {
+      parts.push("plus \{grouped.join(", ")}")
+    }
+    let note = match spawn_notes.get(program) {
+      Some(text) => " " + text
+      None => ""
+    }
+    bullets.push(wrap_bullet("- `\{program}` — \{parts.join(", ")}.\{note}"))
+  }
+  bullets.join("\n")
+}
+
+///|
+/// Greedy-wrap one rendered bullet to the width the surrounding prose uses,
+/// continuing lines with the two-space indent that keeps them inside the
+/// bullet. Wrapping is cosmetic — the model reads either form — but an
+/// unwrapped generated bullet beside hand-wrapped prose reads as a defect.
+fn wrap_bullet(bullet : String) -> String {
+  let width = 78
+  let wrapped = StringBuilder()
+  let mut column = 0
+  for index, word in bullet.split(" ") {
+    let word = word.to_owned()
+    if index == 0 {
+      wrapped.write_string(word)
+      column = word.length()
+      continue
+    }
+    // `column + 1 + word.length()` is where this word would end on the
+    // current line; past the width it starts the next one instead.
+    if column + 1 + word.length() > width {
+      wrapped.write_string("\n  \{word}")
+      column = 2 + word.length()
+    } else {
+      wrapped.write_string(" \{word}")
+      column = column + 1 + word.length()
+    }
+  }
+  wrapped.to_string()
+}
+
+///|
 /// Build the `moonrun --policy` document for one snippet run.
 ///
 /// Deny-by-default: moonrun denies every surface a policy does not name. Writes
-/// name only the two roots a snippet has business in — its own temp directory
-/// and a read-only role's lab — while reads are open.
+/// name the roots a snippet has business in — its own temp directory, the lab
+/// or session scratch, and, when `workspace` is given, that workspace — while
+/// reads are open.
 ///
 /// Reads are open because bounding them stops nothing this agent cannot already
-/// do more easily, and costs steps to enforce. The `read` tool takes any
+/// do more easily, and costs steps to enforce. The read workflow accepts any
 /// absolute path with no scope of its own, so any file on the machine is one
 /// tool call away; `env.from_host` below hands the snippet every environment
 /// variable the agent holds, API keys included. Against that, a read root list
@@ -236,9 +367,12 @@ let spawnable_commands : Array[(String, Array[String])] = [
 /// installed `moon`, none of which the list happened to name.
 ///
 /// Writes keep their bound for the reason reads do not: a snippet writing
-/// outside the tree is INVISIBLE in the transcript, where a `write` tool call
-/// naming the same path is right there to read. The asymmetry is legibility,
-/// not access.
+/// outside the workspace and its scratch roots is INVISIBLE in the transcript,
+/// where a `write` tool call naming the same path is right there to read.
+/// Inside the workspace, the main agent is guided — not forced by policy — to
+/// use `edit`/`multi_edit`, `write`, and `remove` for MoonBit source files and
+/// deletions; read-only and worker roles omit `workspace` so they cannot write
+/// the tree at all.
 ///
 /// What this binds is the SNIPPET, on every platform. It does not reach the
 /// child processes its `process` rules let the snippet start: those run with the
@@ -247,57 +381,24 @@ let spawnable_commands : Array[(String, Array[String])] = [
 /// refuses git's reconfiguring global options because they precede the
 /// subcommand.
 /// `inject` names variables written into the GUEST environment on top of the
-/// host's, and `spawnable` an extra program the snippet may start. Both exist
-/// for one caller: a snippet that runs a workflow needs the engine's own
-/// absolute path plus the coordinates mbtx reserved for it, and neither can
-/// come from the snippet — the whole point is that only values mbtx chose
-/// resolve to anything the host is watching. `spawnable` is an ABSOLUTE path
-/// for the same reason `run_subrun` callers never resolve the engine through PATH:
-/// parent and child must be the same binary or the report's derived JSON
-/// codecs can drift. moonrun matches the entry exactly, so an absolute rule
-/// admits only that exact binary and no same-named one earlier in PATH.
+/// host's.
 fn wasm_policy_document(
   tmp_dir~ : String,
   extra_roots~ : Array[String],
+  workspace? : String,
   inject~ : Map[String, String],
-  spawnable~ : String?,
 ) -> Json {
-  // A snippet writes NOTHING in the workspace. It does not need to: the file
-  // tools make the edits, and the commands whose job is to rewrite source
-  // (`moon fmt`, `moon info`, `git checkout`) are child processes, which no `fs`
-  // rule here reaches. What granting the workspace did buy was a documented way
-  // around `remove`'s provenance check — `remove_path`, `rename_path` and
-  // `rmdir_path` are all gated on `fs.write`, so a snippet could delete a file
-  // the guarded tool exists to refuse.
-  //
-  // That leaves the two places a snippet has real business writing: its own temp
-  // directory (where `@fs.tmpdir()` lands, since `TMPDIR` points here) and a
-  // read-only role's scratch lab, which is the one place those roles may build
-  // an experiment — they hold no editing tool at all.
-  //
-  // Every entry must be an EXISTING path: moonrun canonicalizes each root when
-  // it loads the policy and fails the whole file otherwise. Both of these are
-  // created before this runs.
-  let write_roots = [tmp_dir, ..extra_roots]
-  let allow : Array[Json] = []
-  for entry in spawnable_commands {
-    let (program, args_prefix) = entry
-    let rule : Json = if args_prefix.is_empty() {
-      { "program": program }
-    } else {
-      { "program": program, "args_prefix": json_strings(args_prefix) }
-    }
-    allow.push(rule)
-  }
-  // The engine itself, one verb only. `subrun` reads a JSON line and reports
-  // a child agent's result; the other verbs stay out, since a bare `openseek`
-  // starts an interactive agent. An admitted verb spawns children of its own
-  // — the sub-run IS an agent — which is the already-accepted `moon run`
-  // shape; what the prefix buys is that only the delegating FORM of this
-  // program exists in a snippet's vocabulary.
-  if spawnable is Some(exe) {
-    allow.push({ "program": exe, "args_prefix": json_strings(["subrun"]) })
-  }
+  // Every plain root must be an EXISTING path: moonrun canonicalizes each one
+  // when it loads the policy and fails the whole file otherwise. The temp
+  // directory and lab are created before this runs; the workspace exists.
+  let write_rules : Array[Json] = [
+    Json(tmp_dir),
+    ..extra_roots.map(Json::string),
+    ..match workspace {
+      Some(workspace) => [Json(workspace)]
+      None => []
+    },
+  ]
   {
     // A policy run BUILDS the guest environment rather than inheriting one, so
     // an empty list means an empty environment — `moon` could not even be
@@ -320,7 +421,7 @@ fn wasm_policy_document(
     "env": { "from_host": ["*"], "set": Json(env_set(tmp_dir, inject)) },
     // `"*"` is moonrun's every-host-path wildcard — see the header for why
     // reads are open where writes are not.
-    "fs": { "read": ["*"], "write": json_strings(write_roots) },
+    "fs": { "read": ["*"], "write": Json(write_rules) },
     // Snippets may resolve names and connect out, but may listen only on the
     // exact IPv4 and IPv6 loopback addresses. moonrun requires IP literals in
     // bind rules, so `localhost` itself is not a valid spelling here.
@@ -332,14 +433,15 @@ fn wasm_policy_document(
       "connect": ["*:*"],
       "bind": ["127.0.0.1:*", "[::1]:*"],
     },
-    "process": { "allow": Json(allow) },
+    "process": { "allow": spawn_allow_rules },
   }
 }
 
 ///|
-/// The guest's `env.set` block: whatever the caller injects, then the two
-/// names whose values are POLICY DECISIONS rather than messages, written last
-/// so no injected variable can override them.
+/// The guest's `env.set` block: whatever the caller injects, the PTC and MCP
+/// handoffs it did not inject (set to unavailable ones; see below), then the
+/// two names whose values are POLICY DECISIONS rather than messages, written
+/// last so no injected variable can override them.
 ///
 /// `TMPDIR` points the snippet's scratch space into the directory this run
 /// owns. `WORKFLOW_HOST` is always set — to the handoff when this run has one,
@@ -352,85 +454,50 @@ fn wasm_policy_document(
 /// rather than someone else's.
 fn env_set(tmp_dir : String, inject : Map[String, String]) -> Map[String, Json] {
   // A fresh map, so the policy writes below cannot leak back into `inject`.
-  let set = inject.map((_, value) => value.to_json())
+  let set = inject.map((_, value) => Json(value))
   if !set.contains(HostHandoffVar) {
-    set[HostHandoffVar] = "".to_json()
+    set[HostHandoffVar] = Json("")
   }
-  set["TMPDIR"] = tmp_dir.to_json()
+  // A run without PTC or without an MCP host gets an unavailable handoff
+  // rather than one its engine inherited from a hosted snippet: that one
+  // reaches another session's tools and servers.
+  for name in ["OPENSEEK_PTC", "OPENSEEK_MCP"] {
+    if !set.contains(name) {
+      set[name] = Json(
+        ({ "version": 1, "available": false } : Json).stringify(),
+      )
+    }
+  }
+  set["TMPDIR"] = Json(tmp_dir)
   set
 }
+
+///|
+/// `spawnable_commands` as the policy's `process.allow` rules. The table is
+/// constant, so the rules are built once rather than per run.
+let spawn_allow_rules : Json = Json(
+  [
+    for (program, args_prefix) in spawnable_commands => {
+      let rule : Json = if args_prefix.is_empty() {
+        { "program": program }
+      } else {
+        { "program": program, "args_prefix": Json(args_prefix) }
+      }
+      rule
+    }
+  ],
+)
 
 ///|
 /// The variable `moonbitlang/workflow/hosted` reads its handoff from.
 const HostHandoffVar = "WORKFLOW_HOST"
 
 ///|
-/// A JSON array of strings, for the path lists the policy is mostly made of.
-fn json_strings(values : Array[String]) -> Json {
-  Json([ for value in values => Json(value) ])
-}
-
-///|
-fn test_injection(issued : Ref[Int]) -> @host.SubrunInjection {
-  SubrunInjection(
-    exe="/opt/openseek",
-    session_root="/store",
-    parent="run7",
-    workspace_root="/ws",
-    reserve_ordinals=count => {
-      let base = issued.val + 1
-      issued.val += count
-      base
-    },
-  )
-}
-
-///|
-test "the reservation reaches the guest, and only its own directory is writable" {
-  let injection = test_injection(Ref(0))
-  let reservation = injection.reserve()
-  // A snippet that tried to redirect its own scratch space cannot: the policy
-  // writes TMPDIR last, so the one name here whose value is a policy decision
-  // rather than a message always wins.
-  let inject = reservation.env()
-  inject["TMPDIR"] = "/somewhere/else"
-  let policy = wasm_policy_document(
-    tmp_dir="/run/tmp",
-    extra_roots=[reservation.dir()],
-    inject~,
-    spawnable=Some(injection.exe()),
-  )
-  guard policy
-    is {
-      "env": { "set": Object(set), .. },
-      "fs": { "write": Array(write), .. },
-      "process": { "allow": Array(allow), .. },
-      ..
-    } else {
-    fail("policy lost its env, fs or process section")
-  }
-  assert_eq(set.get("TMPDIR"), Some(Json::string("/run/tmp")))
-  assert_true(set.get("WORKFLOW_HOST") is Some(String(_)))
-  // The run's directory is writable; the session store as a whole is not. A
-  // snippet can append its own ledger and nothing else's transcript.
-  assert_true(write.contains("/store/run7-wf-1"))
-  assert_false(write.contains("/store"))
-  // The engine is admitted by ABSOLUTE path and for one verb. moonrun matches
-  // the entry exactly, so this admits that binary and not a same-named one
-  // earlier in PATH — the same guarantee `run_subrun` callers get from never
-  // resolving the engine through PATH.
-  assert_true(
-    allow.contains({ "program": "/opt/openseek", "args_prefix": ["subrun"] }),
-  )
-}
-
-///|
-test "no injection clears any inherited handoff and admits no engine" {
+test "a policy clears any inherited handoff and admits no engine" {
   let policy = wasm_policy_document(
     tmp_dir="/run/tmp",
     extra_roots=[],
     inject=Map([]),
-    spawnable=None,
   )
   guard policy
     is {
@@ -440,20 +507,45 @@ test "no injection clears any inherited handoff and admits no engine" {
     } else {
     fail("policy lost its env or process section")
   }
-  // A conversation with no durable session gets no coordinates and no engine
-  // in its command vocabulary: there is nowhere to put a child transcript, so
-  // admitting the spawn would only produce invisible children.
+  // A snippet starts subagents through the host (`@tools.call`), never by
+  // spawning the engine: the engine is not in its command vocabulary.
   //
   // `WORKFLOW_HOST` is still SET — to nothing. The guest copies the host's
-  // environment, and this process may itself be a child of a hosted snippet,
-  // whose handoff it inherited. Left alone, that handoff would reach this
-  // snippet, which would mint child ids from a block that belongs to its
-  // grandparent. An empty value fails the library's reader closed.
-  assert_eq(set.length(), 2)
+  // environment, and an engine launched under an old hosted workflow could
+  // have inherited a handoff; an empty value fails that library's reader
+  // closed.
+  assert_eq(set.length(), 4)
   assert_true(set.get("TMPDIR") is Some(_))
   assert_eq(set.get("WORKFLOW_HOST"), Some(Json::string("")))
+  // So are the PTC and MCP handoffs, to unavailable ones: an inherited one
+  // would reach another session's tools and MCP servers.
+  for name in ["OPENSEEK_PTC", "OPENSEEK_MCP"] {
+    guard set.get(name) is Some(String(handoff)) else {
+      fail("missing \{name} override")
+    }
+    assert_eq(@json.parse(handoff), { "version": 1, "available": false })
+  }
   for rule in allow {
     guard rule is { "program": String(program), .. } else { continue }
     assert_false(program.contains("openseek"))
   }
+}
+
+///|
+test "a workspace grant adds the workspace root without glob exclusions" {
+  guard wasm_policy_document(
+      tmp_dir="/run/tmp",
+      extra_roots=["/lab"],
+      workspace="/w[1]*{a,b}?/",
+      inject=Map([]),
+    )
+    is { "fs": { "write": write, .. }, .. } else {
+    fail("policy lost its fs section")
+  }
+  assert_eq(write, ["/run/tmp", "/lab", "/w[1]*{a,b}?/"])
+  guard wasm_policy_document(tmp_dir="/run/tmp", extra_roots=[], inject=Map([]))
+    is { "fs": { "write": write, .. }, .. } else {
+    fail("policy lost its fs section")
+  }
+  assert_eq(write, ["/run/tmp"])
 }

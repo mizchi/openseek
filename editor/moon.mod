@@ -1,6 +1,6 @@
 name = "moonbitlang/editor"
 
-version = "0.4.5"
+version = "0.4.6"
 
 readme = "README.md"
 
@@ -16,14 +16,19 @@ supported_targets = "+js+native+wasm"
 
 preferred_target = "js"
 
-warnings = "+prefer_readonly_array+implicit_impl_as_method"
+warnings = "+prefer_readonly_array+implicit_impl_as_method+test_unqualified_package"
 
 import {
-  "moonbit-community/cmark@0.4.5",
-  "moonbit-community/moondiff@0.0.7",
-  "moonbitlang/async@0.21.0",
-  "moonbit-community/rabbita@0.15.4",
-  "Milky2018/diago@0.3.0",
-  "moonbitlang/x@0.4.50",
-  "kokic/uml@0.2.2",
+  "moonbit-community/cmark@0.4.17",
+  "kokic/katex-parser@0.7.4",
+  "moonbit-community/moondiff@0.1.4",
+  "moonbit-community/prettyprinter@0.4.12",
+  "moonbit-community/casefold@0.1.7",
+  "moonbit-community/diago@0.4.4",
+  "moonbitlang/async@0.22.10",
+  "moonbit-community/rabbita@0.17.0",
+  "moonbitlang/x@0.5.7",
+  "moonbit-community/uml@0.4.4",
+  "moonbitlang/lexer@0.4.5",
+  "moonbit-community/graphviz@0.1.11",
 }

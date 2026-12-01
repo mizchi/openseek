@@ -9,11 +9,13 @@ post-write syntax gate stay in the parent package.
 
 | Name | Type | Required | Decoder behavior |
 | --- | --- | --- | --- |
-| `path` | string | yes | Missing or non-string raises `arguments.path`. |
+| `path` | string | unless `filename` is provided | Canonical destination field. Non-string raises `arguments.path`. |
+| `filename` | string | no | Alias for `path`. If both are present, both must be strings with identical values. |
 | `content` | string | yes | Missing or non-string raises `arguments.content`. Empty is valid. |
 | `revert_on_parse_errors` | boolean | no | Defaults to `true`. `null` also means `true`. A non-boolean raises. |
 
-Extra fields are ignored. Non-object JSON raises `object arguments`.
+At least one of `path` or `filename` is required. Conflicting values are rejected
+before any file access. Extra fields are ignored. Non-object JSON raises `object arguments`.
 
 ```mbt check
 ///|
@@ -52,7 +54,7 @@ test "absent, null, and explicit true all mean the gate is on" {
   let null_valued = @decode.decode({
     "path": "a.mbt",
     "content": "",
-    "revert_on_parse_errors": Json::null(),
+    "revert_on_parse_errors": null,
   })
   let explicit = @decode.decode({
     "path": "a.mbt",
@@ -77,7 +79,7 @@ test "absent, null, and explicit true all mean the gate is on" {
 ## Empty content is a valid write
 
 Truncating a file to nothing is a legitimate request, so `content: ""` decodes
-rather than raising. Contrast `path` in `agent_tool/read/internal/decode`, where
+rather than raising. Contrast a file selector in the read workflow, where
 an empty string *is* rejected — there it names a file to open, and no file is
 named by the empty string.
 
@@ -111,7 +113,7 @@ fn decode_error_says(arguments : Json, expected : String) -> Bool {
 
 ///|
 test "rejections name one field, outermost problem first" {
-  inspect(decode_error_says(Json::null(), "object arguments"), content="true")
+  inspect(decode_error_says(null, "object arguments"), content="true")
   inspect(
     decode_error_says({ "content": "hi" }, "arguments.path"),
     content="true",

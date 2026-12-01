@@ -24,9 +24,12 @@
 @import url("../../../editor/viewer/contrib/contextmenu/browser/contextmenu.css");
 @import url("../../../editor/viewer/contrib/definition/browser/definition.css");
 @import url("../../../editor/viewer/contrib/references/browser/references.css");
+@import url("../../../editor/viewer/contrib/codelens/browser/codelens.css");
 @import url("../../../editor/viewer/contrib/hover/hover.css");
 @import url("../../../editor/viewer/contrib/quick_diff/browser/quick_diff.css");
 @import url("../../../editor/viewer/contrib/agent_feedback/browser/agent_feedback.css");
+@import url("../../../editor/viewer/browser/markdown_content/markdown_content.css");
 @import url("../../../editor/viewer/browser/diagram_viewport/diagram_viewport.css");
 @import url("../../../editor/viewer/contrib/markdown_comments/browser/markdown_comments.css");
 @import url("../../../editor/internal/viewer/browser/markdown_document/markdown_document.css");
+@import url("../../../editor/viewer/html/diff_preview.css");

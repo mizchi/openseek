@@ -40,10 +40,7 @@ fn ReviewBaseline::quick_diff_original(self : ReviewBaseline) -> String? {
 
 ///|
 fn Doc::quick_diff_original(self : Doc) -> String? {
-  match self.review {
-    Some(review) => review.baseline.quick_diff_original()
-    None => None
-  }
+  self.review.bind(review => review.baseline.quick_diff_original())
 }
 
 ///|
@@ -60,6 +57,7 @@ fn Doc::diff_content(self : Doc) -> (String, String)? {
   }
   let modified = match self.state {
     TabLoaded(content~, ..) => content
+    TabOffice(..) | TabPdf(..) | TabImage(..) => return None
     TabDeleted => ""
     TabLoading
     | TabBinary
@@ -71,9 +69,8 @@ fn Doc::diff_content(self : Doc) -> (String, String)? {
 }
 
 ///|
-/// Diff inputs only enter the comparison while this tab's cached copy of the
-/// panel preference is full-diff mode. Keeping the copy on its review state also
-/// preserves it through generation-fenced source/baseline refreshes.
+/// This document owns its Content/Diff selection independently of other tabs.
+/// Review state retains it through generation-fenced source/baseline refreshes.
 fn Doc::visible_diff(self : Doc) -> (String, String)? {
   guard self.review is Some({ view_mode: ReviewDiff, .. }) else { return None }
   self.diff_content()
@@ -91,10 +88,11 @@ fn Doc::shows_diff(self : Doc) -> Bool {
 /// editor preview keeps its matches while the inventory is temporarily hidden.
 fn State::editor_search_highlights(
   self : State,
-  path : @pathx.Relative,
+  ctx : Ctx,
+  path : @common.Uri,
 ) -> @grep_search.EditorHighlights? {
   guard self.explorer_mode is ExplorerSearch else { return None }
-  self.search.editor_highlights(path.0)
+  ctx.relative(path).bind(relative => self.search.editor_highlights(relative.0))
 }
 
 ///|
@@ -122,7 +120,7 @@ fn Doc::uses_diff_surface(self : Doc) -> Bool {
 }
 
 ///|
-fn ReviewState::diff_loading_generation(self : ReviewState) -> Int {
+fn ReviewState::diff_loading_generation(self : ReviewState) -> Int32 {
   if self.generation >= self.working_generation {
     self.generation
   } else {
@@ -131,7 +129,7 @@ fn ReviewState::diff_loading_generation(self : ReviewState) -> Int {
 }
 
 ///|
-fn Doc::diff_pending_generation(self : Doc) -> Int? {
+fn Doc::diff_pending_generation(self : Doc) -> Int32? {
   guard self.diff_is_pending() && self.review is Some(review) else {
     return None
   }
@@ -141,17 +139,17 @@ fn Doc::diff_pending_generation(self : Doc) -> Int? {
 ///|
 fn State::shows_delayed_diff_loading(self : State, doc : Doc) -> Bool {
   guard doc.diff_pending_generation() is Some(generation) else { return false }
-  self.diff_loading_generation == Some(generation)
+  self.diff_loading_generation is Some(loading) && loading == generation
 }
 
 ///|
-const DiffLoadingDelayMilliseconds = 200
+const DiffLoadingDelayMilliseconds = 800
 
 ///|
 fn delayed_diff_loading(
   dispatch : @cmd.Emit[Msg],
-  owner : @interop.ConversationKey,
-  path : @pathx.Relative,
+  owner : @interop.ConversationIdentity,
+  path : @common.Uri,
   doc : Doc,
 ) -> @cmd.Cmd {
   guard doc.diff_pending_generation() is Some(generation) else {
@@ -167,11 +165,8 @@ fn delayed_diff_loading(
 /// The newest working-tree request that owns an auxiliary review reload.
 /// Ordinary documents carry no token; each review reload advances this token
 /// independently of its HEAD request so out-of-order file replies are fenced.
-fn Doc::review_generation(self : Doc) -> Int? {
-  match self.review {
-    Some(review) => Some(review.working_generation)
-    None => None
-  }
+fn Doc::review_generation(self : Doc) -> Int32? {
+  self.review.map(review => review.working_generation)
 }
 
 ///|
@@ -183,9 +178,10 @@ fn Doc::review_generation(self : Doc) -> Int? {
 /// review baseline for the document that is already on screen.
 fn show_tab_impl(
   dispatch : @cmd.Emit[Msg],
+  state : State,
   ctx : Ctx,
   search_highlights : @grep_search.EditorHighlights?,
-  path : @pathx.Relative,
+  path : @common.Uri,
   doc : Doc,
   reload_stale : Bool,
   sync_diagnostics : Bool,
@@ -206,22 +202,24 @@ fn show_tab_impl(
         clear_document(),
         read_file(
           dispatch,
+          cloud?=ctx.cloud_files,
           ctx.owner,
           ctx.request_epoch,
           path,
           doc.name,
           range=None,
-          root=ctx.root(),
         ),
       ])
-    TabLoaded(content~, absolute~, ..) => {
+    TabLoaded(content~, ..) => {
       let show = show_file_in_viewer(
         ctx.owner,
         root=ctx.root(),
+        cloud?=ctx.cloud_files,
         doc.name,
         content,
-        absolute~,
-        relative=path,
+        document=path,
+        live=true,
+        feedback_enabled=ctx.feedback_enabled,
         restore_scroll=true,
         review_original?=doc.quick_diff_original(),
         diff?=doc.visible_diff(),
@@ -238,13 +236,23 @@ fn show_tab_impl(
             ctx.request_epoch,
             root,
             path,
-            absolute,
+            cloud?=ctx.cloud_files,
           ),
         ])
       } else {
         show
       }
     }
+    TabOffice(document~, sig~) =>
+      @cmd.batch([
+        clear_document(),
+        show_office_document(dispatch, ctx.owner, state, path, document, sig),
+      ])
+    TabPdf(document~, sig~) =>
+      @cmd.batch([
+        clear_document(),
+        show_pdf_document(dispatch, state, ctx, path, document, sig),
+      ])
     // A deleted change, or a transiently unreadable working file, can still
     // have a useful textual HEAD side. Show that baseline under explicit
     // review chrome; other unavailable cases use the panel notice overlay.
@@ -254,16 +262,20 @@ fn show_tab_impl(
           show_file_in_viewer(
             ctx.owner,
             root=ctx.root(),
+            cloud?=ctx.cloud_files,
             doc.name,
             content,
-            relative=path,
+            document=path,
+            live=false,
+            feedback_enabled=false,
             restore_scroll=true,
             diff?=doc.visible_diff(),
             search_highlights?,
           )
         _ => clear_document()
       }
-    TabBinary | TabOversized | TabUnavailable(_) => clear_document()
+    TabBinary | TabOversized | TabUnavailable(_) | TabImage(..) =>
+      clear_document()
   }
   // A document that went stale in the background (or was deleted and
   // reappeared) shows what it has and reloads in the same breath; the reply
@@ -276,13 +288,14 @@ fn show_tab_impl(
       show,
       read_file(
         dispatch,
+        cloud?=ctx.cloud_files,
         ctx.owner,
         ctx.request_epoch,
         path,
         doc.name,
         review_generation?=doc.review_generation(),
         range=None,
-        root=ctx.root(),
+        cached_sig?=doc.cloud_signature(ctx.owner),
       ),
     ])
   } else {
@@ -293,12 +306,13 @@ fn show_tab_impl(
 ///|
 fn show_tab(
   dispatch : @cmd.Emit[Msg],
+  state : State,
   ctx : Ctx,
   search_highlights : @grep_search.EditorHighlights?,
-  path : @pathx.Relative,
+  path : @common.Uri,
   doc : Doc,
 ) -> @cmd.Cmd {
-  show_tab_impl(dispatch, ctx, search_highlights, path, doc, true, true)
+  show_tab_impl(dispatch, state, ctx, search_highlights, path, doc, true, true)
 }
 
 ///|
@@ -308,12 +322,13 @@ fn show_tab(
 /// quick-diff baseline or the deleted/unavailable preview.
 fn show_settled_review(
   dispatch : @cmd.Emit[Msg],
+  state : State,
   ctx : Ctx,
   search_highlights : @grep_search.EditorHighlights?,
-  path : @pathx.Relative,
+  path : @common.Uri,
   doc : Doc,
 ) -> @cmd.Cmd {
-  show_tab_impl(dispatch, ctx, search_highlights, path, doc, true, false)
+  show_tab_impl(dispatch, state, ctx, search_highlights, path, doc, true, false)
 }
 
 ///|
@@ -322,12 +337,15 @@ fn show_settled_review(
 /// it must neither start a duplicate file read nor another full `moon check`.
 fn show_pending_review(
   dispatch : @cmd.Emit[Msg],
+  state : State,
   ctx : Ctx,
   search_highlights : @grep_search.EditorHighlights?,
-  path : @pathx.Relative,
+  path : @common.Uri,
   doc : Doc,
 ) -> @cmd.Cmd {
-  show_tab_impl(dispatch, ctx, search_highlights, path, doc, false, false)
+  show_tab_impl(
+    dispatch, state, ctx, search_highlights, path, doc, false, false,
+  )
 }
 
 ///|
@@ -337,18 +355,22 @@ fn show_pending_review(
 /// makes an older in-flight reply harmless.
 fn show_activated_tab(
   dispatch : @cmd.Emit[Msg],
+  state : State,
   ctx : Ctx,
   search_highlights : @grep_search.EditorHighlights?,
-  path : @pathx.Relative,
+  path : @common.Uri,
   doc : Doc,
-  generation : Int,
-) -> (@cmd.Cmd, Doc, Int) {
+  generation : Int32,
+) -> (@cmd.Cmd, Doc, Int32) {
+  let doc = (if doc.stale { doc.prepare_read() } else { doc }).prepare_pdf_runtime(
+    state.pdf_generation + 1,
+  )
   guard doc.stale &&
     !(doc.state is TabLoading) &&
     doc.review is Some(review) &&
     review.selected.has_working_tree_file() else {
     return (
-      show_tab(dispatch, ctx, search_highlights, path, doc),
+      show_tab(dispatch, state, ctx, search_highlights, path, doc),
       doc,
       generation,
     )
@@ -357,16 +379,18 @@ fn show_activated_tab(
   let next_doc = { ..doc, review: Some({ ..review, working_generation, }), }
   (
     @cmd.batch([
-      show_pending_review(dispatch, ctx, search_highlights, path, next_doc),
+      show_pending_review(
+        dispatch, state, ctx, search_highlights, path, next_doc,
+      ),
       read_file(
         dispatch,
+        cloud?=ctx.cloud_files,
         ctx.owner,
         ctx.request_epoch,
         path,
         doc.name,
         review_generation=working_generation,
         range=None,
-        root=ctx.root(),
       ),
     ]),
     next_doc,
@@ -383,40 +407,59 @@ fn show_activated_tab(
 /// breadcrumb row, which needs a viewer remeasure). A plain re-open of an
 /// already-loaded document shows what the table has, exactly like a
 /// tab-strip click; everything else reads the file — so a jump's
-/// `range`/`annotation` ride the reply to be revealed on arrival. A positioned
+/// `range`/`annotation` ride the reply to be revealed on arrival.
 /// Every explicit navigation is echoed through `file_link_generation` so only
 /// the newest one can apply its position to the Viewer. A transcript link
 /// supplies the generation captured before its host lookup; direct file,
 /// symbol, and mention opens use the current generation. An older reply may
 /// still finish a loading document, but without its position.
-pub fn open_document(
+fn open_document(
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
-  path : @pathx.Relative,
+  path : @common.Uri,
   name~ : String,
-  file_link_generation? : Int,
+  file_link_generation? : Int32,
   range~ : @common.Range?,
   annotation? : String,
   had_active~ : Bool,
 ) -> (@cmd.Cmd, State) {
   guard ctx.placement_ready() else { return (@cmd.none, state) }
-  let state = { ..state, highlighted: None, }
-  // Opening the path from Files, Quick Open, navigation, or a mention leaves
-  // review mode. If the same Viewer model stays attached, the show below
-  // clears its resource-keyed quick-diff baseline without replacing content.
+  // A deletion has no working file to read or position a link in. Reuse its
+  // review activation so both pending and loaded baselines stay in Diff;
+  // reading the missing path would replace TabDeleted with TabReadFailed.
+  if state.docs.get(path) is Some({ review: Some(review), .. }) &&
+    !review.selected.has_working_tree_file() {
+    return open_changed_document(
+      dispatch,
+      state,
+      ctx,
+      review.selected,
+      had_active~,
+    )
+  }
+  let state = { ..state.invalidate_review_hunk_surface(), highlighted: None, }
+  // Files and Search select Content on this document. Retain a known
+  // comparison so its Diff control remains an explicit return path.
+  // TODO(diff-search): Preserve a file's selected Diff view when opening a
+  // workspace search result. First route match highlights and range reveal to
+  // the comparison's modified side, including Token/Tree fragment coordinates
+  // and hidden context. Until then, Content is the surface that can show the
+  // requested match; changing this flag alone would navigate a hidden viewer.
   let state = match state.docs.get(path) {
-    Some({ review: Some(_), .. }) => {
+    Some({ review: Some(review), .. } as doc) => {
       let docs = state.docs.copy()
-      let doc = docs[path]
-      docs[path] = { ..doc, review: None, }
+      docs[path] = {
+        ..doc,
+        review: Some({ ..review, view_mode: ReviewSource, }),
+      }
       { ..state, docs, }
     }
     _ => state
   }
   // A position-bearing open (Search, go-to-definition, or an annotation
   // jump) needs a visible text model so its range can be revealed. Plain file
-  // and tab opens retain this tab's explicit selection, with Diagram as the
+  // and tab opens retain this tab's explicit selection, with Source as the
   // default for a newly opened `.mbti`.
   let state = if uses_mbti_presentation(name) &&
     (range is Some(_) || annotation is Some(_)) {
@@ -434,7 +477,9 @@ pub fn open_document(
   } else {
     state
   }
-  let clear_review = if ctx.active_file == Some(path) {
+  let clear_review = if ctx.active_file is Some(active) &&
+    active == path &&
+    !(state.docs.get(path) is Some({ review: Some(_), .. })) {
     // Always clear the displayed resource, even when this path has no cached
     // `Doc`: a reviewed tab can be closed while another dock kind is active,
     // leaving its hidden Viewer model alive until the next file opens. Do not
@@ -459,24 +504,37 @@ pub fn open_document(
     | TabReadFailed(_)
     | TabUnavailable(_)
     | TabDeleted)) {
-    let show = show_tab(
+    let (show, doc, review_generation) = show_activated_tab(
       dispatch,
+      state,
       ctx,
-      state.editor_search_highlights(path),
+      state.editor_search_highlights(ctx, path),
       path,
       doc,
+      state.review_generation,
     )
-    // Gaining the first active tab reveals the breadcrumb row, and the
-    // narrow drill-down closing the tree reveals a viewer that was last
-    // measured while hidden — both need a remeasure alongside the show.
-    let cmd = if !had_active || (state.tree_open && ctx.narrow) {
+    let state = state.record_pdf_generation(doc)
+    let docs = state.docs.copy()
+    docs[path] = doc
+    // Gaining the first active tab reveals the breadcrumb row. Closing the
+    // tree for a narrow drill-down also changes the viewer's space;
+    // both need a remeasure alongside the show.
+    let cmd = if !had_active ||
+      (state.tree_open && ctx.narrow) ||
+      doc.review is Some(_) {
       @cmd.batch([clear_review, show, request_viewer_remeasure()])
     } else {
       @cmd.batch([clear_review, show])
     }
     return (
       cmd,
-      { ..state, error: None, tree_open: state.tree_open && !ctx.narrow, },
+      {
+        ..state,
+        docs,
+        review_generation,
+        error: None,
+        tree_open: state.tree_open && !ctx.narrow,
+      },
     )
   }
   let docs = state.docs.copy()
@@ -488,7 +546,7 @@ pub fn open_document(
       // classified as a non-file entry. Leave that sentinel before starting
       // the read so its reply is distinguishable from an older in-flight read.
       docs[path] = { name, state: TabLoading, review: None, stale: false, }
-    _ => ()
+    Some(doc) => docs[path] = doc.prepare_read()
   }
   // Direct file/symbol/mention opens arrive without a captured transcript
   // generation, but root already advanced the same navigation token before
@@ -497,28 +555,50 @@ pub fn open_document(
   let read_generation = Some(
     file_link_generation.unwrap_or(state.file_link_generation),
   )
+  // A positioned Content open keeps its review, so it needs a paired-read
+  // token too. A late read from the previous navigation must not move it back.
+  let (review_generation, working_generation) = match docs.get(path) {
+    Some({ review: Some(review), .. } as doc) => {
+      let generation = state.review_generation + 1
+      docs[path] = {
+        ..doc,
+        review: Some({ ..review, working_generation: generation, }),
+      }
+      (generation, Some(generation))
+    }
+    _ => (state.review_generation, None)
+  }
   let read = read_file(
     dispatch,
+    cloud?=ctx.cloud_files,
     ctx.owner,
     ctx.request_epoch,
     path,
     name,
     file_link_generation?=read_generation,
+    review_generation?=working_generation,
     range~,
     annotation?,
-    root=ctx.root(),
   )
   // Gaining the first active tab reveals the breadcrumb row, and the narrow
   // drill-down closing the tree reveals a hidden-measured viewer — either
   // way the viewer must remeasure before the reply's document lands.
-  let cmd = if !had_active || (state.tree_open && ctx.narrow) {
+  let cmd = if !had_active ||
+    (state.tree_open && ctx.narrow) ||
+    working_generation is Some(_) {
     @cmd.batch([clear_review, read, request_viewer_remeasure()])
   } else {
     @cmd.batch([clear_review, read])
   }
   (
     cmd,
-    { ..state, docs, error: None, tree_open: state.tree_open && !ctx.narrow, },
+    {
+      ..state,
+      docs,
+      review_generation,
+      error: None,
+      tree_open: state.tree_open && !ctx.narrow,
+    },
   )
 }
 
@@ -538,24 +618,43 @@ pub fn open_changed_document(
   guard ctx.placement_ready() && change.selectable() else {
     return (@cmd.none, state)
   }
-  let state = { ..state, highlighted: None, }
-  let path = change.path
+  guard ctx.resource(change.path) is Some(path) else {
+    return (@cmd.none, state)
+  }
+  let reusing_exact_review = state.docs
+    .get(path)
+    .map(doc => doc.review is Some({ selected, .. }) && selected == change)
+    .unwrap_or(false)
+  let state = {
+    ..(if reusing_exact_review {
+      state.clear_review_active_hunk()
+    } else {
+      state.invalidate_review_hunk_surface()
+    }),
+    highlighted: None,
+    change_tree_collapsed: state.change_tree_collapsed.filter(dir => {
+      !change.path.0.has_prefix(dir.0 + "/")
+    }),
+  }
   // Selecting a Changes row is activation, not a manual reload. Reuse the
   // exact cached review (including one whose paired reads are still pending)
   // so repeated clicks cannot replace its generation, clear its DiffEditor
   // models, and briefly paint an empty comparison. Exact row identity matters:
   // Git can legitimately expose two different reviews for the same path.
   if state.docs.get(path) is Some(doc) &&
-    doc.review is Some({ selected, .. }) &&
-    selected == change {
+    doc.review is Some(review) &&
+    review.selected == change {
+    let doc = { ..doc, review: Some({ ..review, view_mode: ReviewDiff, }), }
     let (show, next_doc, review_generation) = show_activated_tab(
       dispatch,
+      state,
       ctx,
-      state.editor_search_highlights(path),
+      state.editor_search_highlights(ctx, path),
       path,
       doc,
       state.review_generation,
     )
+    let state = state.record_pdf_generation(next_doc)
     let docs = state.docs.copy()
     docs[path] = next_doc
     let cmds = [show, delayed_diff_loading(dispatch, ctx.owner, path, next_doc)]
@@ -573,7 +672,7 @@ pub fn open_changed_document(
       },
     )
   }
-  let name = basename(path)
+  let name = @resource.label(path)
   let generation = state.review_generation + 1
   let docs = state.docs.copy()
   let doc_state = if change.has_working_tree_file() {
@@ -582,8 +681,8 @@ pub fn open_changed_document(
     // and restores the tab's scroll position. Other states need the fresh
     // read before they can become a working document.
     match docs.get(path) {
-      Some({ state: TabLoaded(content~, absolute~, sig~), .. }) =>
-        TabLoaded(content~, absolute~, sig~)
+      Some({ state: TabLoaded(content~, sig~), .. }) =>
+        TabLoaded(content~, sig~)
       _ => TabLoading
     }
   } else {
@@ -603,7 +702,7 @@ pub fn open_changed_document(
       generation,
       working_generation: generation,
       baseline,
-      view_mode: state.review_view_mode,
+      view_mode: ReviewDiff,
       selected: change,
     }),
     // A cached document can already be behind the filesystem when the row is
@@ -619,7 +718,7 @@ pub fn open_changed_document(
   docs[path] = review_doc
   let cmds = []
   if !missing_rename_source {
-    let source = change.original_path.unwrap_or(path)
+    let source = change.original_path.unwrap_or(change.path)
     cmds.push(
       read_git_original(
         dispatch,
@@ -629,6 +728,8 @@ pub fn open_changed_document(
         generation,
         revision=state.changes_head,
         workspace=ctx.workspace(),
+        cloud?=ctx.cloud_files,
+        locale=ctx.locale,
       ),
     )
   }
@@ -641,8 +742,9 @@ pub fn open_changed_document(
       cmds.push(
         show_pending_review(
           dispatch,
+          state,
           ctx,
-          state.editor_search_highlights(path),
+          state.editor_search_highlights(ctx, path),
           path,
           review_doc,
         ),
@@ -656,8 +758,9 @@ pub fn open_changed_document(
       cmds.push(
         show_pending_review(
           dispatch,
+          state,
           ctx,
-          state.editor_search_highlights(path),
+          state.editor_search_highlights(ctx, path),
           path,
           review_doc,
         ),
@@ -666,13 +769,13 @@ pub fn open_changed_document(
     cmds.push(
       read_file(
         dispatch,
+        cloud?=ctx.cloud_files,
         ctx.owner,
         ctx.request_epoch,
         path,
         name,
         review_generation=generation,
         range=None,
-        root=ctx.root(),
       ),
     )
   } else {
@@ -759,7 +862,7 @@ fn selected_review_change(
     return availability_match
   }
   if candidates.length() == 1 &&
-    previous_files.filter(change => change.path == selected.path).length() <= 1 {
+    previous_files.count_if(change => change.path == selected.path) <= 1 {
     // A sole row can legitimately cross the working-file boundary (modified
     // to deleted, or deleted back to modified). It is only safe to infer that
     // transition when the previous authoritative inventory did not contain a
@@ -799,10 +902,10 @@ fn reconcile_reviews_after_changes(
   head~ : String?,
   head_changed~ : Bool,
   restart_incomplete~ : Bool,
-) -> (Array[@cmd.Cmd], Map[@pathx.Relative, Doc], Int) {
+) -> (Array[@cmd.Cmd], Map[@common.Uri, Doc], Int32) {
   let docs = state.docs.copy()
   let cmds : Array[@cmd.Cmd] = []
-  let restat_paths : Array[@pathx.Relative] = []
+  let restat_paths : Array[@common.Uri] = []
   let mut review_generation = state.review_generation
   for path, doc in state.docs {
     guard doc.review is Some(review) else { continue }
@@ -825,21 +928,22 @@ fn reconcile_reviews_after_changes(
           cmds.push(
             read_file(
               dispatch,
+              cloud?=ctx.cloud_files,
               ctx.owner,
               ctx.request_epoch,
               path,
               doc.name,
               range=None,
-              root=ctx.root(),
             ),
           )
         }
-        if ctx.active_file == Some(path) {
+        if ctx.active_file is Some(active) && active == path {
           cmds.push(
             show_tab(
               dispatch,
+              state,
               ctx,
-              state.editor_search_highlights(path),
+              state.editor_search_highlights(ctx, path),
               path,
               ordinary,
             ),
@@ -858,12 +962,13 @@ fn reconcile_reviews_after_changes(
           stale: false,
         }
         docs[path] = ordinary
-        if ctx.active_file == Some(path) {
+        if ctx.active_file is Some(active) && active == path {
           cmds.push(
             show_tab(
               dispatch,
+              state,
               ctx,
-              state.editor_search_highlights(path),
+              state.editor_search_highlights(ctx, path),
               path,
               ordinary,
             ),
@@ -944,7 +1049,7 @@ fn reconcile_reviews_after_changes(
         }
         docs[path] = refreshed
         if !missing_rename_source {
-          let source = change.original_path.unwrap_or(path)
+          let source = change.original_path.unwrap_or(change.path)
           cmds.push(
             read_git_original(
               dispatch,
@@ -954,18 +1059,23 @@ fn reconcile_reviews_after_changes(
               generation,
               revision=head,
               workspace=ctx.workspace(),
+              cloud?=ctx.cloud_files,
+              locale=ctx.locale,
             ),
           )
         }
         if has_working_file {
-          if ctx.active_file == Some(path) && !(doc.state is TabLoading) {
+          if ctx.active_file is Some(active) &&
+            active == path &&
+            !(doc.state is TabLoading) {
             // Keep the previous working text visible while its replacement is
             // in flight, but clear the old gutter until both new sides settle.
             cmds.push(
               show_pending_review(
                 dispatch,
+                state,
                 ctx,
-                state.editor_search_highlights(path),
+                state.editor_search_highlights(ctx, path),
                 path,
                 { ..refreshed, state: doc.state, },
               ),
@@ -974,23 +1084,24 @@ fn reconcile_reviews_after_changes(
           cmds.push(
             read_file(
               dispatch,
+              cloud?=ctx.cloud_files,
               ctx.owner,
               ctx.request_epoch,
               path,
               doc.name,
               review_generation=generation,
               range=None,
-              root=ctx.root(),
             ),
           )
-        } else if ctx.active_file == Some(path) {
+        } else if ctx.active_file is Some(active) && active == path {
           // Clear the old gutter immediately while the new HEAD side loads;
           // deleted previews switch back to their precise loading notice.
           cmds.push(
             show_tab(
               dispatch,
+              state,
               ctx,
-              state.editor_search_highlights(path),
+              state.editor_search_highlights(ctx, path),
               path,
               refreshed,
             ),
@@ -1001,13 +1112,17 @@ fn reconcile_reviews_after_changes(
   }
   if !restat_paths.is_empty() {
     cmds.push(
-      stat_files(
-        dispatch,
-        ctx.owner,
-        state.request_epoch,
-        restat_paths,
-        root=ctx.root(),
-      ),
+      ctx.owner
+      .host()
+      .map_or(@cmd.none, host => {
+        stat_files(
+          dispatch,
+          host,
+          state.request_epoch,
+          restat_paths,
+          recheck_diagnostics=true,
+        )
+      }),
     )
   }
   (cmds, docs, review_generation)
@@ -1022,10 +1137,11 @@ pub fn open_file(
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
-  path : @pathx.Relative,
-  file_link_generation? : Int,
+  path : @common.Uri,
+  file_link_generation? : Int32,
   range~ : @common.Range?,
   annotation? : String,
+  office_target? : @office_location.Target,
   had_active~ : Bool,
 ) -> (@cmd.Cmd, State) {
   let (cmd, state) = open_document(
@@ -1033,12 +1149,22 @@ pub fn open_file(
     state,
     ctx,
     path,
-    name=basename(path),
+    name=@resource.label(path),
     file_link_generation?,
     range~,
     annotation?,
     had_active~,
   )
+  let state = {
+    ..state,
+    office_navigation: office_target.map(target => {
+      owner: ctx.owner,
+      epoch: state.request_epoch,
+      generation: state.file_link_generation,
+      path,
+      target,
+    }),
+  }
   (@cmd.batch([mount_cmds(dispatch), cmd]), state)
 }
 
@@ -1050,24 +1176,25 @@ pub fn activate(
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
-  path : @pathx.Relative,
+  path : @common.Uri,
 ) -> (@cmd.Cmd, State) {
   guard ctx.placement_ready() && state.docs.get(path) is Some(doc) else {
     return (@cmd.none, state)
   }
-  let state = { ..state, highlighted: None, }
+  let state = { ..state.invalidate_review_hunk_surface(), highlighted: None, }
   let (show, doc, review_generation) = show_activated_tab(
     dispatch,
+    state,
     ctx,
-    state.editor_search_highlights(path),
+    state.editor_search_highlights(ctx, path),
     path,
     doc,
     state.review_generation,
   )
+  let state = state.record_pdf_generation(doc)
   let docs = state.docs.copy()
   docs[path] = doc
-  // The narrow drill-down closing the tree reveals a viewer that was last
-  // measured while hidden; it must remeasure with the show.
+  // Closing the tree changes the space available to the activated viewer.
   let cmd = if state.tree_open && ctx.narrow {
     @cmd.batch([show, request_viewer_remeasure()])
   } else {
@@ -1088,16 +1215,16 @@ pub fn activate(
 ///|
 /// Drop `path`'s document after its dock tab closed. `next`, when the closed
 /// tab owned the screen, is the file the dock promoted (`None` when the
-/// strip emptied — the viewer falls back to the placeholder, and the tree is
-/// forced open so the panel is never a dead pane). The closed document's
+/// strip emptied — the view shows the file picker without changing the
+/// manual tree preference). The closed document's
 /// parked scroll is forgotten after the neighbor's show re-parks the
 /// outgoing document.
 pub fn close_document(
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
-  path : @pathx.Relative,
-  next~ : @pathx.Relative?,
+  path : @common.Uri,
+  next~ : @common.Uri?,
   was_active~ : Bool,
 ) -> (@cmd.Cmd, State) {
   let docs = state.docs.copy()
@@ -1113,15 +1240,7 @@ pub fn close_document(
   // promoting its neighbor must not address the missing checkout. Recovery's
   // sync pass restores whichever surviving tab the dock made active.
   if !ctx.placement_ready() {
-    let state = {
-      ..state,
-      docs,
-      tree_open: if was_active && next is None {
-        true
-      } else {
-        state.tree_open
-      },
-    }
+    let state = { ..state, docs, }
     let cmd = if was_active && next is None {
       @cmd.batch([
         clear_document(),
@@ -1139,12 +1258,14 @@ pub fn close_document(
       if docs.get(next_path) is Some(doc) {
         let (show, doc, review_generation) = show_activated_tab(
           dispatch,
+          state,
           ctx,
-          state.editor_search_highlights(next_path),
+          state.editor_search_highlights(ctx, next_path),
           next_path,
           doc,
           state.review_generation,
         )
+        let state = state.record_pdf_generation(doc)
         docs[next_path] = doc
         (
           @cmd.batch([show, forget_view_state(path)]),
@@ -1153,9 +1274,9 @@ pub fn close_document(
       } else {
         (forget_view_state(path), { ..state, docs, })
       }
-    // The last tab: fall back to the placeholder and force the tree open so
-    // the panel is never a dead pane. Losing the active tab also hides the
-    // breadcrumb row, so the viewer must remeasure.
+    // The last tab falls back to the picker. Its tree is derived by the view;
+    // keep the manual preference for the next document. Losing the active tab
+    // also hides the breadcrumb row, so the viewer must remeasure.
     None =>
       (
         @cmd.batch([
@@ -1163,7 +1284,7 @@ pub fn close_document(
           forget_view_state(path),
           request_viewer_remeasure(),
         ]),
-        { ..state, docs, tree_open: true, },
+        { ..state, docs, },
       )
   }
 }
@@ -1282,24 +1403,25 @@ fn package_graph_input(path : @pathx.Relative) -> Bool {
 fn active_moonbit_diagnostics(
   dispatch : @cmd.Emit[Msg],
   owner : @interop.ConversationKey,
-  epoch : Int,
+  epoch : Int32,
   root : @common.Uri?,
-  docs : Map[@pathx.Relative, Doc],
-  active : @pathx.Relative?,
+  docs : Map[@common.Uri, Doc],
+  active : @common.Uri?,
 ) -> @cmd.Cmd? {
   guard root is Some(root) &&
     active is Some(active) &&
-    docs.get(active) is Some({ name, state: TabLoaded(absolute~, ..), .. }) &&
+    docs.get(active) is Some({ name, state: TabLoaded(..), .. }) &&
     language_id(name) == "moonbit" else {
     return None
   }
-  Some(request_diagnostics(dispatch, owner, epoch, root, active, absolute))
+  Some(request_diagnostics(dispatch, @interop.Host(owner), epoch, root, active))
 }
 
 ///|
 fn moonbit_check_input(path : @pathx.Relative) -> Bool {
   let text = path.0
-  if text.has_suffix(".mbt") ||
+  if text.has_suffix(".mbtx") ||
+    text.has_suffix(".mbt") ||
     text.has_suffix(".mbti") ||
     text.has_suffix(".mbt.md") {
     return true
@@ -1339,7 +1461,7 @@ fn FileIndex::invalidate(self : FileIndex) -> (FileIndex, Bool) {
 }
 
 ///|
-/// Settle a successful Host scan. The Bool asks the caller to spend a watcher
+/// Settle a successful workspace scan. The Bool asks the caller to spend a watcher
 /// event that arrived while the completed request was running.
 fn FileIndex::loaded(
   self : FileIndex,
@@ -1399,16 +1521,28 @@ fn FileIndex::failed(self : FileIndex) -> (FileIndex, Bool) {
 /// while the panel is hidden, so empty directories and paths beyond the
 /// bounded result can still invalidate the cached path set.
 fn State::watched_paths(self : State, ctx : Ctx) -> WatchedPaths? {
+  guard ctx.owner is @interop.Host(owner) else { return None }
   guard ctx.root() is Some(root) else { return None }
   let index_live = self.index is IndexLoading(..) ||
     self.index is IndexReady(..)
+  let previews = ctx.preview_files.filter_map(file => ctx.relative(file))
   if ctx.placement is None ||
     ctx.placement is Some(@interop.MissingWorktree(..)) ||
-    (!ctx.panel_open && ctx.open_files.is_empty() && !index_live) ||
-    ctx.owner.session.is_empty() {
+    (
+      !ctx.panel_open &&
+      ctx.open_files.is_empty() &&
+      previews.is_empty() &&
+      !index_live
+    ) ||
+    ctx.owner.session().is_empty() {
     return None
   }
-  let files = ctx.open_files.copy()
+  let files = ctx.open_files.filter_map(file => ctx.relative(file))
+  for path in previews {
+    if !files.contains(path) {
+      files.push(path)
+    }
+  }
   files.sort_by((left, right) => left.0.lexical_compare(right.0))
   let recursive = index_live
   let files = if recursive {
@@ -1417,10 +1551,7 @@ fn State::watched_paths(self : State, ctx : Ctx) -> WatchedPaths? {
     files
   }
   let directories = if ctx.panel_open {
-    let directories = []
-    if !directories.contains(@pathx.Relative::root()) {
-      directories.push(@pathx.Relative::root())
-    }
+    let directories = [@pathx.Relative::root()]
     for directory in self.expanded {
       if !directories.contains(directory) {
         directories.push(directory)
@@ -1438,14 +1569,14 @@ fn State::watched_paths(self : State, ctx : Ctx) -> WatchedPaths? {
   } else {
     []
   }
-  Some({ owner: ctx.owner, root, files, directories, recursive, })
+  Some({ owner, root, files, directories, recursive, })
 }
 
 ///|
 /// The opaque token echoed by host watcher notifications. The namespace keeps
 /// the counter unique across frontend reloads.
-fn Ctx::watch_identity(self : Ctx, generation : Int) -> String {
-  self.watch_namespace + ":" + generation.to_string()
+fn Ctx::watch_identity(self : Ctx, generation : Int32) -> String {
+  "\{self.watch_namespace}:\{generation}"
 }
 
 ///|
@@ -1537,7 +1668,8 @@ fn explorer_visible(state : State, ctx : Ctx) -> Bool {
 
 ///|
 fn changes_visible(state : State, ctx : Ctx) -> Bool {
-  explorer_visible(state, ctx) && state.explorer_mode is ExplorerChanges
+  ctx.cloud_overview_open ||
+  (explorer_visible(state, ctx) && state.explorer_mode is ExplorerChanges)
 }
 
 ///|
@@ -1570,8 +1702,9 @@ fn changes_live(state : State, ctx : Ctx) -> Bool {
 /// the host that lost it.
 fn changes_poll_wanted(state : State, ctx : Ctx) -> Bool {
   ctx.checkout_ready() &&
-  state.owner == Some(ctx.owner) &&
-  !ctx.owner.session.is_empty() &&
+  state.owner is Some(state_owner) &&
+  state_owner == ctx.owner &&
+  !ctx.owner.session().is_empty() &&
   changes_live(state, ctx) &&
   state.changes is ChangeListReady(repository=true, refreshing=false, ..)
 }
@@ -1602,12 +1735,20 @@ pub fn subscriptions(
   dispatch : @cmd.Emit[Msg],
 ) -> @sub.Sub {
   @sub.batch([
+    if !state.polled_files(ctx).is_empty() {
+      @sub.every(2000, dispatch(RefreshExternalFiles))
+    } else {
+      @sub.none
+    },
     changes_poll_subscription(state, ctx, dispatch),
-    semantic_review_navigation_subscription(state, ctx, dispatch),
-    state.search.subscription(
-      ctx.search_input(),
-      dispatch.map(msg => Search(msg)),
-    ),
+    cloud_files_subscription(ctx, dispatch),
+    review_diff_navigation_subscription(state, ctx, dispatch),
+    review_context_dismiss_subscription(),
+    match ctx.search_input() {
+      Some(input) =>
+        state.search.subscription(input, dispatch.map(msg => Search(msg)))
+      None => @sub.none
+    },
   ])
 }
 
@@ -1672,17 +1813,12 @@ fn review_needs_unknown_head_refresh(
 /// without rereading the working file or flashing the gutter every poll.
 fn refresh_unknown_head_reviews(
   dispatch : @cmd.Emit[Msg],
-  docs : Map[@pathx.Relative, Doc],
-  review_generation : Int,
-  background_review_requests : Map[@pathx.Relative, Int],
+  docs : Map[@common.Uri, Doc],
+  review_generation : Int32,
+  background_review_requests : Map[@common.Uri, Int32],
   ctx : Ctx,
   files : Array[ChangedFile],
-) -> (
-  Array[@cmd.Cmd],
-  Map[@pathx.Relative, Doc],
-  Int,
-  Map[@pathx.Relative, Int],
-) {
+) -> (Array[@cmd.Cmd], Map[@common.Uri, Doc], Int32, Map[@common.Uri, Int32]) {
   let docs = docs.copy()
   let background_review_requests = background_review_requests.copy()
   let cmds = []
@@ -1699,7 +1835,7 @@ fn refresh_unknown_head_reviews(
         None => continue
       }
     } else {
-      path
+      review.selected.path
     }
     review_generation += 1
     let generation = review_generation
@@ -1715,6 +1851,8 @@ fn refresh_unknown_head_reviews(
         background=true,
         revision=None,
         workspace=ctx.workspace(),
+        cloud?=ctx.cloud_files,
+        locale=ctx.locale,
       ),
     )
   }
@@ -1731,7 +1869,11 @@ fn refresh_changes(
   state : State,
   ctx : Ctx,
 ) -> (@cmd.Cmd, State) {
-  guard state.owner == Some(ctx.owner) && !ctx.owner.session.is_empty() else {
+  let owner = ctx.owner
+
+  guard state.owner is Some(state_owner) &&
+    state_owner == ctx.owner &&
+    !owner.session().is_empty() else {
     return (@cmd.none, state)
   }
   match state.changes {
@@ -1767,9 +1909,11 @@ fn refresh_changes(
         (
           list_changes(
             dispatch,
-            ctx.owner,
+            owner,
             generation,
             workspace=ctx.workspace(),
+            cloud?=ctx.cloud_files,
+            locale=ctx.locale,
           ),
           {
             ..state,
@@ -1786,7 +1930,14 @@ fn refresh_changes(
     ChangeListIdle | ChangeListFailed(_) => {
       let generation = state.changes_generation + 1
       (
-        list_changes(dispatch, ctx.owner, generation, workspace=ctx.workspace()),
+        list_changes(
+          dispatch,
+          owner,
+          generation,
+          workspace=ctx.workspace(),
+          cloud?=ctx.cloud_files,
+          locale=ctx.locale,
+        ),
         {
           ..state,
           changes: ChangeListLoading(refresh_again=false),
@@ -1811,6 +1962,7 @@ fn sync_package_graph(
     ctx.panel_open &&
     ctx.active_history_diff is None &&
     ctx.active_file is Some(path) &&
+    ctx.relative(path) is Some(_) &&
     state.docs.get(path) is Some(doc) &&
     doc.review is None &&
     uses_moon_mod_presentation(doc.name) &&
@@ -1831,14 +1983,7 @@ fn sync_package_graph(
             { ..state, package_graphs, package_graph_generation: generation, },
             @cmd.batch([
               show_package_graph_in_viewer(graph),
-              read_package_graph(
-                dispatch,
-                ctx.owner,
-                ctx.request_epoch,
-                path,
-                generation,
-                root=ctx.root(),
-              ),
+              read_package_graph(dispatch, ctx, path, generation),
             ]),
           )
         }
@@ -1849,8 +1994,8 @@ fn sync_package_graph(
 ///|
 /// Reconcile the file subsystem with the active conversation after every
 /// message: rebuild the document table and drop the tree cache when the
-/// conversation changed (the dock parks/restores strip identities; this side
-/// re-seeds documents from the fresh `Ctx` projection), list the concrete
+/// conversation changed (restoring settled Cloud documents for its open tabs
+/// and seeding Host documents from the fresh `Ctx` projection), list the concrete
 /// root once its path is known, and keep the host's file watcher pointed at
 /// that root. The main update runs this post-dispatch — after the
 /// dock's own sync, so the projection is already the new conversation's.
@@ -1863,6 +2008,7 @@ pub fn sync(
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
+  review_context~ : Array[@mention_context.ReviewChanges] = [],
 ) -> (State, @cmd.Cmd) {
   let checkout_ready = ctx.checkout_ready()
   let owner_changed = state.owner != Some(ctx.owner)
@@ -1870,7 +2016,8 @@ pub fn sync(
   // may happen after that owner's initial transcript click. Every later owner
   // replacement is a real navigation boundary.
   let owner_replaced = state.owner is Some(_) && owner_changed
-  let same_owner = state.owner == Some(ctx.owner)
+  let same_owner = state.owner is Some(current_owner) &&
+    current_owner == ctx.owner
   // Missing/unresolved are availability changes, not automatically a new
   // checkout. A live managed worktree and its missing form share the same
   // project/name identity so reviews and dock documents can park and recover;
@@ -1879,16 +2026,22 @@ pub fn sync(
   // `ReconciledPlacement`), so a conversation that comes back as a different
   // checkout — another client unbound its worktree while this connection was
   // down — reroots instead of restoring the previous checkout's documents.
+  let cloud_epoch = ctx.cloud_files.map(files => files.epoch)
   let placement_identity_changed = same_owner &&
-    (match (state.placement.identity(), ctx.placement) {
-      (Some(previous), Some(current)) => !previous.same_identity(current)
-      (None, _) | (Some(_), None) => false
-    })
-  let parking_existing_owner = !checkout_ready &&
+    (
+      state.cloud_epoch != cloud_epoch ||
+      (match (state.placement.identity(), ctx.placement) {
+        (Some(previous), Some(current)) => !previous.same_identity(current)
+        (None, _) | (Some(_), None) => false
+      })
+    )
+  let parking_existing_owner = ctx.owner.host() is Some(_) &&
+    !checkout_ready &&
     same_owner &&
     !placement_identity_changed &&
     !state.placement.is_parked()
-  let restoring_existing_owner = checkout_ready &&
+  let restoring_existing_owner = ctx.owner.host() is Some(_) &&
+    checkout_ready &&
     same_owner &&
     state.placement.is_parked() &&
     !placement_identity_changed
@@ -1900,7 +2053,7 @@ pub fn sync(
       owner_changed || placement_identity_changed || parking_existing_owner
     ) &&
     !(state.index is IndexEmpty) &&
-    state.owner is Some(old_owner) &&
+    state.owner is Some(@interop.Host(old_owner)) &&
     state.placement.identity().bind(value => value.checkout_root())
     is Some(old_root) {
     @files.Request(old_owner.channel, old_owner.session, Some(old_root)).retire()
@@ -1928,17 +2081,9 @@ pub fn sync(
     state.watch_generation
   }
   let reroot_watch_identity = ctx.watch_identity(reroot_watch_generation)
-  // When the active conversation changes, drop the cached tree *and* the
-  // viewer's open document — the viewer is imperative state outside the
-  // model, so it would otherwise keep showing the previous conversation's
-  // file. The dock has already parked the outgoing strip and restored this
-  // conversation's; the document table is rebuilt from the projection —
-  // identities only, every entry `TabLoading` until a read lands. This runs
-  // even while the panel is closed: `with_watch` follows `ctx.owner`
-  // whenever open files remain, so leaving the documents rooted in the
-  // previous conversation would have the next fs_changed stat their paths
-  // against the new conversation's root — marking hidden documents
-  // deleted/stale for files that never moved.
+  // Retire the mounted viewer and tree at an owner boundary. Cloud document
+  // data follows the dock's still-open bookmarks; Host documents keep their
+  // checkout lifecycle. Request epochs advance independently of either cache.
   let (state, reroot_cmd) = if same_owner && !placement_identity_changed {
     // The real owner remains stable across an unresolved/missing checkout so
     // its review selection survives. Clear the imperative Viewer exactly once
@@ -1946,13 +2091,30 @@ pub fn sync(
     // every host-backed action parked until placement is healthy again.
     (state, if parking_existing_owner { clear_viewer() } else { @cmd.none })
   } else {
-    let docs : Map[@pathx.Relative, Doc] = Map([])
-    for path in ctx.open_files {
-      docs[path] = {
-        name: basename(path),
-        state: TabLoading,
-        review: None,
-        stale: false,
+    let (docs, cloud_documents) = if owner_changed {
+      state.switch_documents(ctx.owner, ctx.open_files)
+    } else {
+      // A credential/placement change retires content, even for the same URI.
+      let empty = { ..state, owner: None, cloud_documents: Map([]), }
+      let (docs, _) = empty.switch_documents(ctx.owner, ctx.open_files)
+      (docs, state.cloud_documents)
+    }
+    // Parked Cloud tabs retain text, but requests from their previous visit
+    // must not settle a restored review, including an A → B → A switch.
+    let mut review_generation = state.review_generation
+    if ctx.owner is @interop.Cloud(..) {
+      for path, doc in docs {
+        if doc.review is Some(review) {
+          review_generation += 1
+          docs[path] = {
+            ..doc,
+            review: Some({
+              ..review,
+              generation: review_generation,
+              working_generation: review_generation,
+            }),
+          }
+        }
       }
     }
     let cmds = [clear_viewer()]
@@ -1971,33 +2133,50 @@ pub fn sync(
     }
     // A hidden panel's restored active document is not worth a read yet; it
     // stays TabLoading and the panel-open toggle reads it on reopen.
-    if checkout_ready &&
+    if ctx.owner is @interop.Host(_) &&
+      checkout_ready &&
       ctx.panel_open &&
       ctx.active_file is Some(path) &&
       docs.contains(path) {
       cmds.push(
         read_file(
           dispatch,
+          cloud?=ctx.cloud_files,
           ctx.owner,
           ctx.request_epoch,
           path,
-          basename(path),
+          @resource.label(path),
           range=None,
-          root=ctx.root(),
         ),
       )
     }
     (
       {
         ..State::empty(),
+        github_review: state.github_review,
         owner: Some(ctx.owner),
+        cloud_epoch,
+        cloud_surface_epoch: state.cloud_surface_epoch + 1,
+        download_generation: state.download_generation,
+        cloud_documents,
         // A new incarnation must not inherit the identity it replaced, so this
         // reconciles from `PlacementUnknown` rather than the outgoing value.
         placement: PlacementUnknown.reconcile(ctx.placement),
         tree_open: state.tree_open,
+        office_zoom: state.office_zoom,
+        office_zoom_preferences: state.office_zoom_preferences,
+        office_slide_notes: state.office_slide_notes,
+        office_notes_open: state.office_notes_open,
+        office_outlines: state.office_outlines,
+        office_pages_open: state.office_pages_open,
+        office_pages_tab: state.office_pages_tab,
+        pdf_invert_dark: state.pdf_invert_dark,
+        office_query: state.office_query,
+        office_prefer_system_fonts: state.office_prefer_system_fonts,
+        pdf_generation: state.pdf_generation,
+        excel_copy_generation: state.excel_copy_generation,
         explorer_mode: state.explorer_mode,
         search: state.search.reset_checkout(),
-        review_view_mode: state.review_view_mode,
         review_diff_layout: state.review_diff_layout,
         review_diff_mode: state.review_diff_mode,
         review_diff_ignore_comments: state.review_diff_ignore_comments,
@@ -2020,7 +2199,7 @@ pub fn sync(
         } else {
           state.file_link_generation
         },
-        review_generation: state.review_generation,
+        review_generation,
         package_graph_generation: state.package_graph_generation + 1,
         git_graph_generation: if owner_changed || placement_identity_changed {
           state.git_graph_generation + 1
@@ -2032,7 +2211,7 @@ pub fn sync(
         // Like filesystem request epochs, watcher identities must outlive the
         // per-conversation cache or an A→B→A cycle could reuse one.
         watch_generation: reroot_watch_generation,
-        review_recovery_pending: false,
+        review_recovery_pending: ctx.owner is @interop.Cloud(..),
         background_review_requests: Map([]),
         // Preserve the last host configuration long enough for `with_watch`
         // to retire or replace it on the way out.
@@ -2045,6 +2224,18 @@ pub fn sync(
       },
       @cmd.batch(cmds),
     )
+  }
+  // Cloud restores settled documents through the same activation path as a
+  // tab click; PDF bytes get a fresh runtime generation, never a parked loader.
+  let (state, reroot_cmd) = if (!same_owner || placement_identity_changed) &&
+    ctx.owner is @interop.Cloud(..) &&
+    checkout_ready &&
+    ctx.panel_open &&
+    ctx.active_file is Some(path) {
+    let (show, state) = activate(dispatch, state, ctx, path)
+    (state, @cmd.batch([reroot_cmd, show]))
+  } else {
+    (state, reroot_cmd)
   }
   // A checkout can disappear while a Git request is in flight. The parked
   // update path correctly refuses its late host reply; clear the in-flight
@@ -2079,7 +2270,9 @@ pub fn sync(
       ..state,
       docs,
       children: Map([]),
+      directory_errors: Map([]),
       loading: [],
+      removed_directory_reads: Map([]),
       index: IndexEmpty,
       error: None,
       search: state.search.park(),
@@ -2133,19 +2326,22 @@ pub fn sync(
       }
     }
     let mut review_generation = state.review_generation
+    let mut pdf_generation = state.pdf_generation
     let restore_cmd = if ctx.panel_open &&
       ctx.active_file is Some(path) &&
       docs.get(path) is Some(doc) {
       let (cmd, doc, generation) = show_activated_tab(
         dispatch,
+        state,
         ctx,
-        state.editor_search_highlights(path),
+        state.editor_search_highlights(ctx, path),
         path,
         doc,
         review_generation,
       )
       docs[path] = doc
       review_generation = generation
+      pdf_generation = state.record_pdf_generation(doc).pdf_generation
       cmd
     } else {
       @cmd.none
@@ -2155,6 +2351,7 @@ pub fn sync(
         ..state,
         docs,
         review_generation,
+        pdf_generation,
         placement: state.placement.reconcile(ctx.placement),
       },
       restore_cmd,
@@ -2171,20 +2368,24 @@ pub fn sync(
   // shallow root-directory watch alive. The actual hide/show transition
   // therefore invalidates a ready Changes snapshot; watcher ownership and
   // workspace gaps cover the remaining reroot cases.
-  let explorer_is_visible = explorer_visible(state, ctx)
+  let explorer_is_visible = if ctx.owner is Cloud(..) {
+    changes_visible(state, ctx)
+  } else {
+    explorer_visible(state, ctx)
+  }
   let explorer_reopened = explorer_is_visible && !state.explorer_was_visible
   let changes_are_live = changes_live(state, ctx)
   let changes_may_be_stale = changes_are_live &&
     (match state.watching {
       Some(watching) =>
         explorer_reopened ||
-        watching.owner != ctx.owner ||
+        @interop.Host(watching.owner) != ctx.owner ||
         ctx.root() != Some(watching.root) ||
         (
           explorer_is_visible &&
           !watching.directories.contains(@pathx.Relative::root())
         )
-      None => true
+      None => ctx.owner.host() is Some(_) || explorer_reopened
     })
   let state = { ..state, explorer_was_visible: explorer_is_visible, }
   // The mode selection survives re-rooting, but its inventory does not. Load
@@ -2199,7 +2400,8 @@ pub fn sync(
         changes_may_be_stale &&
         (
           state.changes is ChangeListLoading(_) ||
-          state.changes is ChangeListReady(..)
+          state.changes is ChangeListReady(..) ||
+          (ctx.cloud_overview_open && state.changes is ChangeListFailed(_))
         )
       )
     ) {
@@ -2231,9 +2433,30 @@ pub fn sync(
   } else {
     (@cmd.none, state)
   }
-  let state = state.sync_semantic_review(ctx)
+  let review_context_reveal = state.review_context_reveal.filter(selection => {
+    ctx.active_file is Some(file) &&
+    ctx.relative(file) == Some(@pathx.Relative(selection.source.file)) &&
+    state.docs.get(file)
+    is Some({ review: Some({ view_mode: ReviewDiff, .. }), .. })
+  })
+  let state = { ..state, review_context, review_context_reveal, }.sync_semantic_review(
+    ctx,
+  )
+  let (github_review_cmd, state) = sync_github_review(dispatch, state, ctx)
   let (state, package_graph_cmd) = sync_package_graph(dispatch, state, ctx)
+  let (navigation_cmd, state) = sync_review_navigation_destination(
+    dispatch, state, ctx,
+  )
+  let state = state.sync_review_navigation_display(ctx)
+  let state = state.sync_office_selection(ctx)
+  let (capture_cmd, state) = state.sync_pdf_capture(ctx)
+  let (region_cmd, state) = state.sync_office_region(ctx)
+  let (office_navigation_cmd, state) = state.sync_office_navigation(
+    dispatch, ctx,
+  )
   let pending_cmd = @cmd.batch([
+    capture_cmd,
+    region_cmd,
     retire_index_cmd,
     reroot_cmd,
     restore_cmd,
@@ -2241,8 +2464,16 @@ pub fn sync(
     graph_cmd,
     history_cmd,
     package_graph_cmd,
-    sync_semantic_review_editors(state),
+    github_review_cmd,
+    sync_semantic_review_editors(dispatch, state, ctx),
+    sync_github_review_widgets(dispatch, state, ctx),
+    navigation_cmd,
+    office_navigation_cmd,
   ])
+  // The dock has already reconciled its active editor. Reveal from this shared
+  // projection rather than duplicating behavior at every file-opening action.
+  let (state, reveal_cmd) = state.sync_tree_reveal(dispatch, ctx)
+  let pending_cmd = @cmd.batch([pending_cmd, reveal_cmd])
   // A closed panel re-roots (above) and keeps the watcher placed, but the tree
   // itself can wait for the reopen. Unresolved placement takes the same early
   // exit even if the dock is visible: no host path may fall back to root.
@@ -2251,7 +2482,7 @@ pub fn sync(
   }
   // Load as soon as the conversation has a concrete root: registered
   // projects and known worktrees can both load before a run.
-  if ctx.owner.session.is_empty() ||
+  if ctx.owner.session().is_empty() ||
     state.children.contains("") ||
     state.loading.contains("") {
     return with_watch(dispatch, state, ctx, pending_cmd)
@@ -2266,6 +2497,7 @@ pub fn sync(
       pending_cmd,
       read_directory(
         dispatch,
+        cloud?=ctx.cloud_files,
         ctx.owner,
         ctx.request_epoch,
         @pathx.Relative::root(),
@@ -2276,9 +2508,8 @@ pub fn sync(
 }
 
 ///|
-/// Select one review surface while keeping every parked changed-file tab
-/// aligned with the panel preference. Algorithm buttons use this same
-/// transition when they open a diff directly from File view.
+/// Content/Diff belongs to this file. A toolbar action must not rewrite the
+/// views of parked tabs, and retaining the comparison keeps both paths open.
 fn select_review_view_mode(
   dispatch : @cmd.Emit[Msg],
   state : State,
@@ -2287,27 +2518,18 @@ fn select_review_view_mode(
 ) -> (@cmd.Cmd, State) {
   guard ctx.active_file is Some(path) &&
     state.docs.get(path) is Some(doc) &&
-    doc.review is Some(_) &&
+    doc.review is Some(review) &&
     doc.diff_content() is Some(_) else {
     return (@cmd.none, state)
   }
   let docs = state.docs.copy()
-  // Reopening an older tab must not resurrect a stale per-document surface.
-  for review_path, review_doc in state.docs {
-    match review_doc.review {
-      Some(parked) =>
-        docs[review_path] = {
-          ..review_doc,
-          review: Some({ ..parked, view_mode, }),
-        }
-      None => ()
-    }
-  }
-  let next_doc = docs.get(path).unwrap()
+  let next_doc = { ..doc, review: Some({ ..review, view_mode, }), }
+  docs[path] = next_doc
   let show = show_pending_review(
     dispatch,
+    state,
     ctx,
-    state.editor_search_highlights(path),
+    state.editor_search_highlights(ctx, path),
     path,
     next_doc,
   )
@@ -2318,7 +2540,7 @@ fn select_review_view_mode(
     ReviewSource => @cmd.batch([show, request_viewer_remeasure()])
     ReviewDiff => show
   }
-  (command, { ..state, docs, review_view_mode: view_mode, })
+  (command, { ..state, docs, }.invalidate_review_hunk_surface())
 }
 
 ///|
@@ -2328,10 +2550,57 @@ pub fn update(
   state : State,
   ctx : Ctx,
 ) -> (@cmd.Cmd, State) {
+  let had_focus = tree_has_dom_focus()
+  let had_change_focus = change_tree_has_dom_focus()
+  let (cmd, next) = update_inner(dispatch, msg, state, ctx)
+  let focus = tree_focus_target(next)
+  let restore = if had_focus &&
+    (
+      focus != state.tree_focus ||
+      visible_entries(state) != visible_entries(next)
+    ) {
+    focus_tree_after_render(focus)
+  } else {
+    @cmd.none
+  }
+  let change_focus = if ctx.checkout_ready() &&
+    next.change_tree_focus is Some(_) {
+    change_tree_focus_target(next, change_tree_rows(next))
+  } else {
+    next.change_tree_focus
+  }
+  let restore_changes = if had_change_focus &&
+    (
+      change_focus != state.change_tree_focus ||
+      change_tree_rows(state).map(row => row.node.item) !=
+      change_tree_rows(next).map(row => row.node.item)
+    ) {
+    focus_change_tree_after_render(next, change_focus)
+  } else {
+    @cmd.none
+  }
+  (
+    @cmd.batch([cmd, restore, restore_changes]),
+    { ..next, tree_focus: focus, change_tree_focus: change_focus, },
+  )
+}
+
+///|
+fn update_inner(
+  dispatch : @cmd.Emit[Msg],
+  msg : Msg,
+  state : State,
+  ctx : Ctx,
+) -> (@cmd.Cmd, State) {
+  // Cache invalidation is local state even when the visible Host checkout
+  // is unavailable or the shell is showing a different Cloud draft.
+  if msg is RunSettled(owner=@interop.Cloud(..) as owner) && owner != ctx.owner {
+    return (@cmd.none, state.invalidate_cloud_documents(owner))
+  }
   // `sync` parks the old owner while placement is unresolved or its checkout
   // is missing. Refuse file-editor actions until there is a concrete root to
   // put into their absolute filesystem or root-relative language addresses.
-  if !ctx.checkout_ready() {
+  if !ctx.checkout_ready() && !(msg is RefreshExternalFiles) {
     // The explorer selection is a local panel preference and remains useful
     // while placement is broken; only the host-backed refresh must wait.
     return match msg {
@@ -2348,6 +2617,497 @@ pub fn update(
     }
   }
   match msg {
+    DownloadFile(desktop~, path~) =>
+      start_download(dispatch, state, ctx, path, desktop~)
+    // The application checks the current account before the browser handoff.
+    FileDownloadReady(..) => (@cmd.none, state)
+    FileDownloaded(owner~, auth_epoch~, generation~, path~, ..) => {
+      guard accepts_download(state, ctx, owner, auth_epoch, generation, path) else {
+        return (@cmd.none, state)
+      }
+      (@cmd.none, { ..state, download: None, })
+    }
+    PreviewLargeFile(owner~, epoch~, path~) => {
+      guard owner == ctx.owner &&
+        epoch == state.request_epoch &&
+        state.large_preview_file(ctx) is Some((current, doc)) &&
+        current == path else {
+        return (@cmd.none, state)
+      }
+      let generation = state.file_link_generation + 1
+      let docs = state.docs.copy()
+      docs[path] = { ..doc, state: TabLoading, }
+      (
+        @cmd.batch([
+          clear_document(),
+          read_file(
+            dispatch,
+            owner,
+            epoch,
+            path,
+            doc.name,
+            range=None,
+            cloud?=ctx.cloud_files,
+            allow_large=true,
+            file_link_generation=generation,
+          ),
+        ]),
+        { ..state, docs, error: None, file_link_generation: generation, },
+      )
+    }
+    ExcelSelectionCopyRequested(preview, format) =>
+      state.copy_excel_selection(ctx, dispatch, preview, format)
+    ExcelSelectionCleared(preview) =>
+      if state.pending_excel_selection(ctx) == Some(preview) {
+        let (command, state) = if state.pending_office_selection(ctx) ==
+          Some(preview) &&
+          !state.has_pinned_office_selection(ctx) {
+          state.dismiss_office_selection(ctx, preview)
+        } else {
+          (@cmd.none, state)
+        }
+        (
+          @cmd.batch([
+            command,
+            @office_viewer.clear_selection_command(OfficeSurfaceId),
+          ]),
+          { ..state, excel_copy_selection: None, excel_copy_feedback: None, },
+        )
+      } else {
+        (@cmd.none, state)
+      }
+    ExcelSelectionCopyFinished(preview, generation, copied) => {
+      guard state.excel_copy_feedback is Some(feedback) &&
+        feedback.generation == generation &&
+        feedback.preview == preview &&
+        state.pending_excel_selection(ctx) == Some(preview) else {
+        return (@cmd.none, state)
+      }
+      (
+        @cmd.delay(
+          dispatch(ExcelSelectionCopyExpired(preview, generation)),
+          2000,
+        ),
+        {
+          ..state,
+          excel_copy_feedback: Some({
+            ..feedback,
+            status: if copied {
+              Copied
+            } else {
+              Failed
+            },
+          }),
+        },
+      )
+    }
+    ExcelSelectionCopyExpired(preview, generation) =>
+      if state.excel_copy_feedback is Some(feedback) &&
+        feedback.generation == generation &&
+        feedback.preview == preview {
+        (@cmd.none, { ..state, excel_copy_feedback: None, })
+      } else {
+        (@cmd.none, state)
+      }
+    OfficeCitationLaidOut(navigation) =>
+      if navigation.is_current(state, ctx) {
+        (@cmd.none, { ..state, office_navigation: Some(navigation), })
+      } else {
+        (@cmd.none, state)
+      }
+    OfficeCitationLocated(navigation, found) =>
+      if navigation.is_current(state, ctx) && !found {
+        (@cmd.none, { ..state, error: Some(OfficeCitationUnavailable), })
+      } else if navigation.is_current(state, ctx) &&
+        found &&
+        navigation.target is PowerPointSlide(slide) &&
+        state.docs.get(navigation.path)
+        is Some({ state: TabOffice(document~, ..), .. }) &&
+        document.kind == PowerPoint &&
+        document.item_count > 0 {
+        let slides = state.office_slides.copy()
+        slides[navigation.path] = slide.clamp(min=1, max=document.item_count)
+        (@cmd.none, { ..state, office_slides: slides, })
+      } else {
+        (@cmd.none, state)
+      }
+    // Checkout ownership and the unsaved-change dialog belong to the shell.
+    UpdatePullRequest => (@cmd.none, state)
+    // The root owns the pending selection and confirmed composer mention. Keep
+    // the file-editor reducer total for embedders that delegate every message.
+    OfficeFeedbackChanged(candidate, text) =>
+      if state.pending_office_selection(ctx) == Some(candidate) {
+        (@cmd.none, { ..state, office_selection_comment: Some(text), })
+      } else {
+        (@cmd.none, state)
+      }
+    OfficeFeedbackSubmitted(_, _, ..) => (@cmd.none, state)
+    OfficeSelectionChanged(..)
+    | PdfSelectionChanged(..)
+    | OfficeRegionRequested
+    | OfficeRegionFinished(_, _)
+    | OfficeRegionSubmissionDeclined(_)
+    | PdfCaptureRequested
+    | PdfCaptureFinished(..)
+    | PdfCaptureSubmissionDeclined(_)
+    | OfficeSelectionConfirmed(_) => (@cmd.none, state)
+    OfficeRegionFeedbackChanged(preview, comment) =>
+      if state.pending_office_region(ctx).map(draft => draft.preview) ==
+        Some(preview) {
+        (@cmd.none, { ..state, office_region: Some({ preview, comment, }), })
+      } else {
+        (@cmd.none, state)
+      }
+    OfficeRegionBatchChanged(preview, batch) =>
+      if state.pending_office_region(ctx).map(draft => draft.preview) ==
+        Some(preview) {
+        (@cmd.none, { ..state, pdf_capture_batch: batch, })
+      } else {
+        (@cmd.none, state)
+      }
+    OfficeRegionDismissed(preview) =>
+      if state.pending_office_region(ctx).map(draft => draft.preview) ==
+        Some(preview) {
+        (hide_pdf_capture_feedback(), { ..state, office_region: None, })
+      } else {
+        (@cmd.none, state)
+      }
+    PdfCaptureFeedbackChanged(preview, comment) =>
+      if state.pending_pdf_capture(ctx).map(draft => draft.preview) ==
+        Some(preview) {
+        (@cmd.none, { ..state, pdf_capture: Some({ preview, comment, }), })
+      } else {
+        (@cmd.none, state)
+      }
+    PdfCaptureBatchChanged(preview, batch) =>
+      if state.pending_pdf_capture(ctx).map(draft => draft.preview) ==
+        Some(preview) {
+        (@cmd.none, { ..state, pdf_capture_batch: batch, })
+      } else {
+        (@cmd.none, state)
+      }
+    PdfCaptureDismissed(preview) => state.dismiss_pdf_capture(ctx, preview)
+    OfficeSelectionDismissed(preview) =>
+      state.dismiss_office_selection(ctx, preview)
+    PdfStateChanged(..)
+    | PdfPageChanged(_)
+    | PdfFitWidth
+    | PdfFitPage
+    | PdfRotated
+    | PdfRotatedCounterClockwise
+    | PdfInvertToggled
+    | PdfFind(_)
+    | PdfPasswordChanged(_)
+    | PdfPasswordSubmitted
+    | PdfPasswordCancelled => update_pdf(state, ctx, msg)
+    OfficeWidthFitted(owner, epoch, path, zoom) => {
+      guard ctx.owner == owner &&
+        state.owner == Some(owner) &&
+        state.request_epoch == epoch &&
+        ctx.active_file == Some(path) &&
+        ctx.active_history_diff is None &&
+        state.docs.get(path) is Some({ state: TabOffice(document~, ..), .. }) &&
+        office_zoom_preference(state, path, document.kind).fit_width else {
+        return (@cmd.none, state)
+      }
+      let preferences = state.office_zoom_preferences.copy()
+      preferences[path] = { fit_width: true, fit_page: false, zoom, }
+      (@cmd.none, { ..state, office_zoom_preferences: preferences, })
+    }
+    OfficeNotesToggled =>
+      (@cmd.none, { ..state, office_notes_open: !state.office_notes_open, })
+    OfficePagesToggled => {
+      let next = { ..state, office_pages_open: !state.office_pages_open, }
+      (refresh_office_pages(next, ctx), next)
+    }
+    OfficePagesTabSelected(tab) => {
+      if state.office_pages_tab == tab {
+        return (@cmd.none, state)
+      }
+      let next = { ..state, office_pages_tab: tab, }
+      let cmd = if tab == PagesThumbnails && next.office_pages_open {
+        refresh_office_pages(next, ctx)
+      } else {
+        @cmd.none
+      }
+      (cmd, next)
+    }
+    OfficeWordOutlineSelected(selector~, path~, title~) => {
+      guard ctx.active_history_diff is None &&
+        ctx.active_file is Some(active_path) &&
+        state.docs.get(active_path)
+        is Some({ state: TabOffice(document~, ..), .. }) &&
+        document.kind == Word else {
+        return (@cmd.none, state)
+      }
+      (
+        @cmd.custom_cmd(
+          _ => {
+            scroll_word_outline_target(OfficeSurfaceId, selector, path, title)
+          },
+          kind=@cmd.after_render,
+        ),
+        state,
+      )
+    }
+    OfficeSlideStepped(delta) => {
+      guard ctx.active_history_diff is None &&
+        ctx.active_file is Some(path) &&
+        state.docs.get(path) is Some({ state: TabOffice(document~, ..), .. }) &&
+        document.kind == PowerPoint &&
+        document.item_count > 0 else {
+        return (@cmd.none, state)
+      }
+      let current = state.office_slides
+        .get(path)
+        .unwrap_or(1)
+        .clamp(min=1, max=document.item_count)
+      let bounded = (current + delta).clamp(min=1, max=document.item_count)
+      let slides = state.office_slides.copy()
+      slides[path] = bounded
+      (
+        @cmd.custom_cmd(
+          _ => scroll_office_slide(OfficeSurfaceId, bounded),
+          kind=@cmd.after_render,
+        ),
+        { ..state, office_slides: slides, },
+      )
+    }
+    OfficeSlideChanged(raw) => {
+      guard ctx.active_history_diff is None &&
+        ctx.active_file is Some(path) &&
+        state.docs.get(path) is Some({ state: TabOffice(document~, ..), .. }) &&
+        document.kind == PowerPoint &&
+        document.item_count > 0 else {
+        return (@cmd.none, state)
+      }
+      let parsed = @string.parse_int(raw.trim()) catch {
+        _ => return (@cmd.none, state)
+      }
+      let bounded = parsed.clamp(min=1, max=document.item_count)
+      let slides = state.office_slides.copy()
+      slides[path] = bounded
+      (
+        @cmd.custom_cmd(
+          _ => scroll_office_slide(OfficeSurfaceId, bounded),
+          kind=@cmd.after_render,
+        ),
+        { ..state, office_slides: slides, },
+      )
+    }
+    OfficeSlideReported(owner~, epoch~, path~, slide~) => {
+      guard state.owner == Some(owner) &&
+        ctx.owner == owner &&
+        state.accepts_surface_epoch(ctx, owner, epoch) &&
+        ctx.active_history_diff is None &&
+        ctx.active_file == Some(path) &&
+        state.docs.get(path) is Some({ state: TabOffice(document~, ..), .. }) &&
+        document.kind == PowerPoint &&
+        document.item_count > 0 else {
+        return (@cmd.none, state)
+      }
+      let bounded = slide.clamp(min=1, max=document.item_count)
+      if state.office_slides.get(path) == Some(bounded) {
+        return (@cmd.none, state)
+      }
+      let slides = state.office_slides.copy()
+      slides[path] = bounded
+      (@cmd.none, { ..state, office_slides: slides, })
+    }
+    OfficeFitWidth => {
+      guard ctx.active_file is Some(path) &&
+        state.docs.get(path) is Some({ state: TabOffice(document~, ..), .. }) else {
+        return (@cmd.none, state)
+      }
+      let preferences = state.office_zoom_preferences.copy()
+      preferences[path] = {
+        ..office_zoom_preference(state, path, document.kind),
+        fit_width: true,
+        fit_page: false,
+      }
+      let next = { ..state, office_zoom_preferences: preferences, }
+      (refresh_office_visual(next, ctx, dispatch), next)
+    }
+    OfficeZoomChanged(raw) => {
+      let zoom = @string.parse_int(raw) catch { _ => return (@cmd.none, state) }
+      let pdf = active_pdf_document(state, ctx) is Some(_)
+      let bounded = zoom.clamp(
+        min=if pdf { 25 } else { 10 },
+        max=if pdf { 400 } else { 200 },
+      )
+      let preferences = state.office_zoom_preferences.copy()
+      if ctx.active_file is Some(path) {
+        preferences[path] = {
+          fit_width: false,
+          fit_page: false,
+          zoom: bounded,
+        }
+      }
+      let next = {
+        ..state,
+        office_zoom: bounded,
+        office_zoom_preferences: preferences,
+      }
+      (refresh_office_visual(next, ctx, dispatch), next)
+    }
+    OfficeSearchChanged(query) => {
+      let next = { ..state, office_query: query, office_search_match: None, }
+      let visual = refresh_office_visual(next, ctx, dispatch)
+      let search = match (ctx.active_history_diff, ctx.active_file) {
+        (None, Some(path)) if state.docs.get(path)
+          is Some({ state: TabOffice(..), .. }) =>
+          office_search_command(dispatch, ctx.owner, next, path, 0, scroll=true)
+        _ => @cmd.none
+      }
+      (@cmd.batch([visual, search]), next)
+    }
+    OfficeFind(backward) => {
+      guard ctx.active_history_diff is None &&
+        ctx.active_file is Some(path) &&
+        state.docs.get(path) is Some({ state: TabOffice(..), .. }) &&
+        !state.office_query.trim().is_empty() else {
+        return (@cmd.none, state)
+      }
+      let next_index = match state.office_search_match {
+        Some((current, total)) if total > 0 =>
+          if backward {
+            current - 2
+          } else {
+            current
+          }
+        _ => 0
+      }
+      (
+        office_search_command(
+          dispatch,
+          ctx.owner,
+          state,
+          path,
+          next_index,
+          scroll=true,
+        ),
+        state,
+      )
+    }
+    OfficeSearchCounted(owner~, epoch~, path~, query~, current~, total~) => {
+      guard state.owner == Some(owner) &&
+        ctx.owner == owner &&
+        state.accepts_surface_epoch(ctx, owner, epoch) &&
+        ctx.active_history_diff is None &&
+        ctx.active_file == Some(path) &&
+        state.office_query == query &&
+        !query.trim().is_empty() &&
+        state.docs.get(path) is Some({ state: TabOffice(..), .. }) else {
+        return (@cmd.none, state)
+      }
+      (@cmd.none, { ..state, office_search_match: Some((current, total)), })
+    }
+    OfficeSystemFontsToggled => {
+      let next = {
+        ..state,
+        office_prefer_system_fonts: !state.office_prefer_system_fonts,
+      }
+      (refresh_office_visual(next, ctx, dispatch), next)
+    }
+    PullRequestUpdated => {
+      let (comments, state) = update_inner(
+        dispatch,
+        GithubReview(@github_review.Refresh),
+        state,
+        ctx,
+      )
+      let (changes, state) = refresh_changes(dispatch, state, ctx)
+      let (graph, state) = refresh_git_graph(dispatch, state, ctx)
+      (@cmd.batch([comments, changes, graph]), state)
+    }
+    GithubReview(msg) => {
+      let (command, github_review) = @github_review.update(
+        dispatch.map(msg => GithubReview(msg)),
+        msg,
+        state.github_review,
+        current=ctx.github,
+      )
+      (command, { ..state, github_review, })
+    }
+    ChangeDirectoryExpanded(path, expanded) => {
+      let collapsed = if expanded {
+        state.change_tree_collapsed.filter(dir => dir != path)
+      } else if state.change_tree_collapsed.contains(path) {
+        state.change_tree_collapsed
+      } else {
+        [..state.change_tree_collapsed, path]
+      }
+      (@cmd.none, { ..state, change_tree_collapsed: collapsed, })
+    }
+    ChangeTreeFocused(item) =>
+      (@cmd.none, { ..state, change_tree_focus: Some(item), })
+    ChangeTreeReviewToggled(item) =>
+      (@cmd.none, state.toggle_change_tree_review(item))
+    ChangeExtensionToggled(extension) => {
+      let selected = match state.change_extensions {
+        None => change_extension_options(state).map(option => option.0)
+        Some(selected) => selected
+      }
+      let selected = if selected.contains(extension) {
+        selected.filter(value => value != extension)
+      } else {
+        [..selected, extension]
+      }
+      let all = change_extension_options(state).all(option => {
+        selected.contains(option.0)
+      })
+      (
+        @cmd.none,
+        {
+          ..state,
+          change_extensions: if all {
+            None
+          } else {
+            Some(selected)
+          },
+          change_tree_collapsed: [],
+          review_navigation_destination: None,
+        },
+      )
+    }
+    ChangeFiltersCleared =>
+      (
+        @cmd.none,
+        {
+          ..state,
+          change_path_filter: "",
+          change_extensions: None,
+          review_navigation_destination: None,
+        },
+      )
+    ChangePathFilterChanged(value) =>
+      (
+        @cmd.none,
+        {
+          ..state,
+          change_path_filter: value,
+          change_tree_collapsed: [],
+          review_navigation_destination: None,
+        },
+      )
+    TreeFocused(path) => (@cmd.none, { ..state, tree_focus: Some(path), })
+    RevealTreeDirectory(path) =>
+      (@cmd.none, { ..state, tree_reveal: TreeRevealDirectoryPending(path), })
+    RefreshExternalFiles =>
+      (
+        ctx.owner
+        .host()
+        .map_or(@cmd.none, host => {
+          stat_files(
+            dispatch,
+            host,
+            ctx.request_epoch,
+            state.polled_files(ctx),
+            recheck_diagnostics=false,
+          )
+        }),
+        state,
+      )
     ToggleTree => {
       // The docked panel takes its height from the viewer, and the viewer
       // cannot see a CSS change on its own.
@@ -2392,7 +3152,10 @@ pub fn update(
       moon_mod_view_modes[path] = mode
       let package_graphs = state.package_graphs.copy()
       if mode is MoonModDependencies &&
-        package_graphs.get(path) is Some(PackageGraphFailed(_, _)) {
+        (
+          ctx.owner is Cloud(..) ||
+          package_graphs.get(path) is Some(PackageGraphFailed(_, _))
+        ) {
         package_graphs.remove(path)
       }
       (
@@ -2402,7 +3165,7 @@ pub fn update(
     }
     PackageGraphRequestLoaded(owner~, epoch~, path~, generation~, source~) =>
       if state.owner == Some(owner) &&
-        state.request_epoch == epoch &&
+        (owner is Cloud(..) || state.request_epoch == epoch) &&
         state.package_graphs.get(path) is Some(PackageGraphLoading(current)) &&
         current == generation {
         let package_graphs = state.package_graphs.copy()
@@ -2413,7 +3176,7 @@ pub fn update(
       }
     PackageGraphRequestFailed(owner~, epoch~, path~, generation~, message~) =>
       if state.owner == Some(owner) &&
-        state.request_epoch == epoch &&
+        (owner is Cloud(..) || state.request_epoch == epoch) &&
         state.package_graphs.get(path) is Some(PackageGraphLoading(current)) &&
         current == generation {
         let package_graphs = state.package_graphs.copy()
@@ -2423,31 +3186,30 @@ pub fn update(
         (@cmd.none, state)
       }
     DiffLoadingDue(owner~, path~, generation~) =>
-      if state.owner == Some(owner) &&
-        ctx.active_file == Some(path) &&
+      if state.owner is Some(state_owner) &&
+        state_owner == owner &&
+        ctx.active_file is Some(active) &&
+        active == path &&
         state.docs.get(path) is Some(doc) &&
-        doc.diff_pending_generation() == Some(generation) {
+        doc.diff_pending_generation() is Some(pending) &&
+        pending == generation {
         (@cmd.none, { ..state, diff_loading_generation: Some(generation), })
       } else {
         (@cmd.none, state)
       }
     ToggleReviewDiff => {
-      let view_mode = match state.review_view_mode {
+      guard ctx.active_file is Some(path) &&
+        state.docs.get(path) is Some({ review: Some(review), .. }) else {
+        return (@cmd.none, state)
+      }
+      let view_mode = match review.view_mode {
         ReviewSource => ReviewDiff
         ReviewDiff => ReviewSource
       }
       select_review_view_mode(dispatch, state, ctx, view_mode)
     }
     ToggleReviewDiffLayout => {
-      let review_ready = ctx.active_file is Some(path) &&
-        state.docs.get(path) is Some(doc) &&
-        doc.review is Some({ view_mode: ReviewDiff, .. }) &&
-        doc.diff_content() is Some(_)
-      let history_ready = ctx.active_history_diff is Some(diff) &&
-        state.history_docs.get(history_diff_key(diff)) is Some(history) &&
-        history.original.text() is Some(_) &&
-        history.modified.text() is Some(_)
-      guard review_ready || history_ready else { return (@cmd.none, state) }
+      guard full_diff_ready(state, ctx) else { return (@cmd.none, state) }
       let review_diff_layout = match state.review_diff_layout {
         ReviewSideBySide => ReviewInline
         ReviewInline => ReviewSideBySide
@@ -2459,7 +3221,10 @@ pub fn update(
     }
     ReviewDiffModeSelected(mode) => {
       guard moon_diff_available(state, ctx) else { return (@cmd.none, state) }
-      let selected = { ..state, review_diff_mode: mode, }
+      let selected = {
+        ..state.invalidate_review_hunk_surface(),
+        review_diff_mode: mode,
+      }
       if ctx.active_file is Some(path) &&
         state.docs.get(path)
         is Some({ review: Some({ view_mode: ReviewSource, .. }), .. }) {
@@ -2480,7 +3245,13 @@ pub fn update(
         return (@cmd.none, state)
       }
       let ignore_comments = !state.review_diff_ignore_comments
-      (@cmd.none, { ..state, review_diff_ignore_comments: ignore_comments, })
+      (
+        @cmd.none,
+        {
+          ..state.invalidate_review_hunk_surface(),
+          review_diff_ignore_comments: ignore_comments,
+        },
+      )
     }
     ToggleReviewDiffIgnoreTests => {
       guard moon_diff_ready(state, ctx) &&
@@ -2488,7 +3259,13 @@ pub fn update(
         return (@cmd.none, state)
       }
       let ignore_tests = !state.review_diff_ignore_tests
-      (@cmd.none, { ..state, review_diff_ignore_tests: ignore_tests, })
+      (
+        @cmd.none,
+        {
+          ..state.invalidate_review_hunk_surface(),
+          review_diff_ignore_tests: ignore_tests,
+        },
+      )
     }
     SemanticReviewSectionToggled(key) => {
       guard semantic_sections(state.semantic_review_plan).any(section => {
@@ -2505,42 +3282,57 @@ pub fn update(
         collapsed.push(key)
         collapsed
       }
-      (@cmd.none, { ..state, semantic_review_collapsed, })
+      (
+        @cmd.none,
+        { ..state.invalidate_review_hunk_surface(), semantic_review_collapsed, },
+      )
     }
     ReviewDiffNavigationAvailabilityChanged(available) =>
       (@cmd.none, { ..state, review_diff_navigation_available: available, })
-    RevealPreviousReviewDiffChange => {
+    RevealPreviousReviewDiffChange | RevealNextReviewDiffChange => {
       guard review_diff_navigation_enabled(state, ctx) else {
         return (@cmd.none, state)
       }
-      if line_diff_ready(state, ctx) {
-        (reveal_previous_review_diff_change(), state)
+      let previous = msg is RevealPreviousReviewDiffChange
+      let state = { ..state, review_navigation_remaining: None, }
+      let cmd = if !full_diff_ready(state, ctx) {
+        dispatch(ReviewDiffFileBoundary(previous))
+      } else if line_diff_ready(state, ctx) {
+        navigate_line_review_change(dispatch, state, ctx, previous)
       } else {
-        (
-          navigate_semantic_review_change(
-            dispatch,
-            state.semantic_review_collapsed,
-            SemanticReviewPrevious,
-          ),
+        navigate_semantic_review_change(
+          dispatch,
           state,
+          ctx,
+          if previous {
+            SemanticReviewPrevious
+          } else {
+            SemanticReviewNext
+          },
         )
       }
+      (cmd, state)
     }
-    RevealNextReviewDiffChange => {
-      guard review_diff_navigation_enabled(state, ctx) else {
-        return (@cmd.none, state)
+    ReviewDiffFileBoundary(previous) => {
+      let stopped = { ..state, review_navigation_remaining: None, }
+      if state.review_navigation_remaining == Some(0) {
+        return (@cmd.none, stopped)
       }
-      if line_diff_ready(state, ctx) {
-        (reveal_next_review_diff_change(), state)
-      } else {
-        (
-          navigate_semantic_review_change(
-            dispatch,
-            state.semantic_review_collapsed,
-            SemanticReviewNext,
-          ),
-          state,
+      guard review_diff_navigation_enabled(state, ctx) else {
+        return (@cmd.none, stopped)
+      }
+      if review_navigation_neighbor(state, ctx, previous) is Some(change) {
+        let remaining = state.review_navigation_remaining.unwrap_or(
+          reviewable_changes(state).length(),
         )
+        (
+          dispatch(ChangedFileNavigated(change, previous)),
+          { ..state, review_navigation_remaining: Some(remaining - 1), },
+        )
+      } else if line_diff_ready(state, ctx) {
+        (reveal_line_review_edge(stopped, ctx, previous), stopped)
+      } else {
+        reveal_semantic_review_edge(dispatch, stopped, ctx, previous)
       }
     }
     RevealSemanticReviewSectionChange(key, reveal_last) => {
@@ -2554,7 +3346,7 @@ pub fn update(
         collapsed != key
       })
       (
-        reveal_semantic_review_section_change(key, reveal_last),
+        reveal_semantic_review_section_change(state, ctx, key, reveal_last),
         { ..state, semantic_review_collapsed, },
       )
     }
@@ -2565,28 +3357,121 @@ pub fn update(
         files.contains(review.selected) else {
         return (@cmd.none, state)
       }
-      let reviewed_changes = if state.reviewed_changes.contains(review.selected) {
-        state.reviewed_changes.filter(change => change != review.selected)
+      let next = if state.is_change_reviewed(review.selected) {
+        state.set_review_file_progress(review.selected, None)
       } else {
-        let reviewed_changes = state.reviewed_changes.copy()
-        reviewed_changes.push(review.selected)
-        reviewed_changes
+        state.set_review_file_progress(
+          review.selected,
+          Some(ReviewFileComplete),
+        )
       }
-      (@cmd.none, { ..state, reviewed_changes, })
+      (@cmd.none, next)
     }
+    ReviewActiveHunkChanged(
+      ready~,
+      change~,
+      review_generation~,
+      surface_generation~,
+      hunk~,
+      file_changes~,
+      position~,
+    ) =>
+      (
+        @cmd.none,
+        state.accept_active_review_hunk(
+          ready~,
+          change,
+          review_generation,
+          surface_generation,
+          hunk,
+          file_changes,
+          position,
+          ctx,
+        ),
+      )
+    ToggleReviewHunk(
+      change~,
+      review_generation~,
+      surface_generation~,
+      hunk~,
+      file_changes~,
+      position~,
+    ) => {
+      guard state.current_review_generation(change, ctx) ==
+        Some(review_generation) &&
+        state.review_hunk_surface_generation == surface_generation else {
+        return (@cmd.none, state)
+      }
+      let next = state.accept_active_review_hunk(
+        ready=true,
+        change,
+        review_generation,
+        surface_generation,
+        Some(hunk),
+        file_changes,
+        position,
+        ctx,
+      )
+      (@cmd.none, next.toggle_active_review_hunk(ctx))
+    }
+    ReviewContextRevealFinished(source~, ..) =>
+      (
+        @cmd.none,
+        if state.review_context_reveal is Some(selection) &&
+          selection.source == source {
+          { ..state, review_context_reveal: None, }
+        } else {
+          state
+        },
+      )
+    ToggleActiveReviewHunk => (@cmd.none, state.toggle_active_review_hunk(ctx))
     Search(msg) => {
-      let search = state.search.handle(msg, ctx.search_input())
+      guard ctx.search_input() is Some(input) else { return (@cmd.none, state) }
+      let search = state.search.handle(msg, input)
       let next = { ..state, search, }
       let highlights = ctx.active_file.bind(path => {
-        next.editor_search_highlights(path)
+        next.editor_search_highlights(ctx, path)
       })
-      (update_search_match_highlights(highlights), next)
+      let selection = (search : @grep_search.State) => {
+        ctx.root().bind(root => search.selected_semantic_reference(root.path))
+      }
+      let reference = selection(search)
+      let selection_command = if ctx.owner is @interop.Host(owner) &&
+        reference != selection(state.search) {
+        @cmd.custom_cmd(scheduler => {
+          scheduler.add(dispatch(SemanticSelectionChanged(owner~, reference~)))
+        })
+      } else {
+        @cmd.none
+      }
+      (
+        @cmd.batch([
+          update_search_match_highlights(highlights),
+          selection_command,
+        ]),
+        next,
+      )
     }
+    SemanticSelectionChanged(..) => (@cmd.none, state)
     ExplorerModeSelected(mode) => {
+      if ctx.owner is @interop.Cloud(..) {
+        match mode {
+          ExplorerFiles =>
+            return refresh_cloud_files(
+              dispatch,
+              { ..state, explorer_mode: ExplorerFiles, },
+              ctx,
+            )
+          ExplorerChanges => ()
+          ExplorerSearch => ()
+        }
+      }
       let already_selected = state.explorer_mode == mode
       let selected = { ..state, explorer_mode: mode, }
       let search_highlights = if mode is ExplorerSearch {
-        ctx.active_file.bind(path => selected.search.editor_highlights(path.0))
+        ctx.active_file.bind(path => {
+          selected.editor_search_highlights(ctx, path)
+        })
       } else {
         None
       }
@@ -2636,11 +3521,15 @@ pub fn update(
     ToggleGitGraphSection =>
       (@cmd.none, { ..state, git_graph_collapsed: !state.git_graph_collapsed, })
     RevealDirectory(path) =>
-      if state.highlighted == Some(path) {
+      if state.highlighted is Some(highlighted) && highlighted == path {
         (@cmd.none, { ..state, highlighted: None, })
       } else {
         let selected = { ..state, highlighted: Some(path), }
-        if state.children.contains(path) {
+        if state.removed_directory_reads.contains(path) {
+          let removed_directory_reads = state.removed_directory_reads.copy()
+          removed_directory_reads[path] = RetryAfterReply
+          (@cmd.none, { ..selected, removed_directory_reads, })
+        } else if state.children.contains(path) {
           (focus_breadcrumb_entry_after_render(0), selected)
         } else if state.loading.contains(path) {
           (@cmd.none, selected)
@@ -2650,6 +3539,7 @@ pub fn update(
           (
             read_directory(
               dispatch,
+              cloud?=ctx.cloud_files,
               ctx.owner,
               ctx.request_epoch,
               path,
@@ -2660,54 +3550,78 @@ pub fn update(
         }
       }
     HighlightCleared(path) =>
-      if state.highlighted == Some(path) {
+      if state.highlighted is Some(highlighted) && highlighted == path {
         (@cmd.none, { ..state, highlighted: None, })
       } else {
         (@cmd.none, state)
       }
-    DirToggle(path) =>
-      if state.expanded.contains(path) {
-        (
-          @cmd.none,
-          { ..state, expanded: state.expanded.filter(entry => entry != path), },
-        )
-      } else {
-        let expanded = state.expanded.copy()
+    DirToggle(path) if state.expanded.contains(path) =>
+      (
+        @cmd.none,
+        {
+          ..state,
+          expanded: state.expanded.filter(entry => entry != path),
+          tree_reveal: state.tree_reveal.settle(),
+        },
+      )
+    DirToggle(path) | DirExpand(path) => {
+      let expanded = state.expanded.copy()
+      if !expanded.contains(path) {
         expanded.push(path)
-        // A directory listed once stays cached, so re-expanding is instant.
-        if state.children.contains(path) || state.loading.contains(path) {
-          (@cmd.none, { ..state, expanded, })
-        } else {
-          let loading = state.loading.copy()
-          loading.push(path)
-          (
-            read_directory(
-              dispatch,
-              ctx.owner,
-              ctx.request_epoch,
-              path,
-              root=ctx.root(),
-            ),
-            { ..state, expanded, loading, },
-          )
-        }
       }
+      if state.removed_directory_reads.contains(path) {
+        let removed_directory_reads = state.removed_directory_reads.copy()
+        removed_directory_reads[path] = RetryAfterReply
+        return (@cmd.none, { ..state, expanded, removed_directory_reads, })
+      }
+      // Explicit expansion retries a failed read; cached and in-flight reads
+      // stay idempotent even when the directory is already expanded.
+      if state.children.contains(path) || state.loading.contains(path) {
+        (@cmd.none, { ..state, expanded, })
+      } else {
+        let loading = state.loading.copy()
+        loading.push(path)
+        (
+          read_directory(
+            dispatch,
+            cloud?=ctx.cloud_files,
+            ctx.owner,
+            ctx.request_epoch,
+            path,
+            root=ctx.root(),
+          ),
+          { ..state, expanded, loading, },
+        )
+      }
+    }
     EnsureFileIndex =>
       if state.owner != Some(ctx.owner) ||
-        state.placement.is_parked() ||
+        (ctx.owner.host() is Some(_) && state.placement.is_parked()) ||
         ctx.root() is None ||
         !ctx.checkout_ready() ||
-        ctx.owner.session.is_empty() {
+        ctx.owner.session().is_empty() {
         (@cmd.none, state)
       } else if state.index is IndexEmpty || state.index is IndexFailed {
         (
-          list_files(dispatch, ctx.owner, ctx.request_epoch, root=ctx.root()),
+          list_files(
+            dispatch,
+            ctx.owner,
+            ctx.request_epoch,
+            root=ctx.root(),
+            cloud?=ctx.cloud_files,
+          ),
           { ..state, index: IndexLoading(refresh_again=false), },
         )
       } else if state.index
         is IndexReady(files~, truncated~, refreshing=false, refresh_again=true) {
         (
-          list_files(dispatch, ctx.owner, ctx.request_epoch, root=ctx.root()),
+          list_files(
+            dispatch,
+            ctx.owner,
+            ctx.request_epoch,
+            root=ctx.root(),
+            cloud?=ctx.cloud_files,
+          ),
           {
             ..state,
             index: IndexReady(
@@ -2721,6 +3635,38 @@ pub fn update(
       } else {
         (@cmd.none, state)
       }
+    DirLoaded(owner~, epoch~, path~, ..)
+    | DirFailed(owner~, epoch~, path~, ..) if state.owner == Some(owner) &&
+      state.request_epoch == epoch &&
+      state.removed_directory_reads.contains(path) => {
+      let retry = state.removed_directory_reads.get(path)
+        is Some(RetryAfterReply)
+      let removed_directory_reads = state.removed_directory_reads.copy()
+      removed_directory_reads.remove(path)
+      (
+        if retry {
+          read_directory(
+            dispatch,
+            owner,
+            epoch,
+            path,
+            root=ctx.root(),
+            cloud?=ctx.cloud_files,
+          )
+        } else {
+          @cmd.none
+        },
+        {
+          ..state,
+          loading: if retry {
+            state.loading
+          } else {
+            state.loading.filter(entry => entry != path)
+          },
+          removed_directory_reads,
+        },
+      )
+    }
     DirLoaded(owner~, epoch~, path~, entries~) =>
       // Drop a reply whose conversation is no longer the panel's.
       if state.owner != Some(owner) || state.request_epoch != epoch {
@@ -2728,7 +3674,23 @@ pub fn update(
       } else {
         let children = state.children.copy()
         children[path] = entries
-        let breadcrumb_cmd = if state.highlighted == Some(path) {
+        let removed_directory_reads = state.removed_directory_reads.copy()
+        for pending in state.loading {
+          if directory_listing_excludes(path, entries, pending) &&
+            !removed_directory_reads.contains(pending) {
+            removed_directory_reads[pending] = DiscardReply
+          }
+        }
+        let directory_errors = state.directory_errors.copy()
+        for failed, _ in state.directory_errors {
+          // A successful parent listing also confirms deleted/renamed child
+          // directories, whose old paths can no longer be retried.
+          if failed == path || directory_listing_excludes(path, entries, failed) {
+            directory_errors.remove(failed)
+          }
+        }
+        let breadcrumb_cmd = if state.highlighted is Some(highlighted) &&
+          highlighted == path {
           focus_breadcrumb_entry_after_render(0)
         } else {
           @cmd.none
@@ -2738,8 +3700,9 @@ pub fn update(
           {
             ..state,
             children,
+            removed_directory_reads,
             loading: state.loading.filter(entry => entry != path),
-            error: None,
+            directory_errors,
           },
         )
       }
@@ -2747,12 +3710,22 @@ pub fn update(
       if state.owner != Some(owner) || state.request_epoch != epoch {
         (@cmd.none, state)
       } else {
+        let directory_errors = state.directory_errors.copy()
+        directory_errors[path] = message
         (
           @cmd.none,
           {
             ..state,
             loading: state.loading.filter(entry => entry != path),
-            error: Some(message),
+            directory_errors,
+            tree_reveal: match state.tree_reveal {
+              TreeRevealPending(target) if path.is_root() ||
+                target.0.has_prefix(path.0 + "/") => TreeRevealSettled(target)
+              TreeRevealDirectoryPending(target) if path.is_root() ||
+                target.0.has_prefix(path.0 + "/") =>
+                TreeRevealDirectorySettled(target)
+              _ => state.tree_reveal
+            },
           },
         )
       }
@@ -2762,7 +3735,13 @@ pub fn update(
       } else {
         let (index, retry) = state.index.loaded(files, truncated)
         let cmd = if retry {
-          list_files(dispatch, owner, epoch, root=ctx.root())
+          list_files(
+            dispatch,
+            owner,
+            epoch,
+            root=ctx.root(),
+            cloud?=ctx.cloud_files,
+          )
         } else {
           @cmd.none
         }
@@ -2774,7 +3753,13 @@ pub fn update(
       } else {
         let (index, retry) = state.index.failed()
         let cmd = if retry {
-          list_files(dispatch, owner, epoch, root=ctx.root())
+          list_files(
+            dispatch,
+            owner,
+            epoch,
+            root=ctx.root(),
+            cloud?=ctx.cloud_files,
+          )
         } else {
           @cmd.none
         }
@@ -2790,8 +3775,8 @@ pub fn update(
       } else {
         (@cmd.none, state)
       }
-    GitHeadObserved(owner~, head~) =>
-      if state.owner != Some(owner) {
+    GitHeadObserved(owner~, generation~, head~) =>
+      if state.owner != Some(owner) || state.changes_generation != generation {
         (@cmd.none, state)
       } else {
         let changed = state.git_actual_head_known &&
@@ -2840,6 +3825,11 @@ pub fn update(
           }
           _ => (@cmd.none, state)
         }
+      } else if state.git_graph is GitGraphReady(repository~, snapshot~, ..) &&
+        repository == reply.repository &&
+        snapshot == reply.snapshot {
+        // An ordinary file edit leaves the open commit and any loaded pages intact.
+        (@cmd.none, state)
       } else {
         (
           @cmd.none,
@@ -2885,9 +3875,11 @@ pub fn update(
       }
     GitCommitSelected(commit) => select_git_commit(dispatch, state, ctx, commit)
     GitCommitChangesLoaded(owner~, generation~, reply~) =>
-      if state.owner == Some(owner) &&
+      if state.owner is Some(state_owner) &&
+        state_owner == owner &&
         state.git_commit_files_generation == generation &&
-        state.git_graph_selected == Some(reply.commit) &&
+        state.git_graph_selected is Some(selected_commit) &&
+        selected_commit == reply.commit &&
         state.git_commit_files is GitCommitFilesLoading(commit=loading_commit) &&
         loading_commit == reply.commit {
         let commit = reply.commit
@@ -2904,9 +3896,11 @@ pub fn update(
         (@cmd.none, state)
       }
     GitCommitChangesFailed(owner~, generation~, commit~, message~) =>
-      if state.owner == Some(owner) &&
+      if state.owner is Some(state_owner) &&
+        state_owner == owner &&
         state.git_commit_files_generation == generation &&
-        state.git_graph_selected == Some(commit) {
+        state.git_graph_selected is Some(selected) &&
+        selected == commit {
         (
           @cmd.none,
           {
@@ -2954,8 +3948,10 @@ pub fn update(
         // baseline there when present; modern root conversations use resolved
         // HEAD. An unborn root or legacy host can leave `None`; rows that make
         // the latter ambiguous trigger live-HEAD revalidation below.
-        let head_changed = state.changes_head_known &&
-          state.changes_head != head
+        let head_changed = (
+            ctx.owner is @interop.Cloud(..) && state.review_recovery_pending
+          ) ||
+          (state.changes_head_known && state.changes_head != head)
         let (review_cmds, docs, review_generation) = if follow_up {
           ([], state.docs, state.review_generation)
         } else {
@@ -2993,17 +3989,29 @@ pub fn update(
             owner,
             next_generation,
             workspace=ctx.workspace(),
+            cloud?=ctx.cloud_files,
+            locale=ctx.locale,
           )
         } else {
           @cmd.none
         }
         review_cmds.push(settle)
-        let reviewed_changes = if follow_up {
-          state.reviewed_changes
+        let review_progress = if follow_up {
+          state.review_progress
         } else if head_changed {
           []
         } else {
-          state.reviewed_changes.filter(change => files.contains(change))
+          state.review_progress.filter(entry => files.contains(entry.change))
+        }
+        let review_active_hunk = if follow_up {
+          state.review_active_hunk
+        } else if head_changed {
+          None
+        } else {
+          match state.review_active_hunk {
+            Some(active) if files.contains(active.change) => Some(active)
+            _ => None
+          }
         }
         (
           @cmd.batch(review_cmds),
@@ -3022,7 +4030,13 @@ pub fn update(
             },
             changes_generation: next_generation,
             review_generation,
-            reviewed_changes,
+            review_progress,
+            review_active_hunk,
+            review_hunk_ready: if !follow_up && head_changed {
+              None
+            } else {
+              state.review_hunk_ready
+            },
             background_review_requests,
             review_recovery_pending: if follow_up {
               state.review_recovery_pending
@@ -3055,6 +4069,8 @@ pub fn update(
                   owner,
                   next_generation,
                   workspace=ctx.workspace(),
+                  cloud?=ctx.cloud_files,
+                  locale=ctx.locale,
                 ),
                 {
                   ..state,
@@ -3078,6 +4094,8 @@ pub fn update(
                   owner,
                   next_generation,
                   workspace=ctx.workspace(),
+                  cloud?=ctx.cloud_files,
+                  locale=ctx.locale,
                 ),
                 {
                   ..state,
@@ -3133,21 +4151,17 @@ pub fn update(
     FileSelected(..) | SearchMatchSelected(..) => (@cmd.none, state)
     // Intercepted by the root so the dock can open/activate the file tab
     // before this package starts the paired working-tree + HEAD reads.
-    ChangedFileSelected(_) => (@cmd.none, state)
+    ChangedFileSelected(_) | ChangedFileNavigated(_, _) => (@cmd.none, state)
     HistoricalFileSelected(_) => (@cmd.none, state)
     // Intercepted by the root for the same reason: a navigation jump opens
     // a dock tab before the document loads.
     OpenNavigationLocation(..) => (@cmd.none, state)
     GitOriginalLoaded(owner~, path~, generation~, background~, original~) => {
-      let background_review_requests = if background &&
-        state.background_review_requests.get(path) == Some(generation) {
-        let requests = state.background_review_requests.copy()
-        requests.remove(path)
-        requests
-      } else {
-        state.background_review_requests
-      }
-      guard state.owner == Some(owner) &&
+      let background_review_requests = state.settled_background_review(
+        path, generation, background,
+      )
+      guard state.owner is Some(state_owner) &&
+        state_owner == owner &&
         state.docs.get(path) is Some(doc) &&
         doc.review is Some(current_review) &&
         current_review.generation == generation &&
@@ -3169,12 +4183,14 @@ pub fn update(
       // A working-tree read may still be in flight. It will consume the
       // parked baseline when `FileLoaded` arrives; every settled document can
       // update immediately (including a deleted-file HEAD preview).
-      let cmd = if ctx.active_file == Some(path) &&
+      let cmd = if ctx.active_file is Some(active) &&
+        active == path &&
         working_side_ready_for_review(next_doc) {
         show_settled_review(
           dispatch,
+          state,
           ctx,
-          state.editor_search_highlights(path),
+          state.editor_search_highlights(ctx, path),
           path,
           next_doc,
         )
@@ -3184,15 +4200,11 @@ pub fn update(
       (cmd, { ..state, docs, background_review_requests, })
     }
     GitOriginalFailed(owner~, path~, generation~, background~, message~) => {
-      let background_review_requests = if background &&
-        state.background_review_requests.get(path) == Some(generation) {
-        let requests = state.background_review_requests.copy()
-        requests.remove(path)
-        requests
-      } else {
-        state.background_review_requests
-      }
-      guard state.owner == Some(owner) &&
+      let background_review_requests = state.settled_background_review(
+        path, generation, background,
+      )
+      guard state.owner is Some(state_owner) &&
+        state_owner == owner &&
         state.docs.get(path) is Some(doc) &&
         doc.review is Some(current_review) &&
         current_review.generation == generation else {
@@ -3212,12 +4224,14 @@ pub fn update(
         review: Some({ ..current_review, baseline: ReviewFailed(message), }),
       }
       docs[path] = next_doc
-      let cmd = if ctx.active_file == Some(path) &&
+      let cmd = if ctx.active_file is Some(active) &&
+        active == path &&
         !(next_doc.state is TabLoading) {
         show_settled_review(
           dispatch,
+          state,
           ctx,
-          state.editor_search_highlights(path),
+          state.editor_search_highlights(ctx, path),
           path,
           next_doc,
         )
@@ -3227,7 +4241,8 @@ pub fn update(
       (cmd, { ..state, docs, background_review_requests, })
     }
     HistoryBlobLoaded(owner~, key~, generation~, side~, blob~) => {
-      guard state.owner == Some(owner) &&
+      guard state.owner is Some(state_owner) &&
+        state_owner == owner &&
         state.history_docs.get(key) is Some(doc) &&
         doc.generation == generation else {
         return (@cmd.none, state)
@@ -3253,7 +4268,8 @@ pub fn update(
       (cmd, { ..state, history_docs, })
     }
     HistoryBlobFailed(owner~, key~, generation~, side~, message~) => {
-      guard state.owner == Some(owner) &&
+      guard state.owner is Some(state_owner) &&
+        state_owner == owner &&
         state.history_docs.get(key) is Some(doc) &&
         doc.generation == generation else {
         return (@cmd.none, state)
@@ -3267,6 +4283,56 @@ pub fn update(
       history_docs[key] = doc
       (@cmd.none, { ..state, history_docs, })
     }
+    FileVersionChecked(owner~, epoch~, path~, sig~, unchanged~) => {
+      guard ctx.owner == owner &&
+        state.owner == Some(owner) &&
+        state.cloud_epoch == ctx.cloud_files.map(files => files.epoch) &&
+        state.request_epoch == epoch &&
+        state.docs.get(path) is Some(doc) &&
+        doc.cloud_signature(owner) == Some(sig) else {
+        return (@cmd.none, state)
+      }
+      if !unchanged {
+        return (
+          read_file(
+            dispatch,
+            owner,
+            epoch,
+            path,
+            doc.name,
+            range=None,
+            cloud?=ctx.cloud_files,
+            review_generation?=doc.review.map(review => {
+              review.working_generation
+            }),
+          ),
+          state,
+        )
+      }
+      let docs = state.docs.copy()
+      docs[path] = { ..doc, stale: false, }
+      let diagnostics = if ctx.active_file == Some(path) &&
+        language_id(doc.name) == "moonbit" &&
+        ctx.root() is Some(root) {
+        request_diagnostics(
+          dispatch,
+          owner,
+          epoch,
+          root,
+          path,
+          cloud?=ctx.cloud_files,
+        )
+      } else {
+        @cmd.none
+      }
+      (
+        @cmd.batch([
+          diagnostics,
+          @cmd.custom_cmd(_ => moon_ide_code_lens_changes.fire(())),
+        ]),
+        { ..state, docs, },
+      )
+    }
     FileLoaded(
       owner~,
       epoch~,
@@ -3276,7 +4342,7 @@ pub fn update(
       file_link_generation~,
       review_generation~,
       range~,
-      annotation~
+      annotation~,
     ) => {
       let stale_file_link = match file_link_generation {
         Some(generation) => state.file_link_generation != generation
@@ -3314,8 +4380,20 @@ pub fn update(
         }
         let previous = doc.state
         let doc_state = match file {
-          Content(content~, absolute~, sig~) =>
-            TabState::TabLoaded(content~, absolute~, sig~)
+          Content(content~, sig~) => TabState::TabLoaded(content~, sig~)
+          Raster(url~, sig~) => TabImage(url~, sig~)
+          Office(data_base64~, media_type~, sig~) =>
+            if media_type == "application/pdf" {
+              match decode_pdf_document(data_base64, state.pdf_generation + 1) {
+                Ok(document) => TabPdf(document~, sig~)
+                Err(failure) => TabReadFailed(failure)
+              }
+            } else {
+              match render_office_document(name, path, data_base64) {
+                Ok(document) => TabState::TabOffice(document~, sig~)
+                Err(failure) => TabState::TabReadFailed(failure)
+              }
+            }
           Binary => TabBinary
           Oversized => TabOversized
         }
@@ -3336,22 +4414,24 @@ pub fn update(
         // show command's decision against what the Viewer actually displays.
         let reveal_range = if stale_file_link { None } else { range }
         let reveal_annotation = if stale_file_link { None } else { annotation }
-        let cmd = if ctx.active_file == Some(path) {
-          match file {
+        let cmd = if ctx.active_file is Some(active) && active == path {
+          match next_doc.state {
             // A real MoonBit file also gets a diagnostics request: the host
             // runs `moon check` over the file's module and returns its
             // current diagnostics, and future re-analysis arrives as
             // `diagnostics` events. Other files have nothing behind
             // `lsp_open` — moon has no diagnostics for a README or JSON file
             // — so only the viewer shows.
-            Content(content~, absolute~, ..) => {
+            TabLoaded(content~, ..) => {
               let show = show_file_in_viewer(
                 ctx.owner,
                 root=ctx.root(),
+                cloud?=ctx.cloud_files,
                 name,
                 content,
-                absolute~,
-                relative=path,
+                document=path,
+                live=true,
+                feedback_enabled=ctx.feedback_enabled,
                 range=reveal_range,
                 annotation?=reveal_annotation,
                 // A reload of a document already on screen keeps the reading
@@ -3359,7 +4439,7 @@ pub fn update(
                 restore_scroll=previous is TabLoaded(..),
                 review_original?=doc.quick_diff_original(),
                 diff?=next_doc.visible_diff(),
-                search_highlights?=state.editor_search_highlights(path),
+                search_highlights?=state.editor_search_highlights(ctx, path),
               )
               if language_id(name) == "moonbit" && ctx.root() is Some(root) {
                 @cmd.batch([
@@ -3370,27 +4450,108 @@ pub fn update(
                     ctx.request_epoch,
                     root,
                     path,
-                    absolute,
+                    cloud?=ctx.cloud_files,
                   ),
                 ])
               } else {
                 show
               }
             }
+            TabOffice(document~, sig~) =>
+              @cmd.batch([
+                clear_document(),
+                show_office_document(
+                  dispatch,
+                  ctx.owner,
+                  state,
+                  path,
+                  document,
+                  sig,
+                ),
+              ])
+            TabPdf(document~, sig~) =>
+              @cmd.batch([
+                clear_document(),
+                show_pdf_document(dispatch, state, ctx, path, document, sig),
+              ])
             // The notice overlay (rendered from the tab's new state) covers
             // the viewer; drop whatever document it was showing.
-            Binary | Oversized => clear_document()
+            TabBinary | TabOversized | TabReadFailed(_) | TabImage(..) =>
+              clear_document()
+            TabLoading | TabDeleted | TabUnavailable(_) => clear_document()
           }
         } else {
           @cmd.none
         }
-        (cmd, { ..state, docs, })
+        let office_outlines = match doc_state {
+          TabOffice(document~, ..) if document.kind == Word => {
+            let outlines = state.office_outlines.copy()
+            outlines[path] = parse_word_outline_from_surface(
+              document.surface_html,
+            )
+            outlines
+          }
+          _ =>
+            if state.office_outlines.contains(path) {
+              let outlines = state.office_outlines.copy()
+              outlines.remove(path)
+              outlines
+            } else {
+              state.office_outlines
+            }
+        }
+        let office_slide_notes = match doc_state {
+          TabOffice(document~, ..) if document.kind == PowerPoint => {
+            let notes = state.office_slide_notes.copy()
+            notes[path] = parse_pptx_notes_from_surface(document.surface_html)
+            notes
+          }
+          _ =>
+            if state.office_slide_notes.contains(path) {
+              let notes = state.office_slide_notes.copy()
+              notes.remove(path)
+              notes
+            } else {
+              state.office_slide_notes
+            }
+        }
+        (
+          cmd,
+          {
+            ..state,
+            docs,
+            office_outlines,
+            office_slide_notes,
+            pdf_generation: if doc_state is TabPdf(..) {
+              state.pdf_generation + 1
+            } else {
+              state.pdf_generation
+            },
+          },
+        )
       } else {
         (@cmd.none, state)
       }
     }
-    RunSettled(owner~) =>
+    WorkspaceInvalidated(owner~, auth_epoch~) =>
+      if owner == ctx.owner &&
+        ctx.cloud_files.map(files => files.epoch) == Some(auth_epoch) {
+        refresh_cloud_files(dispatch, state, ctx)
+      } else {
+        (@cmd.none, state)
+      }
+    RunSettled(owner=@interop.Cloud(..) as owner) =>
       if state.owner == Some(owner) {
+        refresh_cloud_files(
+          dispatch,
+          { ..state, package_graphs: Map([]), },
+          ctx,
+        )
+      } else {
+        (@cmd.none, state)
+      }
+    RunSettled(owner=@interop.Host(owner)) =>
+      if state.owner is Some(state_owner) && state_owner == @interop.Host(owner) {
         // A completed agent run can write files outside the pruned watcher.
         // Git status alone cannot prove their content or path set is unchanged,
         // so review progress and a ready file index are conservatively
@@ -3409,7 +4570,9 @@ pub fn update(
         }
         let state = {
           ..state,
-          reviewed_changes: [],
+          review_progress: [],
+          review_active_hunk: None,
+          review_hunk_ready: None,
           index,
           watching,
           // Agent runs can alter unopened package manifests outside the
@@ -3419,7 +4582,12 @@ pub fn update(
           package_graphs: Map([]),
         }
         let index_cmd = if start_index_refresh {
-          list_files(dispatch, owner, state.request_epoch, root=ctx.root())
+          list_files(
+            dispatch,
+            @interop.Host(owner),
+            state.request_epoch,
+            root=ctx.root(),
+          )
         } else {
           @cmd.none
         }
@@ -3461,21 +4629,34 @@ pub fn update(
         (@cmd.none, state)
       }
     FsChanged(root~, generation~, changes~) =>
-      if state.owner is Some(owner) &&
-        owner.channel == ctx.owner.channel &&
-        ctx.root() == Some(root) &&
+      if state.owner is Some(@interop.Host(owner)) &&
+        ctx.owner.host().map_or(false, host => owner.channel == host.channel) &&
+        ctx.root() is Some(ctx_root) &&
+        ctx_root == root &&
         generation == ctx.watch_identity(state.watch_generation) {
-        let reviewed_changes = match changes {
+        let review_progress = match changes {
           Some(changes) =>
-            state.reviewed_changes.filter(change => !change.touched_by(changes))
-          None => state.reviewed_changes
+            state.review_progress.filter(entry => {
+              !entry.change.touched_by(changes)
+            })
+          None => state.review_progress
+        }
+        let review_active_hunk = match (state.review_active_hunk, changes) {
+          (Some(active), Some(changes)) if active.change.touched_by(changes) =>
+            None
+          (active, _) => active
+        }
+        let review_hunk_ready = match (state.review_hunk_ready, changes) {
+          (Some((change, _, _)), Some(changes)) if change.touched_by(changes) =>
+            None
+          (ready, _) => ready
         }
         // A baseline checks the whole selection after watcher replacement.
         // Concrete batches stat only affected open files (the dock strip's
         // projection) and re-list only directories whose immediate children
         // changed.
         let cmds = []
-        let stat_paths : Array[@pathx.Relative] = []
+        let stat_paths : Array[@common.Uri] = []
         let relist : Array[@pathx.Relative] = []
         let mut refresh_index = false
         let mut moonbit_changed = false
@@ -3488,8 +4669,10 @@ pub fn update(
             if change.package_graph_relevant() {
               package_graph_changed = true
             }
-            for path in ctx.open_files {
-              if change.touches(path) && !stat_paths.contains(path) {
+            for path in ctx.observed_files() {
+              if ctx.relative(path) is Some(relative) &&
+                change.touches(relative) &&
+                !stat_paths.contains(path) {
                 stat_paths.push(path)
               }
             }
@@ -3499,7 +4682,10 @@ pub fn update(
                 (
                   directory.is_root() ||
                   state.expanded.contains(directory) ||
-                  state.highlighted == Some(directory)
+                  (
+                    state.highlighted is Some(highlighted) &&
+                    highlighted == directory
+                  )
                 ) &&
                 !state.loading.contains(directory) {
                 relist.push(directory)
@@ -3514,7 +4700,7 @@ pub fn update(
           // package manifest may have changed while the old watcher was gone,
           // so a cached dependency graph cannot cross this boundary.
           package_graph_changed = true
-          for path in ctx.open_files {
+          for path in ctx.observed_files() {
             stat_paths.push(path)
           }
           if state.children.contains("") && !state.loading.contains("") {
@@ -3539,6 +4725,18 @@ pub fn update(
           refresh_index = state.index is IndexLoading(..) ||
             state.index is IndexReady(..)
         }
+        if moonbit_changed || package_graph_changed {
+          cmds.push(
+            @cmd.custom_cmd(_scheduler => {
+              // A sibling edit changes counts without changing the open model.
+              if viewer_state.navigation is Some(context) &&
+                context.owner == @interop.Host(owner) &&
+                context.root == root {
+                moon_ide_code_lens_changes.fire(())
+              }
+            }),
+          )
+        }
         if !stat_paths.is_empty() {
           cmds.push(
             stat_files(
@@ -3546,7 +4744,7 @@ pub fn update(
               owner,
               state.request_epoch,
               stat_paths,
-              root=ctx.root(),
+              recheck_diagnostics=true,
             ),
           )
         } else if moonbit_changed &&
@@ -3572,7 +4770,8 @@ pub fn update(
           cmds.push(
             read_directory(
               dispatch,
-              owner,
+              cloud?=ctx.cloud_files,
+              @interop.Host(owner),
               state.request_epoch,
               directory,
               root=ctx.root(),
@@ -3591,7 +4790,12 @@ pub fn update(
         }
         if start_refresh {
           cmds.push(
-            list_files(dispatch, owner, state.request_epoch, root=ctx.root()),
+            list_files(
+              dispatch,
+              @interop.Host(owner),
+              state.request_epoch,
+              root=ctx.root(),
+            ),
           )
         }
         let package_graphs = if package_graph_changed {
@@ -3602,7 +4806,9 @@ pub fn update(
         let next = {
           ..state,
           loading,
-          reviewed_changes,
+          review_progress,
+          review_active_hunk,
+          review_hunk_ready,
           index,
           package_graphs,
         }
@@ -3626,8 +4832,9 @@ pub fn update(
       } else {
         (@cmd.none, state)
       }
-    StatsLoaded(owner~, epoch~, stats~) =>
-      if state.owner != Some(owner) || state.request_epoch != epoch {
+    StatsLoaded(owner~, epoch~, stats~, recheck_diagnostics~) =>
+      if state.owner != Some(@interop.Host(owner)) ||
+        state.request_epoch != epoch {
         (@cmd.none, state)
       } else {
         let docs = state.docs.copy()
@@ -3663,12 +4870,13 @@ pub fn update(
                   stale: false,
                 }
                 docs[stat.path] = deleted
-                if ctx.active_file == Some(stat.path) {
+                if ctx.active_file is Some(active) && active == stat.path {
                   cmds.push(
                     show_tab(
                       dispatch,
+                      state,
                       ctx,
-                      state.editor_search_highlights(stat.path),
+                      state.editor_search_highlights(ctx, stat.path),
                       stat.path,
                       deleted,
                     ),
@@ -3689,7 +4897,11 @@ pub fn update(
               // deletion row reviews HEAD rather than whatever now sits at
               // its path.
               let affected = match doc.state {
-                TabLoaded(..) | TabReadFailed(_) => true
+                TabLoaded(..)
+                | TabOffice(..)
+                | TabPdf(..)
+                | TabImage(..)
+                | TabReadFailed(_) => true
                 TabDeleted =>
                   doc.review
                   .map(review => review.selected.has_working_tree_file())
@@ -3710,17 +4922,18 @@ pub fn update(
                 }
                 let failed = {
                   ..doc,
-                  state: TabReadFailed(message),
+                  state: TabReadFailed(Diagnostic(message)),
                   review,
                   stale: false,
                 }
                 docs[stat.path] = failed
-                if ctx.active_file == Some(stat.path) {
+                if ctx.active_file is Some(active) && active == stat.path {
                   cmds.push(
                     show_tab(
                       dispatch,
+                      state,
                       ctx,
-                      state.editor_search_highlights(stat.path),
+                      state.editor_search_highlights(ctx, stat.path),
                       stat.path,
                       failed,
                     ),
@@ -3734,6 +4947,8 @@ pub fn update(
           let changed = match doc.state {
             // The loaded baseline says whether the disk moved on.
             TabLoaded(sig~, ..) => sig != current_sig
+            TabOffice(sig~, ..) | TabPdf(sig~, ..) | TabImage(sig~, ..) =>
+              sig != current_sig
             // A deleted file whose signature came back ordinarily reappeared.
             // A selected deletion row is different: porcelain can also carry
             // a same-path untracked row, so the current filesystem object is
@@ -3753,7 +4968,7 @@ pub fn update(
             TabReadFailed(_) => true
           }
           if changed {
-            if ctx.active_file == Some(stat.path) {
+            if ctx.active_file is Some(active) && active == stat.path {
               // The document on screen reloads eagerly (scroll kept —
               // `FileLoaded` sees the previous content). The document keeps
               // its loaded state so that restore has its baseline.
@@ -3779,13 +4994,13 @@ pub fn update(
               cmds.push(
                 read_file(
                   dispatch,
-                  owner,
+                  cloud?=ctx.cloud_files,
+                  @interop.Host(owner),
                   state.request_epoch,
                   stat.path,
                   doc.name,
                   review_generation?=working_generation,
                   range=None,
-                  root=ctx.root(),
                 ),
               )
             } else {
@@ -3803,7 +5018,10 @@ pub fn update(
         // burst covers that: the reload above brings its own request, so
         // only an active file the stats left untouched needs the explicit
         // refresh. Its check's pushes update the other open tabs too.
-        if !active_reloading &&
+        // A periodic external-file stat is not evidence of a workspace
+        // change. Unchanged polls must not repeatedly run `moon check`.
+        if recheck_diagnostics &&
+          !active_reloading &&
           active_moonbit_diagnostics(
             dispatch,
             owner,
@@ -3818,14 +5036,20 @@ pub fn update(
         (@cmd.batch(cmds), { ..state, docs, review_generation, })
       }
     DiagnosticsLoaded(owner~, epoch~, absolute~, diagnostics~) =>
-      if state.owner == Some(owner) && state.request_epoch == epoch {
-        (apply_diagnostics(owner.channel, absolute, diagnostics), state)
+      if state.owner is Some(state_owner) &&
+        state_owner == owner &&
+        ctx.owner == owner &&
+        state.cloud_epoch == ctx.cloud_files.map(files => files.epoch) &&
+        state.request_epoch == epoch {
+        (apply_diagnostics(absolute, diagnostics), state)
       } else {
         (@cmd.none, state)
       }
     DiagnosticsPublished(channel~, absolute~, diagnostics~) =>
-      if state.owner is Some(owner) && owner.channel == channel {
-        (apply_diagnostics(channel, absolute, diagnostics), state)
+      if state.owner is Some(@interop.Host(owner)) &&
+        owner.channel == channel &&
+        @resource.belongs_to(absolute, channel) {
+        (apply_diagnostics(absolute, diagnostics), state)
       } else {
         (@cmd.none, state)
       }
@@ -3840,7 +5064,7 @@ pub fn update(
       path~,
       file_link_generation~,
       review_generation~,
-      message~
+      message~,
     ) => {
       let stale_file_link = match file_link_generation {
         Some(generation) => state.file_link_generation != generation
@@ -3848,7 +5072,7 @@ pub fn update(
       }
       if state.owner != Some(owner) || state.request_epoch != epoch {
         (@cmd.none, state)
-      } else if file_link_generation is Some(_) {
+      } else if file_link_generation is Some(_) && review_generation is None {
         // A stale positioned failure may finish only the loading document. A
         // current failure is authoritative even if an older success filled
         // the cache first, so it replaces that snapshot with a retryable tab.
@@ -3862,11 +5086,14 @@ pub fn update(
             let docs = state.docs.copy()
             let failed = { ..doc, state: TabReadFailed(message), stale: false, }
             docs[path] = failed
-            let cmd = if !stale_file_link && ctx.active_file == Some(path) {
+            let cmd = if !stale_file_link &&
+              ctx.active_file is Some(active) &&
+              active == path {
               show_tab(
                 dispatch,
+                state,
                 ctx,
-                state.editor_search_highlights(path),
+                state.editor_search_highlights(ctx, path),
                 path,
                 failed,
               )
@@ -3880,22 +5107,24 @@ pub fn update(
           _ => (@cmd.none, { ..state, error: Some(message), })
         }
       } else if review_generation is Some(generation) {
-        // Review reads are generation-fenced just like successful replies.
-        // Preserve a current working-side failure without guessing that every
-        // host error means deletion; a superseded read remains invisible.
+        // Positioned Content reads retain review state and carry both tokens.
+        // Apply the same fences as FileLoaded before recording a tab failure;
+        // Search does not display generic inventory errors.
         guard state.docs.get(path) is Some(doc) &&
           doc.review is Some({ working_generation: current, .. }) &&
-          current == generation else {
+          current == generation &&
+          (!stale_file_link || doc.state is TabLoading) else {
           return (@cmd.none, state)
         }
         let docs = state.docs.copy()
         let failed = { ..doc, state: TabReadFailed(message), stale: false, }
         docs[path] = failed
-        let cmd = if ctx.active_file == Some(path) {
+        let cmd = if ctx.active_file is Some(active) && active == path {
           show_tab(
             dispatch,
+            state,
             ctx,
-            state.editor_search_highlights(path),
+            state.editor_search_highlights(ctx, path),
             path,
             failed,
           )
@@ -3917,9 +5146,10 @@ pub fn update(
       }
     }
     FileWatchFailed(channel~, root~, generation~, message~) =>
-      if state.owner is Some(owner) &&
+      if state.owner is Some(@interop.Host(owner)) &&
         owner.channel == channel &&
-        ctx.root() == Some(root) &&
+        ctx.root() is Some(ctx_root) &&
+        ctx_root == root &&
         generation == ctx.watch_identity(state.watch_generation) {
         // The Host reports request-time activation failures through the
         // `fs.watch` reply and reserves this event for a watcher that stopped
@@ -3930,7 +5160,12 @@ pub fn update(
         // an observation gap even though it remains useful for reads.
         let (index, start_index_refresh) = state.index.invalidate()
         let cmd = if start_index_refresh {
-          list_files(dispatch, owner, state.request_epoch, root=ctx.root())
+          list_files(
+            dispatch,
+            @interop.Host(owner),
+            state.request_epoch,
+            root=ctx.root(),
+          )
         } else {
           @cmd.none
         }
@@ -3942,8 +5177,11 @@ pub fn update(
     // chip there, which then clears the editor bubble through
     // `remove_editor_feedback`. Reaching this arm means the main update
     // didn't intercept it; changing nothing is the safe answer.
-    EditorCommentAdded(..) | DiffCommentAdded(..) | ApplyAllFeedback =>
-      (@cmd.none, state)
+    ReviewContextChanged(..)
+    | EditorCommentAdded(..)
+    | DiffCommentAdded(..)
+    | ApplyEditorFeedback(_)
+    | ApplyAllFeedback => (@cmd.none, state)
   }
 }
 
@@ -3960,9 +5198,18 @@ fn test_emit() -> @cmd.Emit[Msg] {
 ///|
 fn test_ctx() -> Ctx {
   {
-    owner: { channel: @interop.ChannelId::Local, session: "desktop-test", },
+    locale: English,
+    owner: @interop.Host({
+      channel: @interop.ChannelId::Local,
+      session: "desktop-test",
+    }),
+    cloud_files: None,
+    cloud_overview_open: false,
+    feedback_enabled: true,
     request_epoch: 0,
     watch_namespace: "test-page",
+    model: "deepseek-v4-flash",
+    thinking: Some(ThinkingHigh),
     placement: @resource.of_path(@interop.ChannelId::Local, "/work").map(root => {
       @interop.WorkspaceRoot(root~)
     }),
@@ -3971,9 +5218,12 @@ fn test_ctx() -> Ctx {
     narrow: false,
     panel_open: true,
     open_files: [],
+    preview_files: [],
+    preview_rechecks: [],
     active_file: None,
     open_history_diffs: [],
     active_history_diff: None,
+    github: @github.State::empty(),
   }
 }
 
@@ -3987,10 +5237,17 @@ fn Ctx::test_root(self : Ctx) -> @common.Uri raise {
 
 ///|
 fn Ctx::test_resource(self : Ctx, path : String) -> @common.Uri raise {
-  guard @resource.of_path(self.owner.channel, path) is Some(resource) else {
+  guard @resource.of_path(self.owner.host().unwrap().channel, path)
+    is Some(resource) else {
     fail("test resource path must be absolute")
   }
   resource
+}
+
+///|
+/// A file below the shared test checkout, named the way the dock keys it.
+fn test_file(path : String) -> @common.Uri raise {
+  test_ctx().test_resource("/work/" + path)
 }
 
 ///|
@@ -4019,14 +5276,10 @@ fn owned_state_at(ctx : Ctx) -> State {
 }
 
 ///|
-fn loaded_doc(path : String) -> Doc raise {
-  guard @resource.of_path(@interop.ChannelId::Local, "/work/" + path)
-    is Some(absolute) else {
-    fail("test document resource was not absolute")
-  }
+fn loaded_doc(path : String) -> Doc {
   {
     name: basename(Relative(path)),
-    state: TabLoaded(content="", absolute~, sig="1:0"),
+    state: TabLoaded(content="", sig="1:0"),
     review: None,
     stale: false,
   }
@@ -4090,7 +5343,7 @@ test "file index requests retry failures and fence stale replies" {
       files=[Relative("src/main.mbt")],
       truncated=true,
       refreshing=false,
-      refresh_again=false
+      refresh_again=false,
     ),
   )
   let (_, refresh_failed) = update(
@@ -4292,7 +5545,8 @@ test "language request failures remain a pure no-op below the root toast owner" 
   let state = owned_state()
   let msg = LanguageRequestFailed(
     owner=test_ctx().owner,
-    message="definition failed",
+    cloud_epoch=None,
+    message=Diagnostic("definition failed"),
   )
   let (_, first) = update(emit, msg, state, test_ctx())
   let (_, second) = update(emit, msg, state, test_ctx())
@@ -4308,44 +5562,45 @@ test "open_document seeds a loading entry and re-open keeps cached content" {
     owned_state(),
     {
       ..test_ctx(),
-      open_files: [Relative("a.mbt")],
-      active_file: Some(Relative("a.mbt")),
+      open_files: [test_file("a.mbt")],
+      active_file: Some(test_file("a.mbt")),
     },
-    Relative("a.mbt"),
+    test_file("a.mbt"),
     name="a.mbt",
     range=None,
     had_active=false,
   )
   assert_true(
-    one.docs.get(Relative("a.mbt")) is Some({ state: TabLoading, .. }),
+    one.docs.get(test_file("a.mbt")) is Some({ state: TabLoading, .. }),
   )
   // A plain re-open of a loaded document keeps the cached state — the show
   // command redraws from the table, never waiting on a re-read's reply.
   let docs = one.docs.copy()
-  docs[Relative("a.mbt")] = loaded_doc("a.mbt")
+  docs[test_file("a.mbt")] = loaded_doc("a.mbt")
   let (_, again) = open_document(
     emit,
     { ..one, docs, },
     {
       ..test_ctx(),
-      open_files: [Relative("a.mbt")],
-      active_file: Some(Relative("a.mbt")),
+      open_files: [test_file("a.mbt")],
+      active_file: Some(test_file("a.mbt")),
     },
-    Relative("a.mbt"),
+    test_file("a.mbt"),
     name="a.mbt",
     range=None,
     had_active=true,
   )
   assert_true(
-    again.docs.get(Relative("a.mbt")) is Some({ state: TabLoaded(..), .. }),
+    again.docs.get(test_file("a.mbt")) is Some({ state: TabLoaded(..), .. }),
   )
 }
 
 ///|
-test "changed-file review fences paired replies and ordinary opens leave review" {
+test "changed-file review fences paired replies and Content opens retain comparison" {
   let emit = test_emit()
   let path = @pathx.Relative("a.mbt")
-  let ctx = { ..test_ctx(), open_files: [path], active_file: Some(path), }
+  let file = test_file(path.0)
+  let ctx = { ..test_ctx(), open_files: [file], active_file: Some(file), }
   let change : ChangedFile = {
     path,
     original_path: None,
@@ -4364,13 +5619,13 @@ test "changed-file review fences paired replies and ordinary opens leave review"
   // With no cached document, this loading transition also clears any outgoing
   // quick-diff baseline while the paired working-tree read owns the next show.
   assert_true(
-    first.docs.get(path)
+    first.docs.get(file)
     is Some(
       {
         state: TabLoading,
         review: Some({ generation: 1, baseline: ReviewLoading, .. }),
         ..
-      }
+      },
     ),
   )
   // Re-selecting the exact active row is idempotent: it keeps the in-flight
@@ -4393,10 +5648,6 @@ test "changed-file review fences paired replies and ordinary opens leave review"
     different_row,
     had_active=true,
   )
-  guard @resource.of_path(@interop.ChannelId::Local, "/work/a.mbt")
-    is Some(absolute) else {
-    fail("test file resource was not absolute")
-  }
   // An ordinary read that began before the first review click carries no
   // token. It must not inherit the newer baseline if it settles afterward.
   let (_, pre_review_working) = update(
@@ -4404,9 +5655,9 @@ test "changed-file review fences paired replies and ordinary opens leave review"
     FileLoaded(
       owner=ctx.owner,
       epoch=0,
-      path~,
+      path=file,
       name="a.mbt",
-      file=Content(content="pre-review working", absolute~, sig="0:18"),
+      file=Content(content="pre-review working", sig="0:18"),
       file_link_generation=None,
       review_generation=None,
       range=None,
@@ -4416,13 +5667,13 @@ test "changed-file review fences paired replies and ordinary opens leave review"
     ctx,
   )
   assert_true(
-    pre_review_working.docs.get(path)
+    pre_review_working.docs.get(file)
     is Some(
       {
         state: TabLoading,
         review: Some({ generation: 2, baseline: ReviewLoading, .. }),
         ..
-      }
+      },
     ),
   )
   let (_, old_working) = update(
@@ -4430,9 +5681,9 @@ test "changed-file review fences paired replies and ordinary opens leave review"
     FileLoaded(
       owner=ctx.owner,
       epoch=0,
-      path~,
+      path=file,
       name="a.mbt",
-      file=Content(content="stale working", absolute~, sig="1:13"),
+      file=Content(content="stale working", sig="1:13"),
       file_link_generation=None,
       review_generation=Some(1),
       range=None,
@@ -4442,13 +5693,13 @@ test "changed-file review fences paired replies and ordinary opens leave review"
     ctx,
   )
   assert_true(
-    old_working.docs.get(path)
+    old_working.docs.get(file)
     is Some(
       {
         state: TabLoading,
         review: Some({ generation: 2, baseline: ReviewLoading, .. }),
         ..
-      }
+      },
     ),
   )
   let (_, ignored) = update(
@@ -4456,7 +5707,7 @@ test "changed-file review fences paired replies and ordinary opens leave review"
     GitOriginalLoaded(
       owner=ctx.owner,
       background=false,
-      path~,
+      path=file,
       generation=1,
       original=@protocol.OriginalContent("old one"),
     ),
@@ -4464,9 +5715,9 @@ test "changed-file review fences paired replies and ordinary opens leave review"
     ctx,
   )
   assert_true(
-    ignored.docs.get(path)
+    ignored.docs.get(file)
     is Some(
-      { review: Some({ generation: 2, baseline: ReviewLoading, .. }), .. }
+      { review: Some({ generation: 2, baseline: ReviewLoading, .. }), .. },
     ),
   )
   let (_, reviewed) = update(
@@ -4474,7 +5725,7 @@ test "changed-file review fences paired replies and ordinary opens leave review"
     GitOriginalLoaded(
       owner=ctx.owner,
       background=false,
-      path~,
+      path=file,
       generation=2,
       original=@protocol.OriginalContent("old two"),
     ),
@@ -4482,16 +5733,16 @@ test "changed-file review fences paired replies and ordinary opens leave review"
     ctx,
   )
   assert_true(
-    reviewed.docs.get(path)
+    reviewed.docs.get(file)
     is Some(
       {
         review: Some({ generation: 2, baseline: ReviewContent("old two"), .. }),
         ..
-      }
+      },
     ),
   )
   let docs = reviewed.docs.copy()
-  docs[path] = {
+  docs[file] = {
     ..loaded_doc("a.mbt"),
     review: Some({
       generation: 2,
@@ -4501,54 +5752,83 @@ test "changed-file review fences paired replies and ordinary opens leave review"
       selected: different_row,
     }),
   }
-  // A symbol/annotation jump starts a fresh ordinary read instead of taking
-  // the cached fast path. It still leaves review synchronously; the paired
-  // command clears the displayed baseline before that read can fail.
+  // A ranged Content open keeps the comparison, but fences out the earlier
+  // working-side read so it cannot overwrite the newly requested source.
   let (_, ranged_ordinary) = open_document(
     emit,
     { ..reviewed, docs, },
     ctx,
-    path,
+    file,
     name="a.mbt",
     range=Some(@common.Range(2, 1, 2, 4)),
     had_active=true,
   )
   assert_true(
-    ranged_ordinary.docs.get(path)
-    is Some({ state: TabLoaded(..), review: None, .. }),
+    ranged_ordinary.docs.get(file)
+    is Some(
+      {
+        state: TabLoaded(..),
+        review: Some(
+          {
+            generation: 2,
+            working_generation: 3,
+            view_mode: ReviewSource,
+            baseline: ReviewContent("old two"),
+            ..
+          },
+        ),
+        ..
+      },
+    ),
   )
   let (_, ordinary) = open_document(
     emit,
     { ..reviewed, docs, },
     ctx,
-    path,
+    file,
     name="a.mbt",
     range=None,
     had_active=true,
   )
-  assert_true(ordinary.docs.get(path) is Some({ review: None, .. }))
+  assert_true(
+    ordinary.docs.get(file)
+    is Some(
+      {
+        review: Some(
+          {
+            generation: 2,
+            view_mode: ReviewSource,
+            baseline: ReviewContent("old two"),
+            ..
+          },
+        ),
+        ..
+      },
+    ),
+  )
   let (_, review_after_ordinary) = update(
     emit,
     FileLoaded(
       owner=ctx.owner,
       epoch=0,
-      path~,
+      path=file,
       name="a.mbt",
-      file=Content(content="late review", absolute~, sig="3:11"),
+      file=Content(content="late review", sig="3:11"),
       file_link_generation=None,
       review_generation=Some(2),
       range=None,
       annotation=None,
     ),
-    ordinary,
+    ranged_ordinary,
     ctx,
   )
-  assert_true(review_after_ordinary == ordinary)
+  assert_true(review_after_ordinary == ranged_ordinary)
 }
 
 ///|
 test "reselecting a settled review keeps its cached comparison generation" {
   let path = @pathx.Relative("settled.mbt")
+  let file = test_file(path.0)
   let change = test_modified_change(path)
   let doc = {
     ..loaded_doc(path.0),
@@ -4561,9 +5841,9 @@ test "reselecting a settled review keeps its cached comparison generation" {
     }),
   }
   let docs = owned_state().docs.copy()
-  docs[path] = doc
+  docs[file] = doc
   let state = { ..owned_state(), review_generation: 7, docs, }
-  let ctx = { ..test_ctx(), open_files: [path], active_file: Some(path), }
+  let ctx = { ..test_ctx(), open_files: [file], active_file: Some(file), }
   let (_, reselected) = open_changed_document(
     test_emit(),
     state,
@@ -4573,7 +5853,7 @@ test "reselecting a settled review keeps its cached comparison generation" {
   )
   assert_true(reselected == state)
   assert_true(
-    reselected.docs.get(path)
+    reselected.docs.get(file)
     is Some(
       {
         state: TabLoaded(..),
@@ -4583,10 +5863,10 @@ test "reselecting a settled review keeps its cached comparison generation" {
             working_generation: 7,
             baseline: ReviewContent("HEAD source"),
             ..
-          }
+          },
         ),
         ..
-      }
+      },
     ),
   )
 }
@@ -4595,9 +5875,10 @@ test "reselecting a settled review keeps its cached comparison generation" {
 test "changed-file review preserves a stale cached working document until reload" {
   let emit = test_emit()
   let path = @pathx.Relative("stale.mbt")
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = { ..loaded_doc("stale.mbt"), stale: true, }
-  let ctx = { ..test_ctx(), open_files: [path], active_file: Some(path), }
+  let file = test_file(path.0)
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = { ..loaded_doc("stale.mbt"), stale: true, }
+  let ctx = { ..test_ctx(), open_files: [file], active_file: Some(file), }
   let change : ChangedFile = {
     path,
     original_path: None,
@@ -4613,10 +5894,10 @@ test "changed-file review preserves a stale cached working document until reload
     had_active=true,
   )
   assert_true(
-    reviewing.docs.get(path)
+    reviewing.docs.get(file)
     is Some({ state: TabLoaded(..), review: Some(_), stale: true, .. }),
   )
-  guard reviewing.docs.get(path) is Some(reviewing_doc) else {
+  guard reviewing.docs.get(file) is Some(reviewing_doc) else {
     fail("reviewing document was not retained")
   }
   assert_false(working_side_ready_for_review(reviewing_doc))
@@ -4627,14 +5908,14 @@ test "changed-file review preserves a stale cached working document until reload
     GitOriginalLoaded(
       owner=ctx.owner,
       background=false,
-      path~,
+      path=file,
       generation=1,
       original=@protocol.OriginalContent("HEAD source"),
     ),
     reviewing,
     ctx,
   )
-  guard baseline_first.docs.get(path) is Some(baseline_doc) else {
+  guard baseline_first.docs.get(file) is Some(baseline_doc) else {
     fail("baseline document was not retained")
   }
   assert_true(
@@ -4642,20 +5923,35 @@ test "changed-file review preserves a stale cached working document until reload
     is Some({ generation: 1, baseline: ReviewContent("HEAD source"), .. }),
   )
   assert_false(working_side_ready_for_review(baseline_doc))
-  // Canceling the tagged review read through an ordinary open retains the
-  // staleness marker, so `show_tab` schedules its own untagged refresh.
+  // Opening Content retains both the baseline and the staleness marker. Its
+  // fresh tagged read must settle before the cached working side can be used.
   let (_, ordinary) = open_document(
     emit,
     baseline_first,
     ctx,
-    path,
+    file,
     name="stale.mbt",
     range=None,
     had_active=true,
   )
   assert_true(
-    ordinary.docs.get(path)
-    is Some({ state: TabLoaded(..), review: None, stale: true, .. }),
+    ordinary.docs.get(file)
+    is Some(
+      {
+        state: TabLoaded(..),
+        review: Some(
+          {
+            generation: 1,
+            working_generation: 2,
+            view_mode: ReviewSource,
+            baseline: ReviewContent("HEAD source"),
+            ..
+          },
+        ),
+        stale: true,
+        ..
+      },
+    ),
   )
 }
 
@@ -4663,7 +5959,8 @@ test "changed-file review preserves a stale cached working document until reload
 test "review failures settle precisely and missing rename sources stay unavailable" {
   let emit = test_emit()
   let path = @pathx.Relative("new.mbt")
-  let ctx = { ..test_ctx(), open_files: [path], active_file: Some(path), }
+  let file = test_file(path.0)
+  let ctx = { ..test_ctx(), open_files: [file], active_file: Some(file), }
   let rename : ChangedFile = {
     path,
     original_path: None,
@@ -4679,20 +5976,20 @@ test "review failures settle precisely and missing rename sources stay unavailab
     had_active=false,
   )
   assert_true(
-    unavailable.docs.get(path)
+    unavailable.docs.get(file)
     is Some(
       {
         review: Some(
           {
             generation: 1,
             baseline: ReviewFailed(
-              "the original path is outside this workspace"
+              "the original path is outside this workspace",
             ),
             ..
-          }
+          },
         ),
         ..
-      }
+      },
     ),
   )
 
@@ -4714,7 +6011,7 @@ test "review failures settle precisely and missing rename sources stay unavailab
     GitOriginalFailed(
       owner=ctx.owner,
       background=false,
-      path~,
+      path=file,
       generation=1,
       message="Git baseline failed",
     ),
@@ -4722,14 +6019,14 @@ test "review failures settle precisely and missing rename sources stay unavailab
     ctx,
   )
   assert_true(
-    failed.docs.get(path)
+    failed.docs.get(file)
     is Some(
       {
         review: Some(
-          { generation: 1, baseline: ReviewFailed("Git baseline failed"), .. }
+          { generation: 1, baseline: ReviewFailed("Git baseline failed"), .. },
         ),
         ..
-      }
+      },
     ),
   )
   let (_, read_failed) = update(
@@ -4737,17 +6034,17 @@ test "review failures settle precisely and missing rename sources stay unavailab
     FileFailed(
       owner=ctx.owner,
       epoch=0,
-      path~,
+      path=file,
       file_link_generation=None,
       review_generation=Some(1),
-      message="file disappeared",
+      message=Diagnostic("file disappeared"),
     ),
     failed,
     ctx,
   )
   assert_true(
-    read_failed.docs.get(path)
-    is Some({ state: TabReadFailed("file disappeared"), .. }),
+    read_failed.docs.get(file)
+    is Some({ state: TabReadFailed(Diagnostic("file disappeared")), .. }),
   )
   assert_true(read_failed.error is None)
 }
@@ -4758,8 +6055,8 @@ test "deleted changes preview HEAD and working-file loads retain early baselines
   let deleted_path = @pathx.Relative("gone.mbt")
   let ctx = {
     ..test_ctx(),
-    open_files: [deleted_path],
-    active_file: Some(deleted_path),
+    open_files: [test_file(deleted_path.0)],
+    active_file: Some(test_file(deleted_path.0)),
   }
   let deleted : ChangedFile = {
     path: deleted_path,
@@ -4776,13 +6073,13 @@ test "deleted changes preview HEAD and working-file loads retain early baselines
     had_active=false,
   )
   assert_true(
-    loading.docs.get(deleted_path)
+    loading.docs.get(test_file(deleted_path.0))
     is Some(
       {
         state: TabDeleted,
         review: Some({ generation: 1, baseline: ReviewLoading, .. }),
         ..
-      }
+      },
     ),
   )
   let (_, preview) = update(
@@ -4790,7 +6087,7 @@ test "deleted changes preview HEAD and working-file loads retain early baselines
     GitOriginalLoaded(
       owner=ctx.owner,
       background=false,
-      path=deleted_path,
+      path=test_file(deleted_path.0),
       generation=1,
       original=@protocol.OriginalContent("removed source"),
     ),
@@ -4798,40 +6095,62 @@ test "deleted changes preview HEAD and working-file loads retain early baselines
     ctx,
   )
   assert_true(
-    preview.docs.get(deleted_path)
+    preview.docs.get(test_file(deleted_path.0))
     is Some(
       {
         state: TabDeleted,
         review: Some(
-          { generation: 1, baseline: ReviewContent("removed source"), .. }
+          { generation: 1, baseline: ReviewContent("removed source"), .. },
         ),
         ..
-      }
+      },
     ),
   )
-  guard preview.docs.get(deleted_path) is Some(deleted_preview) else {
+  guard preview.docs.get(test_file(deleted_path.0)) is Some(deleted_preview) else {
     fail("deleted review was missing")
   }
   assert_eq(deleted_preview.diff_content(), Some(("removed source", "")))
   assert_true(deleted_preview.review is Some({ view_mode: ReviewDiff, .. }))
   let (_, source) = update(emit, ToggleReviewDiff, preview, ctx)
   assert_true(
-    source.docs.get(deleted_path)
+    source.docs.get(test_file(deleted_path.0))
     is Some({ review: Some({ view_mode: ReviewSource, .. }), .. }),
   )
   let (_, full_diff_again) = update(emit, ToggleReviewDiff, source, ctx)
   assert_true(
-    full_diff_again.docs.get(deleted_path)
+    full_diff_again.docs.get(test_file(deleted_path.0))
     is Some({ review: Some({ view_mode: ReviewDiff, .. }), .. }),
   )
+
+  // Ordinary and positioned reopens keep deletion reviews, even while HEAD
+  // is pending or after the user explicitly selected the baseline File view.
+  for prior in [loading, preview, source] {
+    for range in [None, Some(@common.Range(1, 1, 1, 4))] {
+      let (_, reopened) = open_document(
+        emit,
+        prior,
+        ctx,
+        test_file(deleted_path.0),
+        name="gone.mbt",
+        range~,
+        had_active=true,
+      )
+      assert_true(
+        reopened.docs.get(test_file(deleted_path.0))
+        is Some({ state: TabDeleted, review: Some(review), .. }) &&
+        review.view_mode is ReviewDiff,
+      )
+      assert_eq(reopened.review_generation, prior.review_generation)
+    }
+  }
 
   // The HEAD request may beat the ordinary filesystem read. Its result stays
   // on the loading document and is preserved when `FileLoaded` settles it.
   let live_path = @pathx.Relative("live.mbt")
   let live_ctx = {
     ..ctx,
-    open_files: [live_path],
-    active_file: Some(live_path),
+    open_files: [test_file(live_path.0)],
+    active_file: Some(test_file(live_path.0)),
   }
   let live = {
     ..deleted,
@@ -4851,25 +6170,21 @@ test "deleted changes preview HEAD and working-file loads retain early baselines
     GitOriginalLoaded(
       owner=live_ctx.owner,
       background=false,
-      path=live_path,
+      path=test_file(live_path.0),
       generation=1,
       original=@protocol.Missing,
     ),
     live_loading,
     live_ctx,
   )
-  guard @resource.of_path(@interop.ChannelId::Local, "/work/live.mbt")
-    is Some(absolute) else {
-    fail("test file resource was not absolute")
-  }
   let (_, loaded) = update(
     emit,
     FileLoaded(
       owner=live_ctx.owner,
       epoch=0,
-      path=live_path,
+      path=test_file(live_path.0),
       name="live.mbt",
-      file=Content(content="new", absolute~, sig="2:3"),
+      file=Content(content="new", sig="2:3"),
       file_link_generation=None,
       review_generation=Some(1),
       range=None,
@@ -4879,16 +6194,16 @@ test "deleted changes preview HEAD and working-file loads retain early baselines
     live_ctx,
   )
   assert_true(
-    loaded.docs.get(live_path)
+    loaded.docs.get(test_file(live_path.0))
     is Some(
       {
         state: TabLoaded(content="new", ..),
         review: Some({ generation: 1, baseline: ReviewMissing, .. }),
         ..
-      }
+      },
     ),
   )
-  guard loaded.docs.get(live_path) is Some(added_preview) else {
+  guard loaded.docs.get(test_file(live_path.0)) is Some(added_preview) else {
     fail("added review was missing")
   }
   assert_eq(added_preview.diff_content(), Some(("", "new")))
@@ -4900,8 +6215,8 @@ test "narrow ctx: opening or activating a document closes the tree pane" {
   let narrow : Ctx = {
     ..test_ctx(),
     narrow: true,
-    open_files: [Relative("a.mbt")],
-    active_file: Some(Relative("a.mbt")),
+    open_files: [test_file("a.mbt")],
+    active_file: Some(test_file("a.mbt")),
   }
   let start = { ..owned_state(), tree_open: true, }
   // A fresh open drills down into the viewer.
@@ -4909,7 +6224,7 @@ test "narrow ctx: opening or activating a document closes the tree pane" {
     emit,
     start,
     narrow,
-    Relative("a.mbt"),
+    test_file("a.mbt"),
     name="a.mbt",
     range=None,
     had_active=false,
@@ -4918,13 +6233,13 @@ test "narrow ctx: opening or activating a document closes the tree pane" {
   // Back to the tree, then activating an open document drills down again.
   let (_, tree) = update(emit, ToggleTree, opened, narrow)
   assert_true(tree.tree_open)
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[Relative("a.mbt")] = loaded_doc("a.mbt")
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[test_file("a.mbt")] = loaded_doc("a.mbt")
   let (_, activated) = activate(
     emit,
     { ..tree, docs, },
     narrow,
-    Relative("a.mbt"),
+    test_file("a.mbt"),
   )
   assert_false(activated.tree_open)
   // The wide layout keeps the pane open alongside the viewer.
@@ -4933,10 +6248,10 @@ test "narrow ctx: opening or activating a document closes the tree pane" {
     start,
     {
       ..test_ctx(),
-      open_files: [Relative("b.mbt")],
-      active_file: Some(Relative("b.mbt")),
+      open_files: [test_file("b.mbt")],
+      active_file: Some(test_file("b.mbt")),
     },
-    Relative("b.mbt"),
+    test_file("b.mbt"),
     name="b.mbt",
     range=None,
     had_active=false,
@@ -4951,17 +6266,17 @@ test "activate without a document entry is a no-op" {
     emit,
     owned_state(),
     test_ctx(),
-    Relative("gone.mbt"),
+    test_file("gone.mbt"),
   )
   assert_true(same == owned_state())
 }
 
 ///|
-test "close_document drops the entry and forces the tree open on the last one" {
+test "close_document preserves the manual tree preference on the last one" {
   let emit = test_emit()
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[Relative("a.mbt")] = loaded_doc("a.mbt")
-  docs[Relative("b.mbt")] = loaded_doc("b.mbt")
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[test_file("a.mbt")] = loaded_doc("a.mbt")
+  docs[test_file("b.mbt")] = loaded_doc("b.mbt")
   let state = { ..owned_state(), docs, tree_open: false, }
   // Closing the active document with a neighbor left: the entry goes, the
   // tree stays as it was.
@@ -4969,56 +6284,51 @@ test "close_document drops the entry and forces the tree open on the last one" {
     emit,
     state,
     test_ctx(),
-    Relative("a.mbt"),
-    next=Some(Relative("b.mbt")),
+    test_file("a.mbt"),
+    next=Some(test_file("b.mbt")),
     was_active=true,
   )
-  assert_false(one.docs.contains(Relative("a.mbt")))
-  assert_true(one.docs.contains(Relative("b.mbt")))
+  assert_false(one.docs.contains(test_file("a.mbt")))
+  assert_true(one.docs.contains(test_file("b.mbt")))
   assert_false(one.tree_open)
-  // Closing the last document: the viewer falls back to the placeholder and
-  // the tree is forced open so the panel is never a dead pane.
+  // Closing the last document shows the picker without changing preference.
   let (_, last) = close_document(
     emit,
     one,
     test_ctx(),
-    Relative("b.mbt"),
+    test_file("b.mbt"),
     next=None,
     was_active=true,
   )
   assert_true(last.docs.is_empty())
-  assert_true(last.tree_open)
+  assert_false(last.tree_open)
 }
 
 ///|
 test "FileLoaded settles content into its document, active or not" {
   let emit = test_emit()
-  guard @resource.of_path(@interop.ChannelId::Local, "/work/a.mbt")
-    is Some(absolute) else {
-    fail("test file resource was not absolute")
-  }
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[Relative("a.mbt")] = {
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[test_file("a.mbt")] = {
     name: "a.mbt",
     state: TabLoading,
     review: None,
     stale: false,
   }
-  docs[Relative("b.mbt")] = loaded_doc("b.mbt")
+  docs[test_file("b.mbt")] = loaded_doc("b.mbt")
   let state = { ..owned_state(), docs, }
   let ctx = {
     ..test_ctx(),
-    open_files: [Relative("a.mbt"), Relative("b.mbt")],
-    active_file: Some(Relative("b.mbt")),
+    open_files: [test_file("a.mbt"), test_file("b.mbt")],
+    active_file: Some(test_file("b.mbt")),
   }
   let (_, next) = update(
     emit,
     FileLoaded(
       owner=test_ctx().owner,
       epoch=0,
-      path=Relative("a.mbt"),
+      path=test_file("a.mbt"),
       name="a.mbt",
-      file=Content(content="fn main {}", absolute~, sig="2:0"),
+      file=Content(content="fn main {}", sig="2:0"),
       file_link_generation=None,
       review_generation=None,
       range=None,
@@ -5028,22 +6338,18 @@ test "FileLoaded settles content into its document, active or not" {
     ctx,
   )
   assert_true(
-    next.docs.get(Relative("a.mbt"))
+    next.docs.get(test_file("a.mbt"))
     is Some({ state: TabLoaded(content="fn main {}", ..), .. }),
   )
   // A reply for a closed document (or another conversation) is dropped.
-  guard @resource.of_path(@interop.ChannelId::Local, "/work/gone.mbt")
-    is Some(gone_absolute) else {
-    fail("test closed file resource was not absolute")
-  }
   let (_, stray) = update(
     emit,
     FileLoaded(
       owner=test_ctx().owner,
       epoch=0,
-      path=Relative("gone.mbt"),
+      path=test_file("gone.mbt"),
       name="gone.mbt",
-      file=Content(content="", absolute=gone_absolute, sig="2:0"),
+      file=Content(content="", sig="2:0"),
       file_link_generation=None,
       review_generation=None,
       range=None,
@@ -5056,12 +6362,12 @@ test "FileLoaded settles content into its document, active or not" {
   let (_, other) = update(
     emit,
     FileLoaded(
-      owner={
+      owner=@interop.Host({
         channel: @interop.ChannelId::Remote("other"),
         session: "desktop-test",
-      },
+      }),
       epoch=0,
-      path=Relative("a.mbt"),
+      path=test_file("a.mbt"),
       name="a.mbt",
       file=Binary,
       file_link_generation=None,
@@ -5073,32 +6379,31 @@ test "FileLoaded settles content into its document, active or not" {
     ctx,
   )
   assert_true(
-    other.docs.get(Relative("a.mbt")) is Some({ state: TabLoaded(..), .. }),
+    other.docs.get(test_file("a.mbt")) is Some({ state: TabLoaded(..), .. }),
   )
   // A stat issued before a placement/reroot boundary is stale even when the
   // same conversation is active again. It cannot invalidate a newer live doc.
   let epoch_state = { ..state, request_epoch: 2, }
   let (_, old_epoch) = update(
     emit,
-    StatsLoaded(owner=test_ctx().owner, epoch=1, stats=[
-      { path: Relative("a.mbt"), signature: Missing, },
-    ]),
+    StatsLoaded(
+      recheck_diagnostics=true,
+      owner=test_ctx().owner.host().unwrap(),
+      epoch=1,
+      stats=[{ path: test_file("a.mbt"), signature: Missing, }],
+    ),
     epoch_state,
     ctx,
   )
   assert_true(old_epoch == epoch_state)
-  guard @resource.of_path(@interop.ChannelId::Local, "/work/a.mbt")
-    is Some(absolute) else {
-    fail("test file resource was not absolute")
-  }
   let (_, old_read) = update(
     emit,
     FileLoaded(
       owner=test_ctx().owner,
       epoch=1,
-      path=Relative("a.mbt"),
+      path=test_file("a.mbt"),
       name="a.mbt",
-      file=Content(content="stale", absolute~, sig="9:0"),
+      file=Content(content="stale", sig="9:0"),
       file_link_generation=None,
       review_generation=None,
       range=None,
@@ -5130,10 +6435,10 @@ test "FileLoaded settles content into its document, active or not" {
   let (_, old_watch_failure) = update(
     emit,
     FileWatchFailed(
-      channel=test_ctx().owner.channel,
+      channel=test_ctx().owner.host().unwrap().channel,
       root=test_ctx().test_root(),
       generation=test_ctx().watch_identity(1),
-      message="stale watcher",
+      message=Diagnostic("stale watcher"),
     ),
     epoch_state,
     ctx,
@@ -5144,28 +6449,30 @@ test "FileLoaded settles content into its document, active or not" {
 ///|
 test "sync re-roots the document table from the dock's projection" {
   let emit = test_emit()
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[Relative("old.mbt")] = loaded_doc("old.mbt")
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[test_file("old.mbt")] = loaded_doc("old.mbt")
   let state = { ..owned_state(), docs, tree_open: false, }
   // Switch conversations: the dock restored a two-file strip for the new
   // one; the table re-seeds from it, identities only.
   let other : Ctx = {
     ..test_ctx(),
-    owner: {
+    owner: @interop.Host({
       channel: @interop.ChannelId::Remote("other"),
       session: "desktop-test",
-    },
-    open_files: [Relative("a.mbt"), Relative("b.mbt")],
-    active_file: Some(Relative("a.mbt")),
+    }),
+    open_files: [test_file("a.mbt"), test_file("b.mbt")],
+    active_file: Some(test_file("a.mbt")),
   }
   let (rerooted, _) = sync(emit, state, other)
-  assert_true(rerooted.owner is Some({ channel: Remote("other"), .. }))
-  assert_false(rerooted.docs.contains(Relative("old.mbt")))
   assert_true(
-    rerooted.docs.get(Relative("a.mbt")) is Some({ state: TabLoading, .. }),
+    rerooted.owner is Some(@interop.Host({ channel: Remote("other"), .. })),
+  )
+  assert_false(rerooted.docs.contains(test_file("old.mbt")))
+  assert_true(
+    rerooted.docs.get(test_file("a.mbt")) is Some({ state: TabLoading, .. }),
   )
   assert_true(
-    rerooted.docs.get(Relative("b.mbt")) is Some({ state: TabLoading, .. }),
+    rerooted.docs.get(test_file("b.mbt")) is Some({ state: TabLoading, .. }),
   )
   // The pane-visibility preference follows the panel, not the conversation.
   assert_false(rerooted.tree_open)
@@ -5179,8 +6486,8 @@ test "sync re-roots the document table from the dock's projection" {
 /// deleted or stale for files that never moved.
 test "a closed panel still re-roots when the conversation switches" {
   let emit = test_emit()
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[Relative("a.mbt")] = loaded_doc("a.mbt")
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[test_file("a.mbt")] = loaded_doc("a.mbt")
   let state = {
     ..owned_state(),
     docs,
@@ -5191,7 +6498,7 @@ test "a closed panel still re-roots when the conversation switches" {
       ),
     ]),
     watching: Some({
-      owner: test_ctx().owner,
+      owner: test_ctx().owner.host().unwrap(),
       root: test_ctx().test_root(),
       files: [Relative("a.mbt")],
       directories: [],
@@ -5202,14 +6509,16 @@ test "a closed panel still re-roots when the conversation switches" {
   // The new conversation has nothing open and the panel is closed.
   let other : Ctx = {
     ..test_ctx(),
-    owner: {
+    owner: @interop.Host({
       channel: @interop.ChannelId::Remote("other"),
       session: "desktop-test",
-    },
+    }),
     panel_open: false,
   }
   let (parked, _) = sync(emit, state, other)
-  assert_true(parked.owner is Some({ channel: Remote("other"), .. }))
+  assert_true(
+    parked.owner is Some(@interop.Host({ channel: Remote("other"), .. })),
+  )
   assert_eq(parked.file_link_generation, 5)
   assert_true(parked.docs.is_empty())
   // Nothing left to track in the new conversation, so the watcher parks.
@@ -5219,13 +6528,13 @@ test "a closed panel still re-roots when the conversation switches" {
   let back : Ctx = {
     ..test_ctx(),
     panel_open: false,
-    open_files: [Relative("a.mbt")],
-    active_file: Some(Relative("a.mbt")),
+    open_files: [test_file("a.mbt")],
+    active_file: Some(test_file("a.mbt")),
   }
   let (restored, _) = sync(emit, parked, back)
   assert_eq(restored.file_link_generation, 6)
   assert_true(
-    restored.docs.get(Relative("a.mbt")) is Some({ state: TabLoading, .. }),
+    restored.docs.get(test_file("a.mbt")) is Some({ state: TabLoading, .. }),
   )
   assert_true(
     restored.watching
@@ -5236,21 +6545,21 @@ test "a closed panel still re-roots when the conversation switches" {
         files: [Relative("a.mbt")],
         directories: [],
         recursive: false,
-      }
+      },
     ),
   )
 }
 
 ///|
-test "a resolved placement change reroots documents and fences old replies" {
+test "a placement change retains absolute document identities and fences old replies" {
   let emit = test_emit()
   let path = @pathx.Relative("reviewed.mbt")
   guard @resource.of_path(@interop.ChannelId::Local, "/project-a")
     is Some(old_workspace) else {
     fail("test workspace resource was not absolute")
   }
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[@resource.join_relative(old_workspace, path)] = {
     ..loaded_doc("reviewed.mbt"),
     review: Some({
       generation: 4,
@@ -5288,7 +6597,7 @@ test "a resolved placement change reroots documents and fences old replies" {
       refresh_again=false,
     ),
     watching: Some({
-      owner: test_ctx().owner,
+      owner: test_ctx().owner.host().unwrap(),
       root: old_workspace,
       files: [path],
       directories: [@pathx.Relative::root()],
@@ -5304,8 +6613,8 @@ test "a resolved placement change reroots documents and fences old replies" {
         root=test_ctx().test_resource("/project-a/.worktrees/wt-1"),
       ),
     ),
-    open_files: [path],
-    active_file: Some(path),
+    open_files: [@resource.join_relative(old_workspace, path)],
+    active_file: Some(@resource.join_relative(old_workspace, path)),
   }
   let (moved, _) = sync(emit, state, worktree_ctx)
   assert_eq(moved.request_epoch, state.request_epoch + 1)
@@ -5319,7 +6628,7 @@ test "a resolved placement change reroots documents and fences old replies" {
     Some(old_workspace),
   )
   assert_true(
-    moved.docs.get(path)
+    moved.docs.get(@resource.join_relative(old_workspace, path))
     is Some({ state: TabLoading, review: None, stale: false, .. }),
   )
   assert_true(moved.children.is_empty())
@@ -5332,24 +6641,20 @@ test "a resolved placement change reroots documents and fences old replies" {
       {
         owner: { channel: Local, session: "desktop-test", },
         root: _,
-        files: [@pathx.Relative("reviewed.mbt")],
+        files: [],
         directories: [@pathx.Relative("")],
         recursive: false,
-      }
+      },
     ),
   )
-  guard @resource.of_path(@interop.ChannelId::Local, "/project-a/reviewed.mbt")
-    is Some(old_absolute) else {
-    fail("test file resource was not absolute")
-  }
   let (_, after_old_reply) = update(
     emit,
     FileLoaded(
       owner=worktree_ctx.owner,
       epoch=state.request_epoch,
-      path~,
+      path=@resource.join_relative(old_workspace, path),
       name="reviewed.mbt",
-      file=Content(content="old root reply", absolute=old_absolute, sig="1:1"),
+      file=Content(content="old root reply", sig="1:1"),
       file_link_generation=None,
       review_generation=Some(4),
       range=None,
@@ -5393,7 +6698,7 @@ test "a resolved placement change reroots documents and fences old replies" {
     Some(new_workspace),
   )
   assert_true(
-    reassigned.docs.get(path)
+    reassigned.docs.get(@resource.join_relative(old_workspace, path))
     is Some({ state: TabLoading, review: None, stale: false, .. }),
   )
 }
@@ -5402,9 +6707,9 @@ test "a resolved placement change reroots documents and fences old replies" {
 test "a missing checkout parks files and refuses editor actions until repair" {
   let emit = test_emit()
   let present = test_ctx().test_worktree("wt")
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[Relative("a.mbt")] = loaded_doc("a.mbt")
-  docs[Relative("b.mbt")] = {
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[test_file("a.mbt")] = loaded_doc("a.mbt")
+  docs[test_file("b.mbt")] = {
     ..loaded_doc("b.mbt"),
     review: Some({
       generation: 4,
@@ -5426,7 +6731,7 @@ test "a missing checkout parks files and refuses editor actions until repair" {
       refresh_again=false,
     ),
     watching: Some({
-      owner: present.owner,
+      owner: present.owner.host().unwrap(),
       root: present.test_root(),
       files: [Relative("a.mbt")],
       directories: [@pathx.Relative::root()],
@@ -5438,13 +6743,13 @@ test "a missing checkout parks files and refuses editor actions until repair" {
     placement: Some(
       @interop.MissingWorktree(project=present.test_root(), name="wt"),
     ),
-    open_files: [Relative("a.mbt"), Relative("b.mbt")],
-    active_file: Some(Relative("a.mbt")),
+    open_files: [test_file("a.mbt"), test_file("b.mbt")],
+    active_file: Some(test_file("a.mbt")),
   }
   let (parked, _) = sync(emit, state, missing)
   assert_true(parked.owner == Some(present.owner))
   assert_true(
-    parked.docs.get(Relative("a.mbt")) is Some({ state: TabLoaded(..), .. }),
+    parked.docs.get(test_file("a.mbt")) is Some({ state: TabLoaded(..), .. }),
   )
   assert_true(parked.children.is_empty())
   assert_true(parked.index is IndexEmpty)
@@ -5459,7 +6764,7 @@ test "a missing checkout parks files and refuses editor actions until repair" {
     emit,
     parked,
     missing,
-    Relative("new.mbt"),
+    test_file("new.mbt"),
     name="new.mbt",
     range=None,
     had_active=true,
@@ -5477,7 +6782,7 @@ test "a missing checkout parks files and refuses editor actions until repair" {
     emit,
     parked,
     missing,
-    Relative("a.mbt"),
+    test_file("a.mbt"),
   )
   assert_true(direct_activation == parked)
   let (_, direct_toggle) = panel_toggle_cmds(
@@ -5493,14 +6798,14 @@ test "a missing checkout parks files and refuses editor actions until repair" {
     emit,
     parked,
     missing,
-    Relative("a.mbt"),
-    next=Some(Relative("b.mbt")),
+    test_file("a.mbt"),
+    next=Some(test_file("b.mbt")),
     was_active=true,
   )
-  assert_false(direct_close.docs.contains(Relative("a.mbt")))
+  assert_false(direct_close.docs.contains(test_file("a.mbt")))
   assert_true(
-    direct_close.docs.get(Relative("b.mbt")) ==
-    parked.docs.get(Relative("b.mbt")),
+    direct_close.docs.get(test_file("b.mbt")) ==
+    parked.docs.get(test_file("b.mbt")),
   )
   assert_eq(direct_close.review_generation, parked.review_generation)
   let (_, selected) = update(
@@ -5515,12 +6820,12 @@ test "a missing checkout parks files and refuses editor actions until repair" {
   assert_true(still_parked == parked)
   let restored_ctx = {
     ..present,
-    open_files: [Relative("a.mbt")],
-    active_file: Some(Relative("a.mbt")),
+    open_files: [test_file("a.mbt")],
+    active_file: Some(test_file("a.mbt")),
   }
   let (restored, _) = sync(emit, parked, restored_ctx)
   assert_true(
-    restored.docs.get(Relative("a.mbt"))
+    restored.docs.get(test_file("a.mbt"))
     is Some({ state: TabLoaded(..), stale: true, .. }),
   )
   assert_false(restored.placement.is_parked())
@@ -5531,9 +6836,10 @@ test "a missing checkout parks files and refuses editor actions until repair" {
 test "opening after a hidden checkout repair restores a stale reviewed tab" {
   let emit = test_emit()
   let path = @pathx.Relative("reviewed.mbt")
+  let file = test_file(path.0)
   let change = test_modified_change(path)
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     ..loaded_doc("reviewed.mbt"),
     review: Some({
       generation: 4,
@@ -5546,8 +6852,8 @@ test "opening after a hidden checkout repair restores a stale reviewed tab" {
   let present : Ctx = {
     ..test_ctx(),
     panel_open: false,
-    open_files: [path],
-    active_file: Some(path),
+    open_files: [file],
+    active_file: Some(file),
   }
   let present = present.test_worktree("wt")
   let state = { ..owned_state_at(present), docs, review_generation: 4, }
@@ -5560,7 +6866,7 @@ test "opening after a hidden checkout repair restores a stale reviewed tab" {
   let (parked, _) = sync(emit, state, missing)
   let (restored, _) = sync(emit, parked, present)
   assert_true(
-    restored.docs.get(path)
+    restored.docs.get(file)
     is Some({ review: Some({ working_generation: 4, .. }), stale: true, .. }),
   )
   let (_, reopened) = panel_toggle_cmds(
@@ -5571,7 +6877,7 @@ test "opening after a hidden checkout repair restores a stale reviewed tab" {
   )
   assert_true(reopened.review_generation == 6)
   assert_true(
-    reopened.docs.get(path)
+    reopened.docs.get(file)
     is Some({ review: Some({ working_generation: 6, .. }), stale: true, .. }),
   )
 }
@@ -5580,8 +6886,9 @@ test "opening after a hidden checkout repair restores a stale reviewed tab" {
 test "an unresolved gap retains identity so same-checkout recovery restores" {
   let emit = test_emit()
   let path = @pathx.Relative("reviewed.mbt")
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let file = test_file(path.0)
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     ..loaded_doc("reviewed.mbt"),
     review: Some({
       generation: 4,
@@ -5594,8 +6901,8 @@ test "an unresolved gap retains identity so same-checkout recovery restores" {
   let present : Ctx = {
     ..test_ctx(),
     panel_open: false,
-    open_files: [path],
-    active_file: Some(path),
+    open_files: [file],
+    active_file: Some(file),
   }
   let present = present.test_worktree("wt")
   let state = { ..owned_state_at(present), docs, review_generation: 4, }
@@ -5613,7 +6920,7 @@ test "an unresolved gap retains identity so same-checkout recovery restores" {
   assert_false(restored.placement.is_parked())
   assert_eq(restored.request_epoch, parked.request_epoch)
   assert_true(
-    restored.docs.get(path)
+    restored.docs.get(file)
     is Some({ review: Some({ working_generation: 4, .. }), stale: true, .. }),
   )
 }
@@ -5622,8 +6929,9 @@ test "an unresolved gap retains identity so same-checkout recovery restores" {
 test "recovery from an unresolved gap into another checkout reroots" {
   let emit = test_emit()
   let path = @pathx.Relative("reviewed.mbt")
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let file = test_file(path.0)
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     ..loaded_doc("reviewed.mbt"),
     review: Some({
       generation: 4,
@@ -5635,8 +6943,8 @@ test "recovery from an unresolved gap into another checkout reroots" {
   }
   let present : Ctx = {
     ..test_ctx(),
-    open_files: [path],
-    active_file: Some(path),
+    open_files: [file],
+    active_file: Some(file),
   }
   let present = present.test_worktree("wt")
   let state = { ..owned_state_at(present), docs, review_generation: 4, }
@@ -5657,7 +6965,7 @@ test "recovery from an unresolved gap into another checkout reroots" {
   assert_true(rerooted.placement is PlacementLive(@interop.WorkspaceRoot(..)))
   assert_eq(rerooted.request_epoch, parked.request_epoch + 1)
   assert_true(
-    rerooted.docs.get(path)
+    rerooted.docs.get(file)
     is Some({ state: TabLoading, review: None, stale: false, .. }),
   )
 }
@@ -5672,7 +6980,7 @@ test "a missing checkout settles an in-flight Changes request for retry" {
     changes: ChangeListLoading(refresh_again=true),
     changes_generation: 1,
     watching: Some({
-      owner: present.owner,
+      owner: present.owner.host().unwrap(),
       root: present.test_root(),
       files: [],
       directories: [@pathx.Relative::root()],
@@ -5714,6 +7022,7 @@ test "checkout recovery restarts a review whose paired replies were parked" {
   let emit = test_emit()
   let present = test_ctx().test_worktree("wt")
   let path = @pathx.Relative("reviewed.mbt")
+  let file = test_file(path.0)
   let change : ChangedFile = {
     path,
     original_path: None,
@@ -5721,8 +7030,8 @@ test "checkout recovery restarts a review whose paired replies were parked" {
     worktree_status: "M",
     kind: ChangeModified,
   }
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     name: "reviewed.mbt",
     state: TabLoading,
     review: Some({
@@ -5748,7 +7057,7 @@ test "checkout recovery restarts a review whose paired replies were parked" {
     review_generation: 3,
     docs,
     watching: Some({
-      owner: present.owner,
+      owner: present.owner.host().unwrap(),
       root: present.test_root(),
       files: [path],
       directories: [@pathx.Relative::root()],
@@ -5760,8 +7069,8 @@ test "checkout recovery restarts a review whose paired replies were parked" {
     placement: Some(
       @interop.MissingWorktree(project=present.test_root(), name="wt"),
     ),
-    open_files: [path],
-    active_file: Some(path),
+    open_files: [file],
+    active_file: Some(file),
   }
   let (parked, _) = sync(emit, state, missing)
   assert_true(
@@ -5773,8 +7082,8 @@ test "checkout recovery restarts a review whose paired replies were parked" {
   assert_eq(parked.review_generation, 4)
   let (restored, _) = sync(emit, parked, {
     ..present,
-    open_files: [path],
-    active_file: Some(path),
+    open_files: [file],
+    active_file: Some(file),
   })
   assert_true(
     restored.changes
@@ -5799,18 +7108,18 @@ test "checkout recovery restarts a review whose paired replies were parked" {
       files=[change],
     ),
     restored,
-    { ..present, open_files: [path], active_file: Some(path), },
+    { ..present, open_files: [file], active_file: Some(file), },
   )
   assert_true(restarted.review_generation == 5)
   assert_false(restarted.review_recovery_pending)
   assert_true(
-    restarted.docs.get(path)
+    restarted.docs.get(file)
     is Some(
       {
         state: TabLoading,
         review: Some({ generation: 5, baseline: ReviewLoading, .. }),
         ..
-      }
+      },
     ),
   )
 }
@@ -5820,6 +7129,7 @@ test "hidden checkout recovery retries failed Changes once before parking" {
   let emit = test_emit()
   let present = test_ctx().test_worktree("wt")
   let path = @pathx.Relative("reviewed.mbt")
+  let file = test_file(path.0)
   let change : ChangedFile = {
     path,
     original_path: None,
@@ -5827,8 +7137,8 @@ test "hidden checkout recovery retries failed Changes once before parking" {
     worktree_status: "M",
     kind: ChangeModified,
   }
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     name: "reviewed.mbt",
     state: TabLoading,
     review: Some({
@@ -5855,13 +7165,13 @@ test "hidden checkout recovery retries failed Changes once before parking" {
     placement: Some(
       @interop.MissingWorktree(project=present.test_root(), name="wt"),
     ),
-    open_files: [path],
-    active_file: Some(path),
+    open_files: [file],
+    active_file: Some(file),
   }
   let (parked, _) = sync(emit, state, missing)
   assert_true(parked.changes is ChangeListIdle)
   assert_true(parked.review_recovery_pending)
-  let restored_ctx = { ..present, open_files: [path], active_file: Some(path), }
+  let restored_ctx = { ..present, open_files: [file], active_file: Some(file), }
   let (restored, _) = sync(emit, parked, restored_ctx)
   assert_true(restored.changes is ChangeListLoading(refresh_again=false))
   assert_true(restored.changes_generation == 3)
@@ -5903,6 +7213,7 @@ test "ordinary Changes polls do not supersede healthy in-flight reviews" {
   let emit = test_emit()
   let present = test_ctx()
   let path = @pathx.Relative("slow.mbt")
+  let file = test_file(path.0)
   let change : ChangedFile = {
     path,
     original_path: None,
@@ -5910,8 +7221,8 @@ test "ordinary Changes polls do not supersede healthy in-flight reviews" {
     worktree_status: "M",
     kind: ChangeModified,
   }
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     name: "slow.mbt",
     state: TabLoading,
     review: Some({
@@ -5947,17 +7258,17 @@ test "ordinary Changes polls do not supersede healthy in-flight reviews" {
       files=[change],
     ),
     state,
-    { ..present, open_files: [path], active_file: Some(path), },
+    { ..present, open_files: [file], active_file: Some(file), },
   )
   assert_true(polled.review_generation == 3)
   assert_true(
-    polled.docs.get(path)
+    polled.docs.get(file)
     is Some(
       {
         state: TabLoading,
         review: Some({ generation: 3, baseline: ReviewLoading, .. }),
         ..
-      }
+      },
     ),
   )
 }
@@ -5966,13 +7277,13 @@ test "ordinary Changes polls do not supersede healthy in-flight reviews" {
 test "an unresolved placement parks files and refuses editor actions" {
   let emit = test_emit()
   let present = test_ctx()
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[Relative("a.mbt")] = loaded_doc("a.mbt")
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[test_file("a.mbt")] = loaded_doc("a.mbt")
   let state = {
     ..owned_state(),
     docs,
     watching: Some({
-      owner: present.owner,
+      owner: present.owner.host().unwrap(),
       root: present.test_root(),
       files: [Relative("a.mbt")],
       directories: [@pathx.Relative::root()],
@@ -5981,13 +7292,13 @@ test "an unresolved placement parks files and refuses editor actions" {
   }
   let unresolved : Ctx = {
     ..present,
-    owner: { ..present.owner, session: "", },
+    owner: @interop.Host({ ..present.owner.host().unwrap(), session: "", }),
     placement: None,
     open_files: [],
     active_file: None,
   }
   let (parked, _) = sync(emit, state, unresolved)
-  assert_true(parked.owner is Some({ session: "", .. }))
+  assert_true(parked.owner is Some(@interop.Host({ session: "", .. })))
   assert_true(parked.docs.is_empty())
   assert_true(parked.watching is None)
   let (_, refused_index) = update(emit, EnsureFileIndex, parked, unresolved)
@@ -6006,7 +7317,10 @@ test "Search Explorer selection survives a conversation owner switch" {
   let state = { ..owned_state(), explorer_mode: ExplorerSearch, }
   let next_ctx = {
     ..test_ctx(),
-    owner: { ..test_ctx().owner, session: "another-conversation", },
+    owner: @interop.Host({
+      ..test_ctx().owner.host().unwrap(),
+      session: "another-conversation",
+    }),
     open_files: [],
     active_file: None,
   }
@@ -6021,7 +7335,7 @@ test "RevealDirectory opens the breadcrumb picker without moving the explorer" {
   let (_, closed) = update(
     emit,
     ToggleTree,
-    { ..owned_state(), explorer_mode: ExplorerChanges, },
+    { ..owned_state(), explorer_mode: ExplorerChanges, tree_open: true, },
     test_ctx(),
   )
   assert_false(closed.tree_open)
@@ -6109,7 +7423,7 @@ test "a ready file index watches non-ignored descendants while hidden" {
         files: [],
         directories: [],
         recursive: true,
-      }
+      },
     ),
   )
 }
@@ -6126,7 +7440,7 @@ test "reopening Changes refreshes after the explorer is hidden" {
       refresh_again=false,
     ),
     watching: Some({
-      owner: test_ctx().owner,
+      owner: test_ctx().owner.host().unwrap(),
       root: test_ctx().test_root(),
       files: [],
       directories: [@pathx.Relative::root()],
@@ -6149,7 +7463,7 @@ test "reopening Changes refreshes after the explorer is hidden" {
 test "showing a hidden explorer refreshes Changes before polling resumes" {
   let hidden_ctx = {
     ..test_ctx(),
-    active_file: Some(Relative("src/main.mbt")),
+    active_file: Some(test_file("src/main.mbt")),
   }
   let state = {
     ..owned_state(),
@@ -6163,7 +7477,7 @@ test "showing a hidden explorer refreshes Changes before polling resumes" {
       refresh_again=false,
     ),
     watching: Some({
-      owner: test_ctx().owner,
+      owner: test_ctx().owner.host().unwrap(),
       root: test_ctx().test_root(),
       files: [],
       directories: [@pathx.Relative::root()],
@@ -6196,7 +7510,7 @@ test "reopening Changes latches a follow-up for an in-flight refresh" {
     changes_generation: 1,
     explorer_was_visible: false,
     watching: Some({
-      owner: test_ctx().owner,
+      owner: test_ctx().owner.host().unwrap(),
       root: test_ctx().test_root(),
       files: [],
       directories: [@pathx.Relative::root()],
@@ -6220,7 +7534,7 @@ test "reopening Changes latches a follow-up for the initial load" {
     changes_generation: 1,
     explorer_was_visible: false,
     watching: Some({
-      owner: test_ctx().owner,
+      owner: test_ctx().owner.host().unwrap(),
       root: test_ctx().test_root(),
       files: [],
       directories: [@pathx.Relative::root()],
@@ -6364,16 +7678,16 @@ test "changed-file replies are owner-and-generation-fenced" {
       repository=true,
       files=[{ path: Relative("src/main.mbt"), .. }],
       refreshing=false,
-      refresh_again=false
+      refresh_again=false,
     ),
   )
   let (_, stale) = update(
     emit,
     ChangesLoaded(
-      owner={
+      owner=@interop.Host({
         channel: @interop.ChannelId::Remote("other"),
         session: "desktop-test",
-      },
+      }),
       generation=1,
       repository=true,
       head=None,
@@ -6386,10 +7700,10 @@ test "changed-file replies are owner-and-generation-fenced" {
   let (_, stale_failure) = update(
     emit,
     ChangesFailed(
-      owner={
+      owner=@interop.Host({
         channel: @interop.ChannelId::Remote("other"),
         session: "desktop-test",
-      },
+      }),
       generation=1,
       message="stale git failure",
     ),
@@ -6427,8 +7741,9 @@ test "changed-file replies are owner-and-generation-fenced" {
 ///|
 test "a settled Changes snapshot re-stats loaded reviews whose rows disappeared" {
   let path = @pathx.Relative("src/committed.mbt")
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let file = test_file(path.0)
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     ..loaded_doc(path.0),
     review: Some({
       generation: 3,
@@ -6446,7 +7761,7 @@ test "a settled Changes snapshot re-stats loaded reviews whose rows disappeared"
     review_generation: 3,
     docs,
   }
-  let ctx = { ..test_ctx(), open_files: [path], active_file: Some(path), }
+  let ctx = { ..test_ctx(), open_files: [file], active_file: Some(file), }
   let (_, settled) = update(
     test_emit(),
     ChangesLoaded(
@@ -6460,19 +7775,24 @@ test "a settled Changes snapshot re-stats loaded reviews whose rows disappeared"
     ctx,
   )
   assert_true(
-    settled.docs.get(path)
+    settled.docs.get(file)
     is Some({ state: TabLoaded(content="", ..), review: None, .. }),
   )
   // Reconciliation schedules this stat even when the watcher is unavailable;
   // a committed deletion must replace the cached working source.
   let (_, deleted) = update(
     test_emit(),
-    StatsLoaded(owner=ctx.owner, epoch=0, stats=[{ path, signature: Missing, }]),
+    StatsLoaded(
+      recheck_diagnostics=true,
+      owner=ctx.owner.host().unwrap(),
+      epoch=0,
+      stats=[{ path: file, signature: Missing, }],
+    ),
     settled,
     ctx,
   )
   assert_true(
-    deleted.docs.get(path)
+    deleted.docs.get(file)
     is Some({ state: TabDeleted, review: None, stale: false, .. }),
   )
 }
@@ -6480,10 +7800,11 @@ test "a settled Changes snapshot re-stats loaded reviews whose rows disappeared"
 ///|
 test "a review that becomes a symlink clears its cached regular-file source" {
   let path = @pathx.Relative("src/replaced.mbt")
+  let file = test_file(path.0)
   let selected = test_modified_change(path)
   let symlink = { ..selected, kind: ChangeSymlink, }
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     ..loaded_doc(path.0),
     review: Some({
       generation: 3,
@@ -6493,7 +7814,7 @@ test "a review that becomes a symlink clears its cached regular-file source" {
       selected,
     }),
   }
-  let ctx = { ..test_ctx(), open_files: [path], active_file: Some(path), }
+  let ctx = { ..test_ctx(), open_files: [file], active_file: Some(file), }
   let (_, unavailable) = update(
     test_emit(),
     ChangesLoaded(owner=ctx.owner, generation=1, repository=true, head=None, files=[
@@ -6510,13 +7831,18 @@ test "a review that becomes a symlink clears its cached regular-file source" {
     ctx,
   )
   assert_true(
-    unavailable.docs.get(path)
+    unavailable.docs.get(file)
     is Some({ state: TabUnavailable(message), review: None, stale: false, .. }) &&
     message == symlink.unselectable_title(),
   )
   let (_, missing_unavailable) = update(
     test_emit(),
-    StatsLoaded(owner=ctx.owner, epoch=0, stats=[{ path, signature: Missing, }]),
+    StatsLoaded(
+      recheck_diagnostics=true,
+      owner=ctx.owner.host().unwrap(),
+      epoch=0,
+      stats=[{ path: file, signature: Missing, }],
+    ),
     unavailable,
     ctx,
   )
@@ -6525,23 +7851,22 @@ test "a review that becomes a symlink clears its cached regular-file source" {
   // source that preceded it. An explicit ordinary reopen remains the retry.
   let (_, still_unavailable) = update(
     test_emit(),
-    StatsLoaded(owner=ctx.owner, epoch=0, stats=[
-      { path, signature: Present("4:0"), },
-    ]),
+    StatsLoaded(
+      recheck_diagnostics=true,
+      owner=ctx.owner.host().unwrap(),
+      epoch=0,
+      stats=[{ path: file, signature: Present("4:0"), }],
+    ),
     missing_unavailable,
     ctx,
   )
   assert_true(still_unavailable == unavailable)
-  guard @resource.of_path(@interop.ChannelId::Local, "/work/src/replaced.mbt")
-    is Some(absolute) else {
-    fail("test file resource was not absolute")
-  }
   let stale_reply = FileLoaded(
     owner=ctx.owner,
     epoch=0,
-    path~,
+    path=file,
     name="replaced.mbt",
-    file=Content(content="stale regular source", absolute~, sig="4:0"),
+    file=Content(content="stale regular source", sig="4:0"),
     file_link_generation=None,
     review_generation=None,
     range=None,
@@ -6554,10 +7879,10 @@ test "a review that becomes a symlink clears its cached regular-file source" {
     FileFailed(
       owner=ctx.owner,
       epoch=0,
-      path~,
+      path=file,
       file_link_generation=None,
       review_generation=None,
-      message="late symlink read",
+      message=Diagnostic("late symlink read"),
     ),
     fenced,
     ctx,
@@ -6567,25 +7892,25 @@ test "a review that becomes a symlink clears its cached regular-file source" {
     test_emit(),
     fenced,
     ctx,
-    path,
+    file,
     name="replaced.mbt",
     range=None,
     had_active=true,
   )
   assert_true(
-    reopening.docs.get(path)
+    reopening.docs.get(file)
     is Some({ state: TabLoading, review: None, stale: false, .. }),
   )
   let (_, reopened) = update(test_emit(), stale_reply, reopening, ctx)
   assert_true(
-    reopened.docs.get(path)
+    reopened.docs.get(file)
     is Some(
       {
-        state: TabLoaded(content="stale regular source", sig="4:0", ..),
+        state: TabLoaded(content="stale regular source", sig="4:0"),
         review: None,
         stale: false,
         ..
-      }
+      },
     ),
   )
 }
@@ -6593,8 +7918,9 @@ test "a review that becomes a symlink clears its cached regular-file source" {
 ///|
 test "a disappearing review row hands an active reload to an ordinary read" {
   let path = @pathx.Relative("src/committed.mbt")
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let file = test_file(path.0)
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     ..loaded_doc(path.0),
     review: Some({
       generation: 3,
@@ -6604,7 +7930,7 @@ test "a disappearing review row hands an active reload to an ordinary read" {
       selected: test_modified_change(path),
     }),
   }
-  let ctx = { ..test_ctx(), open_files: [path], active_file: Some(path), }
+  let ctx = { ..test_ctx(), open_files: [file], active_file: Some(file), }
   let state = {
     ..owned_state(),
     changes: ChangeListFailed("park refresh"),
@@ -6613,14 +7939,17 @@ test "a disappearing review row hands an active reload to an ordinary read" {
   }
   let (_, reloading) = update(
     test_emit(),
-    StatsLoaded(owner=ctx.owner, epoch=0, stats=[
-      { path, signature: Present("2:1"), },
-    ]),
+    StatsLoaded(
+      recheck_diagnostics=true,
+      owner=ctx.owner.host().unwrap(),
+      epoch=0,
+      stats=[{ path: file, signature: Present("2:1"), }],
+    ),
     state,
     ctx,
   )
   assert_true(
-    reloading.docs.get(path)
+    reloading.docs.get(file)
     is Some({ state: TabLoaded(..), review: Some(_), stale: true, .. }),
   )
   let (_, settled) = update(
@@ -6634,21 +7963,17 @@ test "a disappearing review row hands an active reload to an ordinary read" {
     ctx,
   )
   assert_true(
-    settled.docs.get(path)
+    settled.docs.get(file)
     is Some({ state: TabLoaded(..), review: None, stale: true, .. }),
   )
-  guard @resource.of_path(@interop.ChannelId::Local, "/work/src/committed.mbt")
-    is Some(absolute) else {
-    fail("test file resource was not absolute")
-  }
   let (_, fenced) = update(
     test_emit(),
     FileLoaded(
       owner=ctx.owner,
       epoch=0,
-      path~,
+      path=file,
       name="committed.mbt",
-      file=Content(content="stale review read", absolute~, sig="2:7"),
+      file=Content(content="stale review read", sig="2:7"),
       file_link_generation=None,
       review_generation=Some(3),
       range=None,
@@ -6663,9 +7988,9 @@ test "a disappearing review row hands an active reload to an ordinary read" {
     FileLoaded(
       owner=ctx.owner,
       epoch=0,
-      path~,
+      path=file,
       name="committed.mbt",
-      file=Content(content="current working", absolute~, sig="2:7"),
+      file=Content(content="current working", sig="2:7"),
       file_link_generation=None,
       review_generation=None,
       range=None,
@@ -6675,14 +8000,14 @@ test "a disappearing review row hands an active reload to an ordinary read" {
     ctx,
   )
   assert_true(
-    current.docs.get(path)
+    current.docs.get(file)
     is Some(
       {
-        state: TabLoaded(content="current working", sig="2:7", ..),
+        state: TabLoaded(content="current working", sig="2:7"),
         review: None,
         stale: false,
         ..
-      }
+      },
     ),
   )
 }
@@ -6690,8 +8015,9 @@ test "a disappearing review row hands an active reload to an ordinary read" {
 ///|
 test "a newer review reload fences an older working-tree reply" {
   let path = @pathx.Relative("src/racing.mbt")
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let file = test_file(path.0)
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     ..loaded_doc(path.0),
     review: Some({
       generation: 3,
@@ -6701,41 +8027,40 @@ test "a newer review reload fences an older working-tree reply" {
       selected: test_modified_change(path),
     }),
   }
-  let ctx = { ..test_ctx(), open_files: [path], active_file: Some(path), }
+  let ctx = { ..test_ctx(), open_files: [file], active_file: Some(file), }
   let state = { ..owned_state(), review_generation: 3, docs, }
   // A watcher reload starts while the original changed-row read is still in
   // flight. It receives its own token without invalidating the HEAD request.
   let (_, reloading) = update(
     test_emit(),
-    StatsLoaded(owner=ctx.owner, epoch=0, stats=[
-      { path, signature: Present("2:0"), },
-    ]),
+    StatsLoaded(
+      recheck_diagnostics=true,
+      owner=ctx.owner.host().unwrap(),
+      epoch=0,
+      stats=[{ path: file, signature: Present("2:0"), }],
+    ),
     state,
     ctx,
   )
   assert_true(reloading.review_generation == 4)
   assert_true(
-    reloading.docs.get(path)
+    reloading.docs.get(file)
     is Some(
       {
         review: Some({ generation: 3, working_generation: 4, .. }),
         stale: true,
         ..
-      }
+      },
     ),
   )
-  guard @resource.of_path(@interop.ChannelId::Local, "/work/src/racing.mbt")
-    is Some(absolute) else {
-    fail("test file resource was not absolute")
-  }
   let (_, newest) = update(
     test_emit(),
     FileLoaded(
       owner=ctx.owner,
       epoch=0,
-      path~,
+      path=file,
       name="racing.mbt",
-      file=Content(content="newest working", absolute~, sig="2:0"),
+      file=Content(content="newest working", sig="2:0"),
       file_link_generation=None,
       review_generation=Some(4),
       range=None,
@@ -6745,14 +8070,14 @@ test "a newer review reload fences an older working-tree reply" {
     ctx,
   )
   assert_true(
-    newest.docs.get(path)
+    newest.docs.get(file)
     is Some(
       {
-        state: TabLoaded(content="newest working", sig="2:0", ..),
+        state: TabLoaded(content="newest working", sig="2:0"),
         review: Some({ generation: 3, working_generation: 4, .. }),
         stale: false,
         ..
-      }
+      },
     ),
   )
   let (_, stale) = update(
@@ -6760,9 +8085,9 @@ test "a newer review reload fences an older working-tree reply" {
     FileLoaded(
       owner=ctx.owner,
       epoch=0,
-      path~,
+      path=file,
       name="racing.mbt",
-      file=Content(content="older working", absolute~, sig="1:0"),
+      file=Content(content="older working", sig="1:0"),
       file_link_generation=None,
       review_generation=Some(3),
       range=None,
@@ -6776,19 +8101,24 @@ test "a newer review reload fences an older working-tree reply" {
   // that captured the file just before it disappeared cannot resurrect it.
   let (_, deleted) = update(
     test_emit(),
-    StatsLoaded(owner=ctx.owner, epoch=0, stats=[{ path, signature: Missing, }]),
+    StatsLoaded(
+      recheck_diagnostics=true,
+      owner=ctx.owner.host().unwrap(),
+      epoch=0,
+      stats=[{ path: file, signature: Missing, }],
+    ),
     newest,
     ctx,
   )
   assert_true(deleted.review_generation == 5)
   assert_true(
-    deleted.docs.get(path)
+    deleted.docs.get(file)
     is Some(
       {
         state: TabDeleted,
         review: Some({ generation: 3, working_generation: 5, .. }),
         ..
-      }
+      },
     ),
   )
   let (_, resurrected) = update(
@@ -6796,9 +8126,9 @@ test "a newer review reload fences an older working-tree reply" {
     FileLoaded(
       owner=ctx.owner,
       epoch=0,
-      path~,
+      path=file,
       name="racing.mbt",
-      file=Content(content="pre-deletion working", absolute~, sig="2:0"),
+      file=Content(content="pre-deletion working", sig="2:0"),
       file_link_generation=None,
       review_generation=Some(4),
       range=None,
@@ -6813,8 +8143,9 @@ test "a newer review reload fences an older working-tree reply" {
 ///|
 test "only a final Changes snapshot reconciles reviews and moved HEAD refreshes survivors" {
   let path = @pathx.Relative("src/partial.mbt")
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let file = test_file(path.0)
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     ..loaded_doc(path.0),
     review: Some({
       generation: 3,
@@ -6834,7 +8165,7 @@ test "only a final Changes snapshot reconciles reviews and moved HEAD refreshes 
     review_generation: 3,
     docs,
   }
-  let ctx = { ..test_ctx(), open_files: [path], active_file: Some(path), }
+  let ctx = { ..test_ctx(), open_files: [file], active_file: Some(file), }
   // The coalesced first reply is intermediate. Its temporary absence must not
   // clear the review or consume the new HEAD identity before the follow-up.
   let (_, following_up) = update(
@@ -6850,12 +8181,12 @@ test "only a final Changes snapshot reconciles reviews and moved HEAD refreshes 
     ctx,
   )
   assert_true(
-    following_up.docs.get(path)
+    following_up.docs.get(file)
     is Some(
       {
         review: Some({ generation: 3, baseline: ReviewContent("old HEAD"), .. }),
         ..
-      }
+      },
     ),
   )
   assert_true(following_up.changes_head == Some("old-head"))
@@ -6885,39 +8216,39 @@ test "only a final Changes snapshot reconciles reviews and moved HEAD refreshes 
   assert_true(settled.changes_head_known)
   assert_true(settled.review_generation == 4)
   assert_true(
-    settled.docs.get(path)
+    settled.docs.get(file)
     is Some(
       {
         state: TabLoading,
         review: Some(
-          { generation: 4, working_generation: 4, baseline: ReviewLoading, .. }
+          { generation: 4, working_generation: 4, baseline: ReviewLoading, .. },
         ),
         ..
-      }
+      },
     ),
   )
   let (_, refreshed) = update(
     test_emit(),
     GitOriginalLoaded(
       owner=test_ctx().owner,
-      path~,
+      path=file,
       generation=4,
       background=false,
       original=@protocol.OriginalContent("new HEAD"),
     ),
     settled,
-    { ..test_ctx(), open_files: [path], active_file: Some(path), },
+    { ..test_ctx(), open_files: [file], active_file: Some(file), },
   )
   assert_true(
-    refreshed.docs.get(path)
+    refreshed.docs.get(file)
     is Some(
       {
         state: TabLoading,
         review: Some(
-          { working_generation: 4, baseline: ReviewContent("new HEAD"), .. }
+          { working_generation: 4, baseline: ReviewContent("new HEAD"), .. },
         ),
         ..
-      }
+      },
     ),
   )
 }
@@ -6925,9 +8256,10 @@ test "only a final Changes snapshot reconciles reviews and moved HEAD refreshes 
 ///|
 test "HEAD refresh restarts the generation-fenced working-tree read" {
   let path = @pathx.Relative("src/paired.mbt")
+  let file = test_file(path.0)
   let change = test_modified_change(path)
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     ..loaded_doc(path.0),
     review: Some({
       generation: 3,
@@ -6946,7 +8278,7 @@ test "HEAD refresh restarts the generation-fenced working-tree read" {
     review_generation: 3,
     docs,
   }
-  let ctx = { ..test_ctx(), open_files: [path], active_file: Some(path), }
+  let ctx = { ..test_ctx(), open_files: [file], active_file: Some(file), }
   let (_, refreshed) = update(
     test_emit(),
     ChangesLoaded(
@@ -6960,27 +8292,23 @@ test "HEAD refresh restarts the generation-fenced working-tree read" {
     ctx,
   )
   assert_true(
-    refreshed.docs.get(path)
+    refreshed.docs.get(file)
     is Some(
       {
         state: TabLoading,
         review: Some({ generation: 4, baseline: ReviewLoading, .. }),
         ..
-      }
+      },
     ),
   )
-  guard @resource.of_path(@interop.ChannelId::Local, "/work/src/paired.mbt")
-    is Some(absolute) else {
-    fail("test file resource was not absolute")
-  }
   let (_, ignored_old_working) = update(
     test_emit(),
     FileLoaded(
       owner=ctx.owner,
       epoch=0,
-      path~,
+      path=file,
       name="paired.mbt",
-      file=Content(content="stale working", absolute~, sig="2:13"),
+      file=Content(content="stale working", sig="2:13"),
       file_link_generation=None,
       review_generation=Some(3),
       range=None,
@@ -6995,7 +8323,7 @@ test "HEAD refresh restarts the generation-fenced working-tree read" {
     GitOriginalLoaded(
       owner=ctx.owner,
       background=false,
-      path~,
+      path=file,
       generation=4,
       original=@protocol.OriginalContent("new HEAD"),
     ),
@@ -7003,13 +8331,13 @@ test "HEAD refresh restarts the generation-fenced working-tree read" {
     ctx,
   )
   assert_true(
-    baseline_ready.docs.get(path)
+    baseline_ready.docs.get(file)
     is Some(
       {
         state: TabLoading,
         review: Some({ generation: 4, baseline: ReviewContent("new HEAD"), .. }),
         ..
-      }
+      },
     ),
   )
   let (_, paired) = update(
@@ -7017,9 +8345,9 @@ test "HEAD refresh restarts the generation-fenced working-tree read" {
     FileLoaded(
       owner=ctx.owner,
       epoch=0,
-      path~,
+      path=file,
       name="paired.mbt",
-      file=Content(content="current working", absolute~, sig="3:15"),
+      file=Content(content="current working", sig="3:15"),
       file_link_generation=None,
       review_generation=Some(4),
       range=None,
@@ -7029,13 +8357,13 @@ test "HEAD refresh restarts the generation-fenced working-tree read" {
     ctx,
   )
   assert_true(
-    paired.docs.get(path)
+    paired.docs.get(file)
     is Some(
       {
         state: TabLoaded(content="current working", ..),
         review: Some({ generation: 4, baseline: ReviewContent("new HEAD"), .. }),
         ..
-      }
+      },
     ),
   )
 }
@@ -7043,9 +8371,10 @@ test "HEAD refresh restarts the generation-fenced working-tree read" {
 ///|
 test "legacy Changes replies without HEAD refresh baseline-bearing reviews" {
   let path = @pathx.Relative("src/legacy-host.mbt")
+  let file = test_file(path.0)
   let change = test_modified_change(path)
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     ..loaded_doc(path.0),
     review: Some({
       generation: 3,
@@ -7075,11 +8404,11 @@ test "legacy Changes replies without HEAD refresh baseline-bearing reviews" {
       files=[change],
     ),
     state,
-    { ..test_ctx(), open_files: [path], active_file: Some(path), },
+    { ..test_ctx(), open_files: [file], active_file: Some(file), },
   )
   assert_true(settled.review_generation == 4)
   assert_true(
-    settled.docs.get(path)
+    settled.docs.get(file)
     is Some(
       {
         state: TabLoaded(..),
@@ -7089,17 +8418,17 @@ test "legacy Changes replies without HEAD refresh baseline-bearing reviews" {
             working_generation: 3,
             baseline: ReviewContent("old HEAD"),
             ..
-          }
+          },
         ),
         ..
-      }
+      },
     ),
   )
-  assert_true(settled.background_review_requests.get(path) == Some(4))
+  assert_true(settled.background_review_requests.get(file) == Some(4))
   // The next poll can settle before the slow compatibility read. It must keep
   // that request's generation live rather than launch a replacement that
   // would fence the first reply forever.
-  let ctx = { ..test_ctx(), open_files: [path], active_file: Some(path), }
+  let ctx = { ..test_ctx(), open_files: [file], active_file: Some(file), }
   let (_, polling) = update(test_emit(), ChangesPollDue, settled, ctx)
   assert_true(polling.changes_generation == 2)
   let (_, coalesced) = update(
@@ -7115,16 +8444,16 @@ test "legacy Changes replies without HEAD refresh baseline-bearing reviews" {
     ctx,
   )
   assert_true(coalesced.review_generation == 4)
-  assert_true(coalesced.background_review_requests.get(path) == Some(4))
+  assert_true(coalesced.background_review_requests.get(file) == Some(4))
   assert_true(
-    coalesced.docs.get(path)
+    coalesced.docs.get(file)
     is Some({ review: Some({ generation: 4, .. }), .. }),
   )
   let (_, refreshed) = update(
     test_emit(),
     GitOriginalLoaded(
       owner=test_ctx().owner,
-      path~,
+      path=file,
       generation=4,
       background=true,
       original=@protocol.OriginalContent("new HEAD"),
@@ -7134,15 +8463,15 @@ test "legacy Changes replies without HEAD refresh baseline-bearing reviews" {
   )
   assert_true(refreshed.background_review_requests.is_empty())
   assert_true(
-    refreshed.docs.get(path)
+    refreshed.docs.get(file)
     is Some(
       {
         state: TabLoaded(..),
         review: Some(
-          { working_generation: 3, baseline: ReviewContent("new HEAD"), .. }
+          { working_generation: 3, baseline: ReviewContent("new HEAD"), .. },
         ),
         ..
-      }
+      },
     ),
   )
 }
@@ -7150,6 +8479,7 @@ test "legacy Changes replies without HEAD refresh baseline-bearing reviews" {
 ///|
 test "unborn repository polls do not churn untracked reviews" {
   let path = @pathx.Relative("new.mbt")
+  let file = test_file(path.0)
   let change : ChangedFile = {
     path,
     original_path: None,
@@ -7157,8 +8487,8 @@ test "unborn repository polls do not churn untracked reviews" {
     worktree_status: "?",
     kind: ChangeUntracked,
   }
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     ..loaded_doc(path.0),
     review: Some({
       generation: 3,
@@ -7187,13 +8517,13 @@ test "unborn repository polls do not churn untracked reviews" {
       files=[change],
     ),
     state,
-    { ..test_ctx(), open_files: [path], active_file: Some(path), },
+    { ..test_ctx(), open_files: [file], active_file: Some(file), },
   )
   assert_true(settled.review_generation == 3)
   assert_true(
-    settled.docs.get(path)
+    settled.docs.get(file)
     is Some(
-      { review: Some({ generation: 3, baseline: ReviewMissing, .. }), .. }
+      { review: Some({ generation: 3, baseline: ReviewMissing, .. }), .. },
     ),
   )
 }
@@ -7201,6 +8531,7 @@ test "unborn repository polls do not churn untracked reviews" {
 ///|
 test "legacy HEAD omission refreshes a missing baseline once tracking is proven" {
   let path = @pathx.Relative("recreated.mbt")
+  let file = test_file(path.0)
   let untracked : ChangedFile = {
     path,
     original_path: None,
@@ -7215,8 +8546,8 @@ test "legacy HEAD omission refreshes a missing baseline once tracking is proven"
     worktree_status: " ",
     kind: ChangeDeleted,
   }
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     ..loaded_doc(path.0),
     review: Some({
       generation: 3,
@@ -7245,16 +8576,16 @@ test "legacy HEAD omission refreshes a missing baseline once tracking is proven"
       files=[deleted, untracked],
     ),
     state,
-    { ..test_ctx(), open_files: [path], active_file: Some(path), },
+    { ..test_ctx(), open_files: [file], active_file: Some(file), },
   )
   assert_true(
-    refreshed.docs.get(path)
+    refreshed.docs.get(file)
     is Some(
       {
         state: TabLoaded(..),
         review: Some({ generation: 4, baseline: ReviewMissing, selected, .. }),
         ..
-      }
+      },
     ) &&
     selected == untracked,
   )
@@ -7263,6 +8594,7 @@ test "legacy HEAD omission refreshes a missing baseline once tracking is proven"
 ///|
 test "Changes reconciliation preserves the selected duplicate-path row" {
   let path = @pathx.Relative("recreated.mbt")
+  let file = test_file(path.0)
   let deleted : ChangedFile = {
     path,
     original_path: None,
@@ -7277,7 +8609,7 @@ test "Changes reconciliation preserves the selected duplicate-path row" {
     worktree_status: "?",
     kind: ChangeUntracked,
   }
-  let ctx = { ..test_ctx(), open_files: [path], active_file: Some(path), }
+  let ctx = { ..test_ctx(), open_files: [file], active_file: Some(file), }
   let (_, reviewing) = open_changed_document(
     test_emit(),
     owned_state(),
@@ -7308,13 +8640,13 @@ test "Changes reconciliation preserves the selected duplicate-path row" {
     ctx,
   )
   assert_true(
-    settled.docs.get(path)
+    settled.docs.get(file)
     is Some(
       {
         state: TabLoading,
         review: Some({ generation: 2, baseline: ReviewLoading, selected, .. }),
         ..
-      }
+      },
     ) &&
     selected == untracked,
   )
@@ -7330,7 +8662,8 @@ test "Changes reconciliation preserves the selected duplicate-path row" {
 ///|
 test "moved HEAD normalizes reviewed tabs across the working-file boundary" {
   let path = @pathx.Relative("src/crossing.mbt")
-  let ctx = { ..test_ctx(), open_files: [path], active_file: Some(path), }
+  let file = test_file(path.0)
+  let ctx = { ..test_ctx(), open_files: [file], active_file: Some(file), }
   let deleted : ChangedFile = {
     path,
     original_path: None,
@@ -7338,8 +8671,8 @@ test "moved HEAD normalizes reviewed tabs across the working-file boundary" {
     worktree_status: "D",
     kind: ChangeDeleted,
   }
-  let loading_docs : Map[@pathx.Relative, Doc] = Map([])
-  loading_docs[path] = {
+  let loading_docs : Map[@common.Uri, Doc] = Map([])
+  loading_docs[file] = {
     name: "crossing.mbt",
     state: TabLoading,
     review: Some({
@@ -7374,19 +8707,19 @@ test "moved HEAD normalizes reviewed tabs across the working-file boundary" {
     ctx,
   )
   assert_true(
-    became_deleted.docs.get(path)
+    became_deleted.docs.get(file)
     is Some(
       {
         state: TabDeleted,
         review: Some({ generation: 4, baseline: ReviewLoading, .. }),
         stale: false,
         ..
-      }
+      },
     ),
   )
 
-  let deleted_docs : Map[@pathx.Relative, Doc] = Map([])
-  deleted_docs[path] = {
+  let deleted_docs : Map[@common.Uri, Doc] = Map([])
+  deleted_docs[file] = {
     name: "crossing.mbt",
     state: TabDeleted,
     review: Some({
@@ -7413,13 +8746,13 @@ test "moved HEAD normalizes reviewed tabs across the working-file boundary" {
     ctx,
   )
   assert_true(
-    became_loading.docs.get(path)
+    became_loading.docs.get(file)
     is Some(
       {
         state: TabLoading,
         review: Some({ generation: 4, baseline: ReviewLoading, .. }),
         ..
-      }
+      },
     ),
   )
 }
@@ -7427,6 +8760,7 @@ test "moved HEAD normalizes reviewed tabs across the working-file boundary" {
 ///|
 test "a changed rename source refreshes its review without moving HEAD" {
   let path = @pathx.Relative("src/new.mbt")
+  let file = test_file(path.0)
   let previous : ChangedFile = {
     path,
     original_path: Some(@pathx.Relative("src/old.mbt")),
@@ -7441,8 +8775,8 @@ test "a changed rename source refreshes its review without moving HEAD" {
     worktree_status: "?",
     kind: ChangeUntracked,
   }
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     ..loaded_doc(path.0),
     review: Some({
       generation: 3,
@@ -7476,13 +8810,13 @@ test "a changed rename source refreshes its review without moving HEAD" {
       files=[current],
     ),
     state,
-    { ..test_ctx(), open_files: [path], active_file: Some(path), },
+    { ..test_ctx(), open_files: [file], active_file: Some(file), },
   )
   assert_true(settled.review_generation == 4)
   assert_true(
-    settled.docs.get(path)
+    settled.docs.get(file)
     is Some(
-      { review: Some({ generation: 4, baseline: ReviewLoading, .. }), .. }
+      { review: Some({ generation: 4, baseline: ReviewLoading, .. }), .. },
     ),
   )
 }
@@ -7515,7 +8849,7 @@ test "only a visible settled Changes snapshot accepts its polling fallback" {
     emit,
     ChangesPollDue,
     { ..state, tree_open: false, },
-    { ..test_ctx(), active_file: Some(Relative("open.mbt")), },
+    { ..test_ctx(), active_file: Some(test_file("open.mbt")), },
   )
   assert_true(hidden_tree == { ..state, tree_open: false, })
   let (_, files_mode) = update(
@@ -7587,8 +8921,9 @@ test "the fallback poll is declared only for a settled live inventory" {
   // An open changed-file review consumes the inventory even off-screen, so it
   // keeps the fallback alive on its own.
   let path = @pathx.Relative("src/reviewed.mbt")
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let file = test_file(path.0)
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     ..loaded_doc(path.0),
     review: Some({
       generation: 2,
@@ -7602,8 +8937,8 @@ test "the fallback poll is declared only for a settled live inventory" {
     changes_poll_wanted({ ..ready, docs, }, {
       ..test_ctx(),
       panel_open: false,
-      open_files: [path],
-      active_file: Some(path),
+      open_files: [file],
+      active_file: Some(file),
     }),
   )
 }
@@ -7613,9 +8948,10 @@ test "a parked checkout stops the fallback poll until repair" {
   let emit = test_emit()
   let present = test_ctx().test_worktree("wt")
   let path = @pathx.Relative("reviewed.mbt")
+  let file = test_file(path.0)
   let change = test_modified_change(path)
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     ..loaded_doc(path.0),
     review: Some({
       generation: 3,
@@ -7627,8 +8963,8 @@ test "a parked checkout stops the fallback poll until repair" {
   }
   let reviewing : Ctx = {
     ..present,
-    open_files: [path],
-    active_file: Some(path),
+    open_files: [file],
+    active_file: Some(file),
   }
   let state = {
     ..owned_state_at(present),
@@ -7750,10 +9086,12 @@ test "hidden explorer drops coalesced follow-ups when requests settle" {
 test "conversation re-roots retain the change request generation" {
   let state = {
     ..owned_state(),
-    owner: Some({
-      channel: @interop.ChannelId::Remote("previous"),
-      session: "previous-session",
-    }),
+    owner: Some(
+      @interop.Host({
+        channel: @interop.ChannelId::Remote("previous"),
+        session: "previous-session",
+      }),
+    ),
     explorer_mode: ExplorerChanges,
     changes_generation: 7,
   }
@@ -7792,7 +9130,7 @@ test "watcher refresh keeps the ready change snapshot visible" {
       repository=true,
       files=[],
       refreshing=true,
-      refresh_again=false
+      refresh_again=false,
     ),
   )
   let (_, latched) = update(
@@ -7811,7 +9149,7 @@ test "watcher refresh keeps the ready change snapshot visible" {
       repository=true,
       files=[],
       refreshing=true,
-      refresh_again=true
+      refresh_again=true,
     ),
   )
   // The first reply consumes the latch by starting one follow-up request; the
@@ -7835,7 +9173,7 @@ test "watcher refresh keeps the ready change snapshot visible" {
       repository=true,
       files=[],
       refreshing=true,
-      refresh_again=false
+      refresh_again=false,
     ),
   )
   let (_, settled) = update(
@@ -7856,7 +9194,7 @@ test "watcher refresh keeps the ready change snapshot visible" {
       repository=true,
       files=[],
       refreshing=false,
-      refresh_again=false
+      refresh_again=false,
     ),
   )
 }
@@ -7900,8 +9238,9 @@ test "hidden explorer parks event-driven change refreshes until reopen" {
 ///|
 test "hidden explorer keeps Git refresh live for an open review" {
   let path = @pathx.Relative("src/reviewed.mbt")
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let file = test_file(path.0)
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     ..loaded_doc(path.0),
     review: Some({
       generation: 2,
@@ -7925,8 +9264,8 @@ test "hidden explorer keeps Git refresh live for an open review" {
   let hidden = {
     ..test_ctx(),
     panel_open: false,
-    open_files: [path],
-    active_file: Some(path),
+    open_files: [file],
+    active_file: Some(file),
   }
   let (_, after_run) = update(
     test_emit(),
@@ -7944,8 +9283,9 @@ test "hidden explorer keeps Git refresh live for an open review" {
 ///|
 test "sync refreshes a hidden review after its workspace watch was parked" {
   let path = @pathx.Relative("src/reviewed.mbt")
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let file = test_file(path.0)
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     ..loaded_doc(path.0),
     review: Some({
       generation: 2,
@@ -7971,8 +9311,8 @@ test "sync refreshes a hidden review after its workspace watch was parked" {
   let hidden = {
     ..test_ctx(),
     panel_open: false,
-    open_files: [path],
-    active_file: Some(path),
+    open_files: [file],
+    active_file: Some(file),
   }
   let (refreshed, _) = sync(test_emit(), state, hidden)
   assert_true(refreshed.changes_generation == 5)
@@ -7982,8 +9322,9 @@ test "sync refreshes a hidden review after its workspace watch was parked" {
 ///|
 test "a hidden review accepts its file-only watch without a refresh loop" {
   let path = @pathx.Relative("src/reviewed.mbt")
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let file = test_file(path.0)
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     ..loaded_doc(path.0),
     review: Some({
       generation: 2,
@@ -7997,7 +9338,7 @@ test "a hidden review accepts its file-only watch without a refresh loop" {
     ..owned_state(),
     explorer_was_visible: false,
     watching: Some({
-      owner: test_ctx().owner,
+      owner: test_ctx().owner.host().unwrap(),
       root: test_ctx().test_root(),
       files: [path],
       directories: [],
@@ -8015,8 +9356,8 @@ test "a hidden review accepts its file-only watch without a refresh loop" {
   let hidden = {
     ..test_ctx(),
     panel_open: false,
-    open_files: [path],
-    active_file: Some(path),
+    open_files: [file],
+    active_file: Some(file),
   }
   let (settled, _) = sync(test_emit(), state, hidden)
   assert_true(settled.changes_generation == 4)
@@ -8047,7 +9388,7 @@ test "change-list failures stay isolated from file errors and watcher retries" {
     ..owned_state(),
     changes: ChangeListLoading(refresh_again=false),
     changes_generation: 1,
-    error: Some("file read failed"),
+    error: Some(Diagnostic("file read failed")),
   }
   let (_, failed) = update(
     emit,
@@ -8056,7 +9397,7 @@ test "change-list failures stay isolated from file errors and watcher retries" {
     test_ctx(),
   )
   assert_true(failed.changes is ChangeListFailed("git failed"))
-  assert_true(failed.error == Some("file read failed"))
+  assert_true(failed.error == Some(Diagnostic("file read failed")))
   // A watcher event does not hammer an already-failed request. A settled run
   // or an explicit Changes click remains the retry boundary.
   let (_, still_failed) = update(
@@ -8083,61 +9424,69 @@ test "change-list failures stay isolated from file errors and watcher retries" {
 ///|
 test "StatsLoaded marks deletions, reloads the active change, stales the rest" {
   let emit = test_emit()
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[Relative("a.mbt")] = loaded_doc("a.mbt")
-  docs[Relative("b.mbt")] = loaded_doc("b.mbt")
-  docs[Relative("c.mbt")] = loaded_doc("c.mbt")
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[test_file("a.mbt")] = loaded_doc("a.mbt")
+  docs[test_file("b.mbt")] = loaded_doc("b.mbt")
+  docs[test_file("c.mbt")] = loaded_doc("c.mbt")
   let state = { ..owned_state(), docs, }
   let ctx = {
     ..test_ctx(),
-    open_files: [Relative("a.mbt"), Relative("b.mbt"), Relative("c.mbt")],
-    active_file: Some(Relative("a.mbt")),
+    open_files: [test_file("a.mbt"), test_file("b.mbt"), test_file("c.mbt")],
+    active_file: Some(test_file("a.mbt")),
   }
   let (_, next) = update(
     emit,
-    StatsLoaded(owner=test_ctx().owner, epoch=0, stats=[
-      // The active file changed: reloaded eagerly, so its document stays
-      // loaded (the baseline the scroll-keeping reload compares against).
-      { path: Relative("a.mbt"), signature: Present("9:0"), },
-      // A background file changed: only marked stale.
-      { path: Relative("b.mbt"), signature: Present("9:0"), },
-      // Deleted: the document flips to the deleted notice state.
-      { path: Relative("c.mbt"), signature: Missing, },
-    ]),
+    StatsLoaded(
+      recheck_diagnostics=true,
+      owner=test_ctx().owner.host().unwrap(),
+      epoch=0,
+      stats=[
+        // The active file changed: reloaded eagerly, so its document stays
+        // loaded (the baseline the scroll-keeping reload compares against).
+        { path: test_file("a.mbt"), signature: Present("9:0"), },
+        // A background file changed: only marked stale.
+        { path: test_file("b.mbt"), signature: Present("9:0"), },
+        // Deleted: the document flips to the deleted notice state.
+        { path: test_file("c.mbt"), signature: Missing, },
+      ],
+    ),
     state,
     ctx,
   )
   assert_true(
-    next.docs.get(Relative("a.mbt"))
+    next.docs.get(test_file("a.mbt"))
     is Some({ state: TabLoaded(..), stale: false, .. }),
   )
-  assert_true(next.docs.get(Relative("b.mbt")) is Some({ stale: true, .. }))
+  assert_true(next.docs.get(test_file("b.mbt")) is Some({ stale: true, .. }))
   assert_true(
-    next.docs.get(Relative("c.mbt")) is Some({ state: TabDeleted, .. }),
+    next.docs.get(test_file("c.mbt")) is Some({ state: TabDeleted, .. }),
   )
   // An unchanged signature on a background file still compares against the
   // loaded baseline.
-  let solo : Map[@pathx.Relative, Doc] = Map([])
-  solo[Relative("b.mbt")] = loaded_doc("b.mbt")
+  let solo : Map[@common.Uri, Doc] = Map([])
+  solo[test_file("b.mbt")] = loaded_doc("b.mbt")
   let (_, same) = update(
     emit,
-    StatsLoaded(owner=test_ctx().owner, epoch=0, stats=[
-      { path: Relative("b.mbt"), signature: Present("9:0"), },
-    ]),
+    StatsLoaded(
+      recheck_diagnostics=true,
+      owner=test_ctx().owner.host().unwrap(),
+      epoch=0,
+      stats=[{ path: test_file("b.mbt"), signature: Present("9:0"), }],
+    ),
     { ..next, docs: solo, },
     { ..ctx, active_file: None, },
   )
   assert_true(
-    same.docs.get(Relative("b.mbt"))
+    same.docs.get(test_file("b.mbt"))
     is Some({ state: TabLoaded(sig="1:0", ..), stale: true, .. }),
   )
   // A watcher proving a previously unreadable review path exists makes a
   // background tab retryable on activation.
   let failed_path = @pathx.Relative("failed.mbt")
-  let failed_docs : Map[@pathx.Relative, Doc] = Map([])
-  failed_docs[failed_path] = {
+  let failed_docs : Map[@common.Uri, Doc] = Map([])
+  failed_docs[test_file(failed_path.0)] = {
     name: "failed.mbt",
-    state: TabReadFailed("temporary failure"),
+    state: TabReadFailed(Diagnostic("temporary failure")),
     review: Some({
       generation: 4,
       working_generation: 4,
@@ -8149,32 +9498,36 @@ test "StatsLoaded marks deletions, reloads the active change, stales the rest" {
   }
   let (_, retryable) = update(
     emit,
-    StatsLoaded(owner=test_ctx().owner, epoch=0, stats=[
-      { path: failed_path, signature: Present("10:0"), },
-    ]),
+    StatsLoaded(
+      recheck_diagnostics=true,
+      owner=test_ctx().owner.host().unwrap(),
+      epoch=0,
+      stats=[{ path: test_file(failed_path.0), signature: Present("10:0"), }],
+    ),
     { ..owned_state(), docs: failed_docs, },
     { ..ctx, active_file: None, },
   )
   assert_true(
-    retryable.docs.get(failed_path)
+    retryable.docs.get(test_file(failed_path.0))
     is Some({ state: TabReadFailed(_), review: Some(_), stale: true, .. }),
   )
   // A reply from another conversation is dropped.
   let (_, other) = update(
     emit,
     StatsLoaded(
+      recheck_diagnostics=true,
       owner={
         channel: @interop.ChannelId::Remote("other"),
         session: "desktop-test",
       },
       epoch=0,
-      stats=[{ path: Relative("a.mbt"), signature: Missing, }],
+      stats=[{ path: test_file("a.mbt"), signature: Missing, }],
     ),
     state,
     ctx,
   )
   assert_true(
-    other.docs.get(Relative("a.mbt")) is Some({ state: TabLoaded(..), .. }),
+    other.docs.get(test_file("a.mbt")) is Some({ state: TabLoaded(..), .. }),
   )
 }
 
@@ -8190,21 +9543,21 @@ test "a stat the host could not complete reads as a failed read, never a deletio
     worktree_status: " ",
     kind: ChangeDeleted,
   }
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[Relative("a.mbt")] = loaded_doc("a.mbt")
-  docs[Relative("b.mbt")] = {
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[test_file("a.mbt")] = loaded_doc("a.mbt")
+  docs[test_file("b.mbt")] = {
     name: "b.mbt",
     state: TabLoading,
     review: None,
     stale: false,
   }
-  docs[Relative("c.mbt")] = {
+  docs[test_file("c.mbt")] = {
     name: "c.mbt",
     state: TabDeleted,
     review: None,
     stale: false,
   }
-  docs[gone_path] = {
+  docs[test_file(gone_path.0)] = {
     name: "gone.mbt",
     state: TabDeleted,
     review: Some({
@@ -8216,7 +9569,7 @@ test "a stat the host could not complete reads as a failed read, never a deletio
     }),
     stale: false,
   }
-  docs[reviewed_path] = {
+  docs[test_file(reviewed_path.0)] = {
     ..loaded_doc("reviewed.mbt"),
     review: Some({
       generation: 7,
@@ -8229,69 +9582,80 @@ test "a stat the host could not complete reads as a failed read, never a deletio
   let ctx = {
     ..test_ctx(),
     open_files: [
-      Relative("a.mbt"),
-      Relative("b.mbt"),
-      Relative("c.mbt"),
-      gone_path,
-      reviewed_path,
+      test_file("a.mbt"),
+      test_file("b.mbt"),
+      test_file("c.mbt"),
+      test_file(gone_path.0),
+      test_file(reviewed_path.0),
     ],
-    active_file: Some(Relative("a.mbt")),
+    active_file: Some(test_file("a.mbt")),
   }
   let failed : @protocol.FileSignature = Failed("permission denied")
   let (_, next) = update(
     emit,
-    StatsLoaded(owner=test_ctx().owner, epoch=0, stats=[
-      { path: Relative("a.mbt"), signature: failed, },
-      { path: Relative("b.mbt"), signature: failed, },
-      { path: Relative("c.mbt"), signature: failed, },
-      { path: gone_path, signature: failed, },
-      { path: reviewed_path, signature: failed, },
-    ]),
+    StatsLoaded(
+      recheck_diagnostics=true,
+      owner=test_ctx().owner.host().unwrap(),
+      epoch=0,
+      stats=[
+        { path: test_file("a.mbt"), signature: failed, },
+        { path: test_file("b.mbt"), signature: failed, },
+        { path: test_file("c.mbt"), signature: failed, },
+        { path: test_file(gone_path.0), signature: failed, },
+        { path: test_file(reviewed_path.0), signature: failed, },
+      ],
+    ),
     { ..owned_state(), docs, review_generation: 7, },
     ctx,
   )
   // A loaded document, active or not, shows the failure where the deleted
   // notice would otherwise have appeared.
   assert_true(
-    next.docs.get(Relative("a.mbt"))
-    is Some({ state: TabReadFailed("permission denied"), stale: false, .. }),
+    next.docs.get(test_file("a.mbt"))
+    is Some(
+      {
+        state: TabReadFailed(Diagnostic("permission denied")),
+        stale: false,
+        ..
+      },
+    ),
   )
   // A read in flight settles the document itself.
   assert_true(
-    next.docs.get(Relative("b.mbt")) is Some({ state: TabLoading, .. }),
+    next.docs.get(test_file("b.mbt")) is Some({ state: TabLoading, .. }),
   )
   // Something the host cannot inspect sits where a deleted file was: that is
   // a failed read of a present path, not a confirmed deletion.
   assert_true(
-    next.docs.get(Relative("c.mbt"))
-    is Some({ state: TabReadFailed("permission denied"), .. }),
+    next.docs.get(test_file("c.mbt"))
+    is Some({ state: TabReadFailed(Diagnostic("permission denied")), .. }),
   )
   // A selected deletion row keeps its HEAD preview: the object at the path
   // belongs to a separate untracked row.
   assert_true(
-    next.docs.get(gone_path)
+    next.docs.get(test_file(gone_path.0))
     is Some(
-      { state: TabDeleted, review: Some({ working_generation: 3, .. }), .. }
+      { state: TabDeleted, review: Some({ working_generation: 3, .. }), .. },
     ),
   )
   // A reviewed working file fences the tagged read that may still be in
   // flight, like a deletion does.
   assert_true(
-    next.docs.get(reviewed_path)
+    next.docs.get(test_file(reviewed_path.0))
     is Some(
       {
-        state: TabReadFailed("permission denied"),
+        state: TabReadFailed(Diagnostic("permission denied")),
         review: Some(
           {
             generation: 7,
             working_generation: 8,
             baseline: ReviewContent("HEAD source"),
             ..
-          }
+          },
         ),
         stale: false,
         ..
-      }
+      },
     ),
   )
   assert_eq(next.review_generation, 8)
@@ -8301,6 +9665,7 @@ test "a stat the host could not complete reads as a failed read, never a deletio
 test "StatsLoaded preserves a settled HEAD preview when its active file disappears" {
   let emit = test_emit()
   let path = @pathx.Relative("reviewed.mbt")
+  let file = test_file(path.0)
   let doc = {
     ..loaded_doc("reviewed.mbt"),
     review: Some({
@@ -8311,26 +9676,29 @@ test "StatsLoaded preserves a settled HEAD preview when its active file disappea
       selected: test_modified_change(path),
     }),
   }
-  let docs : Map[@pathx.Relative, Doc] = Map([(path, doc)])
+  let docs : Map[@common.Uri, Doc] = Map([(file, doc)])
   let (_, next) = update(
     emit,
-    StatsLoaded(owner=test_ctx().owner, epoch=0, stats=[
-      { path, signature: Missing, },
-    ]),
+    StatsLoaded(
+      recheck_diagnostics=true,
+      owner=test_ctx().owner.host().unwrap(),
+      epoch=0,
+      stats=[{ path: file, signature: Missing, }],
+    ),
     { ..owned_state(), docs, },
-    { ..test_ctx(), open_files: [path], active_file: Some(path), },
+    { ..test_ctx(), open_files: [file], active_file: Some(file), },
   )
   assert_true(
-    next.docs.get(path)
+    next.docs.get(file)
     is Some(
       {
         state: TabDeleted,
         review: Some(
-          { generation: 7, baseline: ReviewContent("HEAD source"), .. }
+          { generation: 7, baseline: ReviewContent("HEAD source"), .. },
         ),
         stale: false,
         ..
-      }
+      },
     ),
   )
 }
@@ -8338,8 +9706,8 @@ test "StatsLoaded preserves a settled HEAD preview when its active file disappea
 ///|
 test "a deleted document whose file reappears reloads on the next stats" {
   let emit = test_emit()
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[Relative("a.mbt")] = {
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[test_file("a.mbt")] = {
     name: "a.mbt",
     state: TabDeleted,
     review: None,
@@ -8348,15 +9716,18 @@ test "a deleted document whose file reappears reloads on the next stats" {
   let state = { ..owned_state(), docs, }
   let (_, next) = update(
     emit,
-    StatsLoaded(owner=test_ctx().owner, epoch=0, stats=[
-      { path: Relative("a.mbt"), signature: Present("3:0"), },
-    ]),
+    StatsLoaded(
+      recheck_diagnostics=true,
+      owner=test_ctx().owner.host().unwrap(),
+      epoch=0,
+      stats=[{ path: test_file("a.mbt"), signature: Present("3:0"), }],
+    ),
     state,
-    { ..test_ctx(), open_files: [Relative("a.mbt")], },
+    { ..test_ctx(), open_files: [test_file("a.mbt")], },
   )
   // Background reappearance: stale, reloaded on activation.
   assert_true(
-    next.docs.get(Relative("a.mbt"))
+    next.docs.get(test_file("a.mbt"))
     is Some({ state: TabDeleted, stale: true, .. }),
   )
 }
@@ -8365,6 +9736,7 @@ test "a deleted document whose file reappears reloads on the next stats" {
 test "a selected deletion hands a clean restoration to an ordinary read" {
   let emit = test_emit()
   let path = @pathx.Relative("recreated.mbt")
+  let file = test_file(path.0)
   let deleted : ChangedFile = {
     path,
     original_path: None,
@@ -8372,8 +9744,8 @@ test "a selected deletion hands a clean restoration to an ordinary read" {
     worktree_status: " ",
     kind: ChangeDeleted,
   }
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     name: "recreated.mbt",
     state: TabDeleted,
     review: Some({
@@ -8385,12 +9757,15 @@ test "a selected deletion hands a clean restoration to an ordinary read" {
     }),
     stale: false,
   }
-  let ctx = { ..test_ctx(), open_files: [path], active_file: Some(path), }
+  let ctx = { ..test_ctx(), open_files: [file], active_file: Some(file), }
   let (_, reviewed) = update(
     emit,
-    StatsLoaded(owner=test_ctx().owner, epoch=0, stats=[
-      { path, signature: Present("3:0"), },
-    ]),
+    StatsLoaded(
+      recheck_diagnostics=true,
+      owner=test_ctx().owner.host().unwrap(),
+      epoch=0,
+      stats=[{ path: file, signature: Present("3:0"), }],
+    ),
     { ..owned_state(), docs, },
     ctx,
   )
@@ -8398,7 +9773,7 @@ test "a selected deletion hands a clean restoration to an ordinary read" {
   // remains the HEAD-only preview until Changes reconciliation selects a
   // different row explicitly.
   assert_true(
-    reviewed.docs.get(path)
+    reviewed.docs.get(file)
     is Some(
       {
         state: TabDeleted,
@@ -8408,11 +9783,11 @@ test "a selected deletion hands a clean restoration to an ordinary read" {
             baseline: ReviewContent("HEAD source"),
             selected,
             ..
-          }
+          },
         ),
         stale: false,
         ..
-      }
+      },
     ) &&
     selected == deleted,
   )
@@ -8438,29 +9813,28 @@ test "a selected deletion hands a clean restoration to an ordinary read" {
     ctx,
   )
   assert_true(
-    ordinary.docs.get(path)
+    ordinary.docs.get(file)
     is Some({ state: TabDeleted, review: None, stale: false, .. }),
   )
   let (_, reloading) = update(
     emit,
-    StatsLoaded(owner=ctx.owner, epoch=0, stats=[
-      { path, signature: Present("3:0"), },
-    ]),
+    StatsLoaded(
+      recheck_diagnostics=true,
+      owner=ctx.owner.host().unwrap(),
+      epoch=0,
+      stats=[{ path: file, signature: Present("3:0"), }],
+    ),
     ordinary,
     ctx,
   )
-  guard @resource.of_path(@interop.ChannelId::Local, "/work/recreated.mbt")
-    is Some(absolute) else {
-    fail("test file resource was not absolute")
-  }
   let (_, restored) = update(
     emit,
     FileLoaded(
       owner=ctx.owner,
       epoch=0,
-      path~,
+      path=file,
       name="recreated.mbt",
-      file=Content(content="HEAD source", absolute~, sig="3:0"),
+      file=Content(content="HEAD source", sig="3:0"),
       file_link_generation=None,
       review_generation=None,
       range=None,
@@ -8470,14 +9844,14 @@ test "a selected deletion hands a clean restoration to an ordinary read" {
     ctx,
   )
   assert_true(
-    restored.docs.get(path)
+    restored.docs.get(file)
     is Some(
       {
-        state: TabLoaded(content="HEAD source", sig="3:0", ..),
+        state: TabLoaded(content="HEAD source", sig="3:0"),
         review: None,
         stale: false,
         ..
-      }
+      },
     ),
   )
 }
@@ -8486,10 +9860,11 @@ test "a selected deletion hands a clean restoration to an ordinary read" {
 test "a vanished review retries a failed ordinary read" {
   let emit = test_emit()
   let path = @pathx.Relative("committed.mbt")
-  let docs : Map[@pathx.Relative, Doc] = Map([])
-  docs[path] = {
+  let file = test_file(path.0)
+  let docs : Map[@common.Uri, Doc] = Map([])
+  docs[file] = {
     name: "committed.mbt",
-    state: TabReadFailed("temporary failure"),
+    state: TabReadFailed(Diagnostic("temporary failure")),
     review: Some({
       generation: 7,
       working_generation: 7,
@@ -8499,7 +9874,7 @@ test "a vanished review retries a failed ordinary read" {
     }),
     stale: false,
   }
-  let ctx = { ..test_ctx(), open_files: [path], active_file: Some(path), }
+  let ctx = { ..test_ctx(), open_files: [file], active_file: Some(file), }
   // A commit can remove the Git row without changing the working-tree file.
   // Reconciliation must leave review mode and arrange a fresh stat instead of
   // stranding the ordinary tab in the review read's transient failure.
@@ -8523,29 +9898,28 @@ test "a vanished review retries a failed ordinary read" {
     ctx,
   )
   assert_true(
-    ordinary.docs.get(path)
+    ordinary.docs.get(file)
     is Some({ state: TabReadFailed(_), review: None, stale: false, .. }),
   )
   let (_, reloading) = update(
     emit,
-    StatsLoaded(owner=ctx.owner, epoch=0, stats=[
-      { path, signature: Present("4:0"), },
-    ]),
+    StatsLoaded(
+      recheck_diagnostics=true,
+      owner=ctx.owner.host().unwrap(),
+      epoch=0,
+      stats=[{ path: file, signature: Present("4:0"), }],
+    ),
     ordinary,
     ctx,
   )
-  guard @resource.of_path(@interop.ChannelId::Local, "/work/committed.mbt")
-    is Some(absolute) else {
-    fail("test file resource was not absolute")
-  }
   let (_, restored) = update(
     emit,
     FileLoaded(
       owner=ctx.owner,
       epoch=0,
-      path~,
+      path=file,
       name="committed.mbt",
-      file=Content(content="committed source", absolute~, sig="4:0"),
+      file=Content(content="committed source", sig="4:0"),
       file_link_generation=None,
       review_generation=None,
       range=None,
@@ -8555,14 +9929,14 @@ test "a vanished review retries a failed ordinary read" {
     ctx,
   )
   assert_true(
-    restored.docs.get(path)
+    restored.docs.get(file)
     is Some(
       {
-        state: TabLoaded(content="committed source", sig="4:0", ..),
+        state: TabLoaded(content="committed source", sig="4:0"),
         review: None,
         stale: false,
         ..
-      }
+      },
     ),
   )
 }
@@ -8621,8 +9995,8 @@ test "recursive watcher configuration omits paths already covered by its index" 
   let ctx = {
     ..test_ctx(),
     open_files: [
-      Relative("src/main.mbt"),
-      Relative("node_modules/pkg/index.js"),
+      test_file("src/main.mbt"),
+      test_file("node_modules/pkg/index.js"),
     ],
   }
   guard state.watched_paths(ctx) is Some(watched) else {
@@ -8686,6 +10060,7 @@ test "concrete watcher events refresh only affected listed directories" {
 ///|
 test "moonbit-relevant changes cover sources, interfaces, and manifests" {
   assert_true(Modified(Relative("src/lib.mbt")).moonbit_relevant())
+  assert_true(Modified(Relative("scripts/run.mbtx")).moonbit_relevant())
   assert_true(Removed(Relative("pkg.generated.mbti")).moonbit_relevant())
   assert_true(Created(Relative("README.mbt.md")).moonbit_relevant())
   assert_true(Modified(Relative("src/moon.pkg")).moonbit_relevant())
@@ -8704,7 +10079,7 @@ test "sync reconciles the watcher with the panel and its open files" {
   // Open panel: watch the active session.
   let (watched, _) = sync(
     emit,
-    { ..owned_state(), watch_error: Some("old watcher failure"), },
+    { ..owned_state(), watch_error: Some(Diagnostic("old watcher failure")), },
     test_ctx(),
   )
   assert_true(
@@ -8716,7 +10091,7 @@ test "sync reconciles the watcher with the panel and its open files" {
         files: [],
         directories: [Relative("")],
         recursive: false,
-      }
+      },
     ),
   )
   // Issuing a new watch attempt retires the previous failure.
@@ -8724,7 +10099,7 @@ test "sync reconciles the watcher with the panel and its open files" {
   let attached_generation = watched.watch_generation
   // Opening a file or expanding a directory replaces the same conversation's
   // watcher with the new exact selection.
-  let selected_ctx = { ..test_ctx(), open_files: [Relative("a.mbt")], }
+  let selected_ctx = { ..test_ctx(), open_files: [test_file("a.mbt")], }
   let selected = { ..watched, expanded: [Relative("src")], }
   let (replaced, _) = sync(emit, selected, selected_ctx)
   assert_true(
@@ -8734,17 +10109,17 @@ test "sync reconciles the watcher with the panel and its open files" {
         files: [Relative("a.mbt")],
         directories: [Relative(""), Relative("src")],
         ..
-      }
+      },
     ),
   )
   assert_eq(replaced.watch_generation, attached_generation + 1)
   let (_, after_old_failure) = update(
     emit,
     FileWatchFailed(
-      channel=test_ctx().owner.channel,
+      channel=test_ctx().owner.host().unwrap().channel,
       root=test_ctx().test_root(),
       generation=test_ctx().watch_identity(attached_generation),
-      message="replaced watcher stopped",
+      message=Diagnostic("replaced watcher stopped"),
     ),
     replaced,
     selected_ctx,
@@ -8760,7 +10135,7 @@ test "sync reconciles the watcher with the panel and its open files" {
   assert_true(
     picking.watching
     is Some(
-      { directories: [Relative(""), Relative("deepseek"), Relative("src")], .. }
+      { directories: [Relative(""), Relative("deepseek"), Relative("src")], .. },
     ),
   )
   assert_eq(picking.watch_generation, attached_generation + 2)
@@ -8768,7 +10143,7 @@ test "sync reconciles the watcher with the panel and its open files" {
   let still_ctx = {
     ..test_ctx(),
     panel_open: false,
-    open_files: [Relative("a.mbt")],
+    open_files: [test_file("a.mbt")],
   }
   let closed = { ..picking, children: Map([]), loading: [], highlighted: None, }
   let (still, _) = sync(emit, closed, still_ctx)
@@ -8789,32 +10164,34 @@ test "watcher failures are visible only in their owning conversation" {
   let (_, failed) = update(
     emit,
     FileWatchFailed(
-      channel=owner.channel,
+      channel=owner.host().unwrap().channel,
       root=test_ctx().test_root(),
       generation=test_ctx().watch_identity(0),
-      message="File watching stopped",
+      message=Diagnostic("File watching stopped"),
     ),
     owned_state(),
     test_ctx(),
   )
-  assert_true(failed.watch_error is Some("File watching stopped"))
+  assert_true(failed.watch_error is Some(Diagnostic("File watching stopped")))
   let other : @interop.ConversationKey = {
     channel: @interop.ChannelId::Remote("other"),
-    session: owner.session,
+    session: owner.session(),
   }
-  let other_ctx : Ctx = { ..test_ctx(), owner: other, }
+  let other_ctx : Ctx = { ..test_ctx(), owner: @interop.Host(other), }
   let (_, unchanged) = update(
     emit,
     FileWatchFailed(
       channel=other.channel,
       root=other_ctx.test_resource("/work"),
       generation=other_ctx.watch_identity(0),
-      message="stale failure",
+      message=Diagnostic("stale failure"),
     ),
     failed,
     test_ctx(),
   )
-  assert_true(unchanged.watch_error is Some("File watching stopped"))
+  assert_true(
+    unchanged.watch_error is Some(Diagnostic("File watching stopped")),
+  )
 }
 
 ///|
@@ -8831,7 +10208,7 @@ test "a recursive watcher failure stops retries and refreshes its index" {
       refresh_again=false,
     ),
     watching: Some({
-      owner: ctx.owner,
+      owner: ctx.owner.host().unwrap(),
       root: ctx.test_root(),
       files: [],
       directories: [],
@@ -8842,10 +10219,10 @@ test "a recursive watcher failure stops retries and refreshes its index" {
   let (_, failed) = update(
     emit,
     FileWatchFailed(
-      channel=ctx.owner.channel,
+      channel=ctx.owner.host().unwrap().channel,
       root=ctx.test_root(),
       generation=ctx.watch_identity(generation),
-      message="File watching stopped",
+      message=Diagnostic("File watching stopped"),
     ),
     watched,
     ctx,
@@ -8854,16 +10231,16 @@ test "a recursive watcher failure stops retries and refreshes its index" {
   assert_true(
     failed.index is IndexReady(refreshing=true, refresh_again=false, ..),
   )
-  assert_true(failed.watch_error is Some("File watching stopped"))
+  assert_true(failed.watch_error is Some(Diagnostic("File watching stopped")))
   let (stopped, _) = sync(emit, failed, ctx)
   // An unchanged desired configuration cannot create a request/failure loop.
   assert_true(stopped.watching is Some({ recursive: true, .. }))
   assert_eq(stopped.watch_generation, generation)
-  assert_true(stopped.watch_error is Some("File watching stopped"))
+  assert_true(stopped.watch_error is Some(Diagnostic("File watching stopped")))
   // A real policy change starts one fresh concrete watcher generation.
   let retry_ctx = {
     ..ctx,
-    open_files: [Relative("node_modules/pkg/index.js")],
+    open_files: [test_file("node_modules/pkg/index.js")],
   }
   let (retried, _) = sync(emit, stopped, retry_ctx)
   assert_true(
@@ -8888,18 +10265,20 @@ test "a settled run retries one failed watcher activation" {
       refresh_again=false,
     ),
     watching: Some({
-      owner: ctx.owner,
+      owner: ctx.owner.host().unwrap(),
       root: ctx.test_root(),
       files: [],
       directories: [],
       recursive: true,
     }),
     watch_generation: generation,
-    watch_error: Some("watch root did not exist"),
+    watch_error: Some(Diagnostic("watch root did not exist")),
   }
   let (_, settled) = update(emit, RunSettled(owner=ctx.owner), watched, ctx)
   assert_true(settled.watching is None)
-  assert_true(settled.watch_error is Some("watch root did not exist"))
+  assert_true(
+    settled.watch_error is Some(Diagnostic("watch root did not exist")),
+  )
   let (retried, _) = sync(emit, settled, ctx)
   assert_true(retried.watching is Some({ recursive: true, .. }))
   assert_eq(retried.watch_generation, generation + 1)
@@ -8913,7 +10292,7 @@ test "same-root conversation switch fences every old watcher push" {
   let state = {
     ..owned_state(),
     watching: Some({
-      owner: test_ctx().owner,
+      owner: test_ctx().owner.host().unwrap(),
       root: test_ctx().test_root(),
       files: [],
       directories: [@pathx.Relative::root()],
@@ -8922,10 +10301,10 @@ test "same-root conversation switch fences every old watcher push" {
     watch_generation: old_generation,
   }
   let next_owner : @interop.ConversationKey = {
-    channel: test_ctx().owner.channel,
+    channel: test_ctx().owner.host().unwrap().channel,
     session: "desktop-other",
   }
-  let next_ctx : Ctx = { ..test_ctx(), owner: next_owner, }
+  let next_ctx : Ctx = { ..test_ctx(), owner: @interop.Host(next_owner), }
   let (switched, _) = sync(emit, state, next_ctx)
   assert_eq(switched.watch_generation, old_generation + 1)
   assert_true(switched.watching is Some({ owner, .. }) && owner == next_owner)
@@ -8952,7 +10331,7 @@ test "same-root conversation switch fences every old watcher push" {
     channel=next_owner.channel,
     root=next_ctx.test_root(),
     generation=test_ctx().watch_identity(old_generation),
-    message="File watching stopped",
+    message=Diagnostic("File watching stopped"),
   )
   let (_, after_old_failure) = update(
     emit, stale_failure, after_old_change, next_ctx,
@@ -8971,7 +10350,7 @@ test "same-root conversation switch fences every old watcher push" {
       channel=next_owner.channel,
       root=next_ctx.test_root(),
       generation=previous_page_ctx.watch_identity(switched.watch_generation),
-      message="previous page watcher stopped",
+      message=Diagnostic("previous page watcher stopped"),
     ),
     after_old_failure,
     next_ctx,
@@ -8981,12 +10360,27 @@ test "same-root conversation switch fences every old watcher push" {
     channel=next_owner.channel,
     root=next_ctx.test_root(),
     generation=next_ctx.watch_identity(switched.watch_generation),
-    message="current watcher stopped",
+    message=Diagnostic("current watcher stopped"),
   )
   let (_, first) = update(
     emit, current_failure, after_previous_page_failure, next_ctx,
   )
   let (_, second) = update(emit, current_failure, ready, next_ctx)
-  assert_eq(first.watch_error, Some("current watcher stopped"))
+  assert_true(first.watch_error is Some(Diagnostic("current watcher stopped")))
   assert_true(first.watch_error == second.watch_error)
+}
+
+///|
+/// Only a fresh successful listing may invalidate concurrent descendant reads.
+fn directory_listing_excludes(
+  parent : @pathx.Relative,
+  entries : Array[FileEntry],
+  descendant : @pathx.Relative,
+) -> Bool {
+  descendant != parent &&
+  (parent.is_root() || descendant.0.has_prefix(parent.0 + "/")) &&
+  !entries.any(entry => {
+    entry.is_dir &&
+    (descendant == entry.path || descendant.0.has_prefix(entry.path.0 + "/"))
+  })
 }

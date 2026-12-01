@@ -9,9 +9,10 @@ priv enum DiffEditorScrollPane {
 /// Composite hosts retain the range, wait for their item layout to settle, and
 /// then measure its current pixel geometry before projecting the child scroll
 /// into their outer scroll plane.
+#derive(Eq, Debug)
 pub(all) struct DiffEditorRevealEvent {
   modified_range : @base_common.Range
-} derive(Eq, Debug)
+}
 
 ///|
 pub extend DiffEditorRevealEvent with Eq::{equal, not_equal}
@@ -24,6 +25,7 @@ pub extend DiffEditorRevealEvent with Debug::{to_repr}
 /// diff ViewModel. Product-specific algorithm controls and document
 /// presentation routing are intentionally outside this package.
 pub struct DiffEditorWidget {
+  priv localization : @localization.Localization
   host : @rdom.Element
   root : @rdom.Element
   panes : @rdom.Element
@@ -52,6 +54,17 @@ pub struct DiffEditorWidget {
   mut original_alignment_geometry : PaneGeometrySnapshot?
   mut modified_alignment_geometry : PaneGeometrySnapshot?
   mut diff_state : DiffState?
+  priv line_widgets : Array[MountedDiffLineWidget]
+  priv mut line_action : ((Bool, Int32) -> Unit)?
+  priv mut line_action_allowed : ((Bool, Int32) -> Bool)?
+  priv mut line_action_button : @rdom.Element?
+  priv mut line_action_target : (Bool, Int32)?
+  priv mut hunk_action_renderer : ((Int32) -> @rdom.Element?)?
+  priv hunk_actions : Array[(Int32, @rdom.Element)]
+  priv mut hunk_pointer_position : (Double, Double)?
+  priv mut navigate_from_active_hunk : Bool
+  priv mut active_hunk_index : Int32?
+  priv did_change_active_hunk : @base_common.Emitter[Int32?]
   /// The section-host contract is published only after one complete geometry
   /// reconcile has committed both panes' owned alignment zones. Retaining the
   /// last value prevents a host height write followed by `layout()` from
@@ -65,18 +78,18 @@ pub struct DiffEditorWidget {
   /// generation that was current when the host made it. The request survives
   /// asynchronous diff computation and hidden/layout render barriers, but a
   /// replacement pair makes it stale instead of moving the new document.
-  mut pending_reveal_first_diff_generation : Int?
+  mut pending_reveal_first_diff_generation : Int32?
   /// Symmetric request used when a multi-diff host enters this item while
   /// navigating backward.
-  mut pending_reveal_last_diff_generation : Int?
-  mut reconciling_generation : Int
+  mut pending_reveal_last_diff_generation : Int32?
+  mut reconciling_generation : Int32
   mut is_reconciling : Bool
   /// Cancellable paint barrier for the latest outer layout transaction.
   /// Both layouts wait for both kernels because Inline paints the original
   /// editor's real line-number strip and derives paired geometry from it.
   layout_render_waiters : Array[@base_common.Disposable]
-  mut layout_render_generation : Int
-  mut layout_render_remaining : Int
+  mut layout_render_generation : Int32
+  mut layout_render_remaining : Int32
   /// Model-relative modified viewport captured before an outer layout mutates
   /// pane widths/options. Modified is the canonical viewport: keep this anchor
   /// across the first render and every follow-up Markdown/ViewZone measurement
@@ -129,15 +142,18 @@ fn diff_whole_line_decorations(
 pub fn DiffEditorWidget::create(
   host : @rdom.Element,
   services? : @code_widget.CodeEditorServices,
-  editor_options? : @code_widget.CodeEditorOptions = @code_widget.CodeEditorOptions::default(),
-  options? : DiffEditorOptions = DiffEditorOptions::default(),
+  editor_options~ : @code_widget.CodeEditorOptions = @code_widget.CodeEditorOptions::default(),
+  options~ : DiffEditorOptions = DiffEditorOptions::default(),
   provider : &@diff.DocumentDiffProvider,
 ) -> DiffEditorWidget {
+  let localization = services
+    .map(s => s.localization())
+    .unwrap_or(Localization())
   let document = @rdom.document()
   let root = document.create_element("section")
   root.set_attribute("class", "moonbit-diff-editor")
   root.set_attribute("role", "region")
-  root.set_attribute("aria-label", "File comparison")
+  root.set_attribute("aria-label", localization.text(FileComparison))
   let panes = document.create_element("div")
   panes.set_attribute("class", "moonbit-diff-editor-panes")
   let original_host = document.create_element("div")
@@ -145,11 +161,11 @@ pub fn DiffEditorWidget::create(
     "class", "moonbit-diff-editor-pane moonbit-diff-editor-original",
   )
   original_host.set_attribute("role", "group")
-  original_host.set_attribute("aria-label", "Original file")
+  original_host.set_attribute("aria-label", localization.text(OriginalFile))
   let sash = document.create_element("div")
   sash.set_attribute("class", "moonbit-diff-editor-sash")
   sash.set_attribute("role", "separator")
-  sash.set_attribute("aria-label", "Resize diff panes")
+  sash.set_attribute("aria-label", localization.text(ResizeDiffPanes))
   sash.set_attribute("aria-orientation", "vertical")
   sash.set_attribute("aria-valuemin", "10")
   sash.set_attribute("aria-valuemax", "90")
@@ -159,7 +175,7 @@ pub fn DiffEditorWidget::create(
     "class", "moonbit-diff-editor-pane moonbit-diff-editor-modified",
   )
   modified_host.set_attribute("role", "group")
-  modified_host.set_attribute("aria-label", "Modified file")
+  modified_host.set_attribute("aria-label", localization.text(ModifiedFile))
   panes.append_child(original_host.as_node())
   panes.append_child(sash.as_node())
   panes.append_child(modified_host.as_node())
@@ -199,6 +215,7 @@ pub fn DiffEditorWidget::create(
     ignore_trim_whitespace: options.ignore_trim_whitespace,
   })
   let widget : DiffEditorWidget = {
+    localization,
     host,
     root,
     panes,
@@ -227,6 +244,17 @@ pub fn DiffEditorWidget::create(
     original_alignment_geometry: None,
     modified_alignment_geometry: None,
     diff_state: None,
+    line_widgets: [],
+    line_action: None,
+    line_action_allowed: None,
+    line_action_button: None,
+    line_action_target: None,
+    hunk_action_renderer: None,
+    hunk_actions: [],
+    hunk_pointer_position: None,
+    navigate_from_active_hunk: false,
+    active_hunk_index: None,
+    did_change_active_hunk: Emitter(),
     did_change_content_height: Emitter(),
     did_reveal_change: Emitter(),
     last_published_content_height: None,
@@ -246,7 +274,17 @@ pub fn DiffEditorWidget::create(
     pending_modified_scroll_left_echo: None,
     disposed: false,
   }
+  widget.lifetime.push(
+    localization.bind(_ => {
+      root.set_attribute("aria-label", localization.text(FileComparison))
+      original_host.set_attribute("aria-label", localization.text(OriginalFile))
+      modified_host.set_attribute("aria-label", localization.text(ModifiedFile))
+      sash.set_attribute("aria-label", localization.text(ResizeDiffPanes))
+    }),
+  )
   widget.install_event_bridges()
+  widget.install_line_action()
+  widget.install_hunk_action_hover()
   // Establish accessibility/visibility attributes even when the initial host
   // is display:none and therefore has no valid layout transaction yet.
   widget.apply_layout_dom()
@@ -295,7 +333,7 @@ fn DiffEditorWidget::cancel_layout_render_barrier(
 ///|
 fn DiffEditorWidget::complete_layout_pane_render(
   self : DiffEditorWidget,
-  generation : Int,
+  generation : Int32,
 ) -> Unit {
   if self.disposed ||
     generation != self.layout_render_generation ||
@@ -350,13 +388,35 @@ fn DiffEditorWidget::layout_editors_after_render(
 
 ///|
 fn DiffEditorWidget::install_event_bridges(self : DiffEditorWidget) -> Unit {
+  // Explicit cursor movement restores cursor-relative navigation after a
+  // viewport selection; hunk reveals retain their own selected group.
+  self.lifetime.push(
+    self.editors.modified.on_did_change_cursor_position(event => {
+      if event.source == "mouse" || event.source == "keyboard" {
+        self.navigate_from_active_hunk = false
+      }
+    }),
+  )
   self.lifetime.push(
     self.view_model.on_did_change_model(() => {
       self.editors.set_model(self.view_model.get_model())
     }),
   )
   self.lifetime.push(
-    self.view_model.on_did_update_diff(() => self.reconcile_view_model()),
+    self.view_model.on_did_update_diff(() => {
+      // Diff computation may settle while geometry reconciliation is blocked
+      // on a render. Invalidate the logical navigation state immediately so a
+      // retained index can never identify a hunk from the next result.
+      match self.view_model.get_state() {
+        Ready => ()
+        NoModel | Pending | Failed => {
+          self.hide_line_action()
+          self.diff_state = None
+          self.set_active_hunk_index(None)
+        }
+      }
+      self.reconcile_view_model()
+    }),
   )
   // A stable layout anchor is valid across presentation/geometry churn, but
   // not across edits to the model it names. Content changes retain the model
@@ -415,6 +475,7 @@ fn DiffEditorWidget::install_event_bridges(self : DiffEditorWidget) -> Unit {
   self.lifetime.push(
     self.editors.modified.on_did_scroll_change(event => {
       self.refresh_overview_viewport()
+      self.layout_hunk_actions()
       let scroll_top_echo = self.consume_scroll_top_echo(
         ModifiedScrollPane,
         event.scroll_top,
@@ -431,6 +492,11 @@ fn DiffEditorWidget::install_event_bridges(self : DiffEditorWidget) -> Unit {
         if !scroll_top_echo {
           self.pending_layout_modified_viewport = None
           self.sync_scroll_top_to(OriginalScrollPane, event.scroll_top)
+        }
+        if self.options.handle_mouse_wheel {
+          self.track_hunk_at_viewport_offset(
+            self.editors.modified.get_layout_info().height * 0.5,
+          )
         }
       }
       if event.scroll_left_changed {
@@ -504,9 +570,7 @@ fn DiffEditorWidget::install_event_bridges(self : DiffEditorWidget) -> Unit {
           .get_bounding_client_rect()
           .get_width()
           .max(1.0)
-        let state_relative_offset = (
-            Double::from_int(pointer_event.get_client_x()) - root_left
-          ) /
+        let state_relative_offset = (pointer_event.get_client_x() - root_left) /
           pane_width *
           self.layout_state.width
         if self.layout_state.set_split_from_pointer(state_relative_offset) {
@@ -711,7 +775,9 @@ fn DiffEditorWidget::inline_original_width(
   decorations_left : Double,
 ) -> Double {
   let overview_width = if self.options.overview_ruler { 30.0 } else { 0.0 }
-  let panes_width = (self.layout_state.width - overview_width).max(0.0)
+  let panes_width = (self.layout_state.width -
+  overview_width -
+  self.hunk_action_gutter_width()).max(0.0)
   decorations_left.max(5.0).min(panes_width)
 }
 
@@ -813,7 +879,7 @@ fn DiffEditorWidget::apply_diff_state_decorations(
   let modified_snapshot = model.modified.snapshot()
   let original_decorations : Array[@model.ModelDeltaDecoration] = []
   let modified_decorations : Array[@model.ModelDeltaDecoration] = []
-  for mapping in diff_state.mappings {
+  for mapping in diff_state.visible_mappings() {
     let change = mapping.line_range_mapping
     let original_range = changed_line_range(change.original, original_snapshot)
     let modified_range = changed_line_range(change.modified, modified_snapshot)
@@ -914,7 +980,7 @@ fn replace_alignment_zones(
   editor : @code_widget.CodeEditorWidget,
   previous_ids : Array[String],
   specs : Array[@code_widget.ManagedCodeEditorViewZoneSpec],
-  generation : Int,
+  generation : Int32,
 ) -> Array[String] {
   if previous_ids.is_empty() && specs.is_empty() {
     []
@@ -957,7 +1023,7 @@ fn DiffEditorWidget::modified_viewport_for_geometry_transaction(
 ///|
 fn DiffEditorWidget::clear_overview_ruler(
   self : DiffEditorWidget,
-  generation : Int,
+  generation : Int32,
 ) -> Unit {
   if self.original_overview_ruler is Some(ruler) {
     ruler.clear(generation)
@@ -971,7 +1037,7 @@ fn DiffEditorWidget::clear_overview_ruler(
 fn DiffEditorWidget::apply_overview_diff_state(
   self : DiffEditorWidget,
   diff_state : DiffState,
-  generation : Int,
+  generation : Int32,
 ) -> Unit {
   if self.original_overview_ruler is Some(ruler) {
     ruler.set_entries(
@@ -1079,9 +1145,9 @@ fn DiffEditorWidget::sync_failure_diagnostic(self : DiffEditorWidget) -> Unit {
   match self.view_model.get_failure_diagnostic() {
     Some(diagnostic) => {
       let message = if diagnostic == "provider error" {
-        "Unable to compute this diff."
+        self.localization.text(CannotComputeDiff)
       } else {
-        "The diff provider returned an invalid result."
+        self.localization.text(InvalidDiff)
       }
       self.root.set_attribute("data-diff-failure", diagnostic)
       self.status.remove_attribute("hidden")
@@ -1100,7 +1166,7 @@ fn DiffEditorWidget::sync_failure_diagnostic(self : DiffEditorWidget) -> Unit {
 ///|
 fn DiffEditorWidget::commit_empty_diff_features(
   self : DiffEditorWidget,
-  generation : Int,
+  generation : Int32,
 ) -> Unit {
   let modified_viewport = self.modified_viewport_for_geometry_transaction()
   self.clear_decorations()
@@ -1124,6 +1190,7 @@ fn DiffEditorWidget::commit_empty_diff_features(
   self.original_alignment_geometry = None
   self.modified_alignment_geometry = None
   self.diff_state = None
+  self.set_active_hunk_index(None)
   self.sync_failure_diagnostic()
 }
 
@@ -1132,9 +1199,10 @@ fn DiffEditorWidget::commit_diff_state(
   self : DiffEditorWidget,
   diff_state : DiffState,
   model : DiffEditorModelData,
-  generation : Int,
+  generation : Int32,
 ) -> Unit {
   let modified_viewport = self.modified_viewport_for_geometry_transaction()
+  self.sync_line_widget_anchors(diff_state)
   let (original_geometry, modified_geometry) = self.capture_alignment_geometry()
   let (original_specs, modified_specs, next_inline_deleted_zones) = match
     (self.layout_state.actual_layout, original_geometry, modified_geometry) {
@@ -1242,7 +1310,7 @@ fn DiffEditorWidget::publish_content_height_if_changed(
   }
   let content_height = self.get_content_height()
   if content_height <= 0.0 ||
-    self.last_published_content_height == Some(content_height) {
+    (self.last_published_content_height is Some(last) && last == content_height) {
     return
   }
   self.last_published_content_height = Some(content_height)
@@ -1278,6 +1346,7 @@ fn DiffEditorWidget::reconcile_view_model(self : DiffEditorWidget) -> Unit {
     // `commit_diff_state` has now replaced both sides' alignment zones. A
     // section host can synchronously adopt this height without observing the
     // one-pane Markdown/ViewZone intermediate state.
+    self.render_hunk_actions()
     self.publish_content_height_if_changed()
   }
   self.reconciling_generation += 1
@@ -1330,6 +1399,12 @@ pub fn DiffEditorWidget::set_model(
   self.pending_reveal_first_diff_generation = None
   self.pending_reveal_last_diff_generation = None
   self.pending_layout_modified_viewport = None
+  self.set_active_hunk_index(None)
+  self.navigate_from_active_hunk = false
+  self.set_line_widgets([])
+  self.set_line_action(None)
+  self.hide_line_action()
+  self.clear_hunk_actions()
   self.clear_pending_scroll_echoes()
   self.clear_diff_features_for_transition()
   self.layout_editors_after_render()
@@ -1409,6 +1484,7 @@ pub fn DiffEditorWidget::update_options(
       editor_options,
       options.diff_word_wrap,
       self.layout_state.actual_layout,
+      options.render_markdown_comments,
       options.handle_mouse_wheel,
     )
     self.apply_layout_dom()
@@ -1485,14 +1561,22 @@ pub fn DiffEditorWidget::get_max_scroll_left(self : DiffEditorWidget) -> Double 
 }
 
 ///|
-/// Apply the MultiDiffEditor's shared horizontal offset to both panes. The
-/// existing pane synchronization absorbs any resulting scroll event echo.
+/// Drive the pane with the larger overflow, as VS Code's
+/// DiffEditorItemTemplate.setScrollLeft does (Original on a tie). Its normal
+/// synchronization clamps the other pane without feeding that clamp back.
 pub fn DiffEditorWidget::set_scroll_left(
   self : DiffEditorWidget,
   scroll_left : Double,
 ) -> Unit {
-  self.editors.original.set_scroll_left(scroll_left)
-  self.editors.modified.set_scroll_left(scroll_left)
+  let original = self.editors.original.get_scroll_width() -
+    self.editors.original.get_layout_info().content_width
+  let modified = self.editors.modified.get_scroll_width() -
+    self.editors.modified.get_layout_info().content_width
+  if modified > original {
+    self.editors.modified.set_scroll_left(scroll_left)
+  } else {
+    self.editors.original.set_scroll_left(scroll_left)
+  }
 }
 
 ///|
@@ -1522,6 +1606,40 @@ pub fn DiffEditorWidget::on_did_update_diff(
 }
 
 ///|
+pub fn DiffEditorWidget::get_hunks(self : DiffEditorWidget) -> Array[DiffHunk] {
+  match self.diff_state {
+    Some(diff_state) => diff_state.hunks()
+    None => []
+  }
+}
+
+///|
+pub fn DiffEditorWidget::get_active_hunk_index(
+  self : DiffEditorWidget,
+) -> Int32? {
+  self.active_hunk_index
+}
+
+///|
+pub fn DiffEditorWidget::on_did_change_active_hunk(
+  self : DiffEditorWidget,
+  listener : (Int32?) -> Unit,
+) -> @base_common.Disposable {
+  self.did_change_active_hunk.event(listener)
+}
+
+///|
+fn DiffEditorWidget::set_active_hunk_index(
+  self : DiffEditorWidget,
+  index : Int32?,
+) -> Unit {
+  if self.active_hunk_index != index {
+    self.active_hunk_index = index
+    self.did_change_active_hunk.fire(index)
+  }
+}
+
+///|
 priv enum DiffNavigationPane {
   ModifiedNavigationPane
 }
@@ -1535,7 +1653,7 @@ priv struct DiffNavigationRevealPlan {
 ///|
 fn navigation_reveal_range(
   range : @base_common.LineRange,
-  line_count : Int,
+  line_count : Int32,
 ) -> @base_common.Range {
   if range.is_empty() {
     // Empty sides are positions between physical lines. A code editor still
@@ -1553,8 +1671,8 @@ fn navigation_reveal_range(
 fn diff_navigation_reveal_plan(
   _layout : DiffEditorLayout,
   change : @diff.DetailedLineRangeMapping,
-  _original_line_count : Int,
-  modified_line_count : Int,
+  _original_line_count : Int32,
+  modified_line_count : Int32,
 ) -> DiffNavigationRevealPlan? {
   if change.modified.is_empty() && change.original.is_empty() {
     return None
@@ -1570,10 +1688,66 @@ fn diff_navigation_reveal_plan(
 
 ///|
 fn navigation_range_announcement(
+  language~ : @localization.Language = English,
   side : String,
   empty_kind : String,
   range : @base_common.LineRange,
 ) -> String {
+  match language {
+    SimplifiedChinese => {
+      let side = if side == "original" {
+        "原始内容"
+      } else {
+        "修改后内容"
+      }
+      return if range.is_empty() {
+        let kind = if empty_kind == "insertion" { "插入" } else { "删除" }
+        "\{side}的\{kind}位置在第 \{range.start_line_number} 行"
+      } else {
+        "\{side}第 \{range.start_line_number} 至 \{range.end_line_number_exclusive - 1} 行"
+      }
+    }
+    TraditionalChinese => {
+      let side = if side == "original" {
+        "原始內容"
+      } else {
+        "修改後內容"
+      }
+      return if range.is_empty() {
+        let kind = if empty_kind == "insertion" { "插入" } else { "刪除" }
+        "\{side}的\{kind}位置在第 \{range.start_line_number} 行"
+      } else {
+        "\{side}第 \{range.start_line_number} 至 \{range.end_line_number_exclusive - 1} 行"
+      }
+    }
+    Japanese => {
+      let side = if side == "original" {
+        "変更前の内容"
+      } else {
+        "変更後の内容"
+      }
+      return if range.is_empty() {
+        let kind = if empty_kind == "insertion" { "挿入" } else { "削除" }
+        "\{side}の\{kind}位置：\{range.start_line_number} 行"
+      } else {
+        "\{side}：\{range.start_line_number}〜\{range.end_line_number_exclusive - 1} 行"
+      }
+    }
+    Spanish => {
+      let side = if side == "original" { "original" } else { "modificado" }
+      return if range.is_empty() {
+        let kind = if empty_kind == "insertion" {
+          "inserción"
+        } else {
+          "eliminación"
+        }
+        "Punto de \{kind} en la línea \{range.start_line_number} del archivo \{side}"
+      } else {
+        "Archivo \{side}, líneas \{range.start_line_number} a \{range.end_line_number_exclusive - 1}"
+      }
+    }
+    English => ()
+  }
   if range.is_empty() {
     "\{side} \{empty_kind} anchor at line \{range.start_line_number}"
   } else {
@@ -1583,12 +1757,33 @@ fn navigation_range_announcement(
 }
 
 ///|
-fn diff_navigation_announcement(target : DiffNavigationTarget) -> String {
+fn diff_navigation_announcement(
+  language~ : @localization.Language = English,
+  target : DiffNavigationTarget,
+) -> String {
   let change = target.change
-  "Change \{target.change_index + 1} of \{target.change_count}; " +
-  navigation_range_announcement("original", "insertion", change.original) +
+  (match language {
+    SimplifiedChinese =>
+      "第 \{target.change_index + 1} 处更改，共 \{target.change_count} 处；"
+    TraditionalChinese =>
+      "第 \{target.change_index + 1} 處更改，共 \{target.change_count} 處；"
+    Japanese => "変更 \{target.change_index + 1}/\{target.change_count}；"
+    English => "Change \{target.change_index + 1} of \{target.change_count}; "
+    Spanish => "Cambio \{target.change_index + 1} de \{target.change_count}; "
+  }) +
+  navigation_range_announcement(
+    language~,
+    "original",
+    "insertion",
+    change.original,
+  ) +
   "; " +
-  navigation_range_announcement("modified", "deletion", change.modified)
+  navigation_range_announcement(
+    language~,
+    "modified",
+    "deletion",
+    change.modified,
+  )
 }
 
 ///|
@@ -1596,7 +1791,9 @@ fn DiffEditorWidget::announce_navigation_target(
   self : DiffEditorWidget,
   target : DiffNavigationTarget,
 ) -> Unit {
-  self.live_region.set_inner_html(diff_navigation_announcement(target))
+  self.live_region.set_inner_html(
+    diff_navigation_announcement(language=self.localization.language(), target),
+  )
 }
 
 ///|
@@ -1610,6 +1807,7 @@ fn DiffEditorWidget::reveal_navigation_target(
   ) else {
     return false
   }
+  self.set_active_hunk_index(Some(target.change_index))
   self.announce_navigation_target(target)
   true
 }
@@ -1673,12 +1871,14 @@ fn DiffEditorWidget::try_reveal_first_diff(self : DiffEditorWidget) -> Unit {
   }
   guard self.diff_state is Some(diff_state) else { return }
   self.pending_reveal_first_diff_generation = None
-  if !diff_state.mappings.is_empty() {
-    self.reveal_change(
-      diff_state.mappings[0].line_range_mapping,
-      source="diffEditor.revealFirstDiff",
-    )
-    |> ignore
+  let visible = diff_state.visible_mappings()
+  if !visible.is_empty() {
+    if self.reveal_change(
+        visible[0].line_range_mapping,
+        source="diffEditor.revealFirstDiff",
+      ) {
+      self.set_active_hunk_index(Some(0))
+    }
   }
 }
 
@@ -1725,12 +1925,15 @@ fn DiffEditorWidget::try_reveal_last_diff(self : DiffEditorWidget) -> Unit {
   }
   guard self.diff_state is Some(diff_state) else { return }
   self.pending_reveal_last_diff_generation = None
-  guard !diff_state.mappings.is_empty() else { return }
-  self.reveal_change(
-    diff_state.mappings[diff_state.mappings.length() - 1].line_range_mapping,
-    source="diffEditor.revealLastDiff",
-  )
-  |> ignore
+  let visible = diff_state.visible_mappings()
+  guard !visible.is_empty() else { return }
+  let hunks = diff_state.hunks()
+  if self.reveal_change(
+      visible[visible.length() - 1].line_range_mapping,
+      source="diffEditor.revealLastDiff",
+    ) {
+    self.set_active_hunk_index(Some(hunks.length() - 1))
+  }
 }
 
 ///|
@@ -1750,6 +1953,9 @@ pub fn DiffEditorWidget::reveal_last_diff(self : DiffEditorWidget) -> Unit {
 ///|
 pub fn DiffEditorWidget::reveal_next_change(self : DiffEditorWidget) -> Bool {
   guard self.view_model.get_model() is Some(model) else { return false }
+  if self.navigate_from_active_hunk {
+    return self.navigate_active_hunk(1, true)
+  }
   let current_line = self.editors.modified
     .get_position()
     .map_or(1, position => position.line_number)
@@ -1770,6 +1976,9 @@ pub fn DiffEditorWidget::reveal_next_change(self : DiffEditorWidget) -> Bool {
 pub fn DiffEditorWidget::reveal_next_change_without_wrap(
   self : DiffEditorWidget,
 ) -> Bool {
+  if self.navigate_from_active_hunk {
+    return self.navigate_active_hunk(1, false)
+  }
   let current_line = self.editors.modified
     .get_position()
     .map_or(1, position => position.line_number)
@@ -1785,6 +1994,9 @@ pub fn DiffEditorWidget::reveal_next_change_without_wrap(
 pub fn DiffEditorWidget::reveal_previous_change(
   self : DiffEditorWidget,
 ) -> Bool {
+  if self.navigate_from_active_hunk {
+    return self.navigate_active_hunk(-1, true)
+  }
   let current_line = self.editors.modified
     .get_position()
     .map_or(1, position => position.line_number)
@@ -1800,6 +2012,9 @@ pub fn DiffEditorWidget::reveal_previous_change(
 pub fn DiffEditorWidget::reveal_previous_change_without_wrap(
   self : DiffEditorWidget,
 ) -> Bool {
+  if self.navigate_from_active_hunk {
+    return self.navigate_active_hunk(-1, false)
+  }
   let current_line = self.editors.modified
     .get_position()
     .map_or(1, position => position.line_number)
@@ -1834,7 +2049,10 @@ fn DiffEditorWidget::apply_layout_dom(self : DiffEditorWidget) -> Unit {
         self.sash.set_attribute("aria-hidden", "true")
         self.sash.remove_attribute("tabindex")
       }
-      self.modified_host.set_attribute("aria-label", "Modified file")
+      self.modified_host.set_attribute(
+        "aria-label",
+        self.localization.text(ModifiedFile),
+      )
       self.original_host.set_attribute(
         "style",
         "flex-basis: \{ratio * 100.0}%;",
@@ -1854,9 +2072,14 @@ fn DiffEditorWidget::apply_layout_dom(self : DiffEditorWidget) -> Unit {
       self.sash.set_attribute("hidden", "")
       self.sash.set_attribute("aria-hidden", "true")
       self.sash.remove_attribute("tabindex")
-      self.modified_host.set_attribute("aria-label", "Modified file")
+      self.modified_host.set_attribute(
+        "aria-label",
+        self.localization.text(ModifiedFile),
+      )
       let overview_width = if self.options.overview_ruler { 30.0 } else { 0.0 }
-      let panes_width = (self.layout_state.width - overview_width).max(0.0)
+      let panes_width = (self.layout_state.width -
+      overview_width -
+      self.hunk_action_gutter_width()).max(0.0)
       let original_width = self.inline_original_width(
         self.editors.original.get_layout_info().decorations_left,
       )
@@ -1899,6 +2122,7 @@ pub fn DiffEditorWidget::layout(self : DiffEditorWidget) -> Unit {
     self.editor_options,
     self.options.diff_word_wrap,
     self.layout_state.actual_layout,
+    self.options.render_markdown_comments,
     self.options.handle_mouse_wheel,
   )
   self.apply_layout_dom()
@@ -1919,6 +2143,7 @@ pub fn DiffEditorWidget::dispose(self : DiffEditorWidget) -> Unit {
   if self.disposed {
     return
   }
+  self.set_line_widgets([])
   self.clear_diff_features_for_transition()
   self.disposed = true
   if self.resize_observer is Some(observer) {
@@ -1958,6 +2183,10 @@ pub fn DiffEditorWidget::dispose(self : DiffEditorWidget) -> Unit {
   self.has_valid_layout_box = false
   self.inline_original_strip_width = -1.0
   self.clear_pending_scroll_echoes()
+  self.clear_hunk_actions()
+  self.hunk_action_renderer = None
+  self.hunk_pointer_position = None
+  self.did_change_active_hunk.dispose()
   self.did_change_content_height.dispose()
   self.did_reveal_change.dispose()
   self.host.remove_child(self.root.as_node())

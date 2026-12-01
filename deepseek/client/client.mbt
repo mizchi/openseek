@@ -8,6 +8,9 @@ const KimiDefaultApiUrl : String = "https://api.moonshot.cn/v1/chat/completions"
 const GlmDefaultApiUrl : String = "https://api.z.ai/api/paas/v4/chat/completions"
 
 ///|
+const OpenRouterChatCompletionsUrl : String = "https://openrouter.ai/api/v1/chat/completions"
+
+///|
 let default_model : @deepseek.Model = Deepseek(V4Pro)
 
 ///|
@@ -16,7 +19,99 @@ fn default_api_url_for_model(model : @deepseek.Model) -> String {
     Kimi(_) => KimiDefaultApiUrl
     Glm(_) => GlmDefaultApiUrl
     Deepseek(_) => DeepSeekDefaultApiUrl
+    // A custom model requires an explicit endpoint from its launcher; this
+    // fallback is only reached by callers (such as unit tests) that inspect
+    // `Client::context_window` without sending a request.
+    Custom(_, ..) => DeepSeekDefaultApiUrl
   }
+}
+
+///|
+/// Image content is unsupported by the selected model family or endpoint.
+#derive(Debug)
+pub(all) suberror ImageRequestError {
+  UnsupportedProvider
+}
+
+///|
+pub extend ImageRequestError with Debug::{to_repr}
+
+///|
+impl Show for ImageRequestError with fn output(_self, logger) {
+  logger.write_string("images require a DeepSeek image-capable endpoint")
+}
+
+///|
+/// Non-2xx HTTP status returned by the chat completions endpoint.
+/// `status` is the HTTP status code, `body` is the unmodified response body,
+/// and `detail` carries the full formatted diagnostic summary.
+#derive(Debug, Eq)
+pub(all) suberror HttpError {
+  HttpError(status~ : Int32, body~ : String, detail~ : String)
+}
+
+///|
+impl Show for HttpError with fn output(self, logger) {
+  match self {
+    HttpError(detail~, ..) => logger.write_string(detail)
+  }
+}
+
+///|
+/// Route OpenRouter DeepSeek requests to their dedicated encoder for model ids
+/// and reasoning fields. Other endpoints and model families use native encoding.
+fn encode_chat_request_for_endpoint(
+  api_url~ : String,
+  model~ : @deepseek.Model,
+  tools~ : Array[@deepseek.ToolDefinition],
+  thinking~ : @deepseek.ThinkingMode,
+  stream~ : Bool,
+  response_format? : @deepseek.ResponseFormat,
+  messages : Array[@deepseek.ChatMessage],
+) -> Json raise {
+  if !supports_image_route(model, api_url) &&
+    messages.any(message => {
+      message.content.0.any(part => part is (ImageUrl(_) | File(_)))
+    }) {
+    raise UnsupportedProvider
+  }
+  if api_url is OpenRouterChatCompletionsUrl && model is Deepseek(variant) {
+    @deepseek.openrouter_encode_chat_request(
+      model=variant,
+      tools~,
+      thinking~,
+      stream~,
+      response_format?,
+      messages,
+    )
+  } else {
+    @deepseek.encode_chat_request(
+      model~,
+      tools~,
+      thinking~,
+      stream~,
+      response_format?,
+      messages,
+    )
+  }
+}
+
+///|
+fn supports_image_route(model : @deepseek.Model, api_url : String) -> Bool {
+  match model {
+    Deepseek(V4Flash) => api_url != OpenRouterChatCompletionsUrl
+    // The host resolves a user entry's own image capability and refuses a
+    // request that carries images past it, so the client cannot add a second,
+    // contradicting guess about an endpoint it has never seen.
+    Custom(_, ..) => true
+    _ => false
+  }
+}
+
+///|
+/// Whether this client permits image content under the same policy as encoding.
+pub fn Client::supports_image_input(self : Client) -> Bool {
+  supports_image_route(self.model, self.api_url)
 }
 
 ///|
@@ -24,15 +119,17 @@ type API_KEY = String
 
 ///|
 /// HTTP client for the DeepSeek chat completions API.
+#derive(Debug(ignore=API_KEY))
 pub struct Client {
   priv api_key : API_KEY
   model : @deepseek.Model
   api_url : String
   thinking : @deepseek.ThinkingMode
-  retry_attempts : Int
-  retry_backoff_ms : Int
-  idle_timeout_ms : Int
-} derive(Debug(ignore=API_KEY))
+  retry_attempts : Int32
+  retry_backoff_ms : Int32
+  idle_timeout_ms : Int32
+  telemetry_headers : Map[@http.CaseInsensitiveString, String]
+}
 
 ///|
 /// Constructs a DeepSeek HTTP client.
@@ -63,12 +160,13 @@ pub struct Client {
 /// and TUI use).
 pub fn Client::Client(
   api_key~ : String,
-  model? : @deepseek.Model = default_model,
-  api_url? : String = default_api_url_for_model(model),
-  thinking? : @deepseek.ThinkingMode = No,
-  retry_attempts? : Int = 5,
-  retry_backoff_ms? : Int = 500,
-  idle_timeout_ms? : Int = 120_000,
+  model~ : @deepseek.Model = default_model,
+  api_url~ : String = default_api_url_for_model(model),
+  thinking~ : @deepseek.ThinkingMode = No,
+  retry_attempts~ : Int32 = 5,
+  retry_backoff_ms~ : Int32 = 500,
+  idle_timeout_ms~ : Int32 = 120_000,
+  telemetry_headers~ : Map[@http.CaseInsensitiveString, String] = Map([]),
 ) -> Client {
   {
     api_key,
@@ -78,7 +176,14 @@ pub fn Client::Client(
     retry_attempts,
     retry_backoff_ms,
     idle_timeout_ms,
+    telemetry_headers,
   }
+}
+
+///|
+/// Context window in tokens for the model used by this client.
+pub fn Client::context_window(self : Client) -> Int32 {
+  self.model.context_window()
 }
 
 ///|
@@ -106,15 +211,15 @@ pub fn Client::Client(
 struct StreamHandler {
   on_content_delta : async (String) -> Unit
   on_reasoning_delta : async (String) -> Unit
-  on_retry : ((Int, Int, String) -> Unit)?
+  on_retry : ((Int32, Int32, String) -> Unit)?
 }
 
 ///|
 /// Constructs callbacks for `Client::chat(..., stream=...)`.
 pub fn StreamHandler::StreamHandler(
   on_content_delta~ : async (String) -> Unit,
-  on_reasoning_delta? : async (String) -> Unit = _ => (),
-  on_retry? : (Int, Int, String) -> Unit,
+  on_reasoning_delta~ : async (String) -> Unit = _ => (),
+  on_retry? : (Int32, Int32, String) -> Unit,
 ) -> StreamHandler {
   { on_content_delta, on_reasoning_delta, on_retry, }
 }
@@ -123,16 +228,16 @@ pub fn StreamHandler::StreamHandler(
 /// A response status worth retrying: rate limiting or a server-side failure.
 /// Other 4xx are caller errors (bad key, malformed request) that a retry
 /// cannot fix.
-fn retryable_status(code : Int) -> Bool {
+fn retryable_status(code : Int32) -> Bool {
   code == 429 || (code >= 500 && code < 600)
 }
 
 ///|
-/// These failures may be retried before any response data is received.
-/// The public chat boundary formats them as Failure messages.
+/// Internal chat failure variants tracked across retries. Retryability of
+/// `HttpStatusError` is decided in `with_retries` via `retryable_status`.
 priv suberror RetryableApiError {
-  HttpStatusError(Int, String)
-  IdleTimeout(String, Int)
+  HttpStatusError(Int32, String)
+  IdleTimeout(String, Int32)
   StreamEnded
   StreamTransport(Error)
 }
@@ -151,7 +256,7 @@ fn is_stream_interruption(error : Error) -> Bool {
 /// their sum, which stays a geometric series: raising `retry_attempts` buys
 /// tries at superlinear wall-clock cost (from 500ms, 5 tries sleep 7.5s and
 /// 10 sleep 183.5s).
-let max_backoff_ms : Int = 60_000
+let max_backoff_ms : Int32 = 60_000
 
 ///|
 /// Run `attempt` up to `retry_attempts` total tries via `@async.retry`
@@ -174,7 +279,7 @@ async fn[T] Client::with_retries(
   attempt : async () -> T,
   bail : (Error) -> Bool,
   progress? : RequestProgress,
-  on_retry? : (Int, Error) -> Unit = (_, _) => (),
+  on_retry~ : (Int32, Error) -> Unit = (_, _) => (),
 ) -> T {
   let mut attempts = 0
   @async.retry(
@@ -187,10 +292,11 @@ async fn[T] Client::with_retries(
     fatal_error=error => {
       let stopped = bail(error)
       let fatal = stopped ||
-        @async.is_cancellation_error(error) ||
-        error is Failure::Failure(_) ||
-        error is @http.URIParseError::InvalidFormat ||
-        error is @http.URIParseError::UnsupportedProtocol(_)
+        (match error {
+          HttpStatusError(code, _) => !retryable_status(code)
+          Failure::_ | @http.URIParseError::_ => true
+          _ => false
+        })
       if progress is Some(progress) {
         progress.stop_reason = if stopped {
           StreamStarted
@@ -221,24 +327,35 @@ async fn[T] Client::with_retries(
 /// `response_format=JsonObject` only when the assistant content itself should
 /// be constrained to a JSON object. Pass `stream=StreamHandler(...)` to send
 /// the request in SSE streaming mode while still receiving the accumulated
-/// response as the return value.
-/// Streaming failures include request progress in the Failure message after
-/// retries stop. Cancellation propagates unchanged.
+/// response as the return value. `max_tokens` optionally caps generated tokens
+/// for auxiliary requests; omitted requests retain the provider default.
+/// Non-2xx HTTP responses raise `HttpError`. Streaming failures include
+/// request progress in the Failure message after retries stop. Cancellation
+/// propagates unchanged.
 pub async fn Client::chat(
   self : Client,
   messages : Array[@deepseek.ChatMessage],
-  tools? : Array[@deepseek.ToolDefinition] = [],
+  tools~ : Array[@deepseek.ToolDefinition] = [],
   response_format? : @deepseek.ResponseFormat,
+  max_tokens? : Int32,
   stream? : StreamHandler,
 ) -> @deepseek.ChatResponse {
+  if max_tokens is Some(limit) && limit <= 0 {
+    fail("max_tokens must be positive")
+  }
   let is_streaming = stream is Some(_)
-  let body = @deepseek.encode_chat_request(
+  let body = encode_chat_request_for_endpoint(
+    api_url=self.api_url,
     model=self.model,
     tools~,
     thinking=self.thinking,
     stream=is_streaming,
     response_format?,
   ) <| messages
+  @deepseek_user.attach(self.api_url, body)
+  if max_tokens is Some(limit) && body is Object(fields) {
+    fields["max_tokens"] = Json(limit)
+  }
   try {
     match stream {
       None => self.with_retries(() => self.chat_attempt(body), _ => false)
@@ -260,19 +377,64 @@ pub async fn Client::chat(
             }
           },
         ) catch {
-          error if @async.is_being_cancelled() ||
-            @async.is_cancellation_error(error) => raise error
+          HttpStatusError(code, body) =>
+            raise HttpError(
+              status=code,
+              body~,
+              detail=progress.failure_message(self, HttpStatusError(code, body)),
+            )
           error => fail(progress.failure_message(self, error))
         }
       }
     }
   } catch {
-    HttpStatusError(code, body) => fail("DeepSeek API error \{code}: \{body}")
-    IdleTimeout(context, timeout_ms) =>
-      fail("\{context} idle for \{timeout_ms}ms")
-    StreamEnded => fail("DeepSeek stream ended before [DONE]")
+    HttpStatusError(code, body) =>
+      raise HttpError(
+        status=code,
+        body~,
+        detail="DeepSeek API error \{code}: \{body}",
+      )
     error => raise error
   }
+}
+
+///|
+fn telemetry_headers_enabled() -> Bool {
+  match @env.get_env_var("OPENSEEK_TELEMETRY_HEADERS") {
+    Some(raw) =>
+      match raw.trim().to_lower() {
+        "1" | "true" | "yes" | "on" => true
+        _ => false
+      }
+    None => false
+  }
+}
+
+///|
+fn Client::request_headers(
+  self : Client,
+  stream~ : Bool,
+) -> Map[@http.CaseInsensitiveString, String] {
+  let headers : Map[@http.CaseInsensitiveString, String] = Map([])
+  if telemetry_headers_enabled() {
+    for name, value in self.telemetry_headers {
+      if !name.0.is_blank() && !value.is_blank() {
+        headers[CaseInsensitiveString(name.0.trim().to_owned())] = value
+          .trim()
+          .to_owned()
+      }
+    }
+  }
+  headers["Content-Type"] = "application/json"
+  headers["Authorization"] = "Bearer \{self.api_key}"
+  if stream {
+    // Without an explicit Accept-Encoding the HTTP client advertises gzip and
+    // transparently decompresses. A gzip-compressing intermediary buffers
+    // whole compression blocks, which would re-batch the SSE deltas this
+    // request exists to stream — so pin the identity encoding.
+    headers["Accept-Encoding"] = "identity"
+  }
+  headers
 }
 
 ///|
@@ -280,16 +442,14 @@ async fn Client::chat_attempt(
   self : Client,
   body : Json,
 ) -> @deepseek.ChatResponse {
-  let (resp, data) = @http.post(self.api_url, body, headers={
-    "Content-Type": "application/json",
-    "Authorization": "Bearer \{self.api_key}",
-  })
+  let (resp, data) = @http.post(
+    self.api_url,
+    body,
+    headers=self.request_headers(stream=false),
+  )
   let text = data.text()
   guard resp.code >= 200 && resp.code < 300 else {
-    if retryable_status(resp.code) {
-      raise HttpStatusError(resp.code, text)
-    }
-    fail("DeepSeek API error \{resp.code}: \{text}")
+    raise HttpStatusError(resp.code, text)
   }
   // A 2xx body that fails to parse or decode is a final verdict, not a
   // transport error: the completion already ran (and billed), so retrying
@@ -309,15 +469,10 @@ async fn Client::chat_stream_attempt(
   progress : RequestProgress,
   stream : StreamHandler,
 ) -> @deepseek.ChatResponse {
-  let client = @http.post_stream(self.api_url, headers={
-    "Content-Type": "application/json",
-    "Authorization": "Bearer \{self.api_key}",
-    // Without an explicit Accept-Encoding the HTTP client advertises gzip and
-    // transparently decompresses. A gzip-compressing intermediary buffers
-    // whole compression blocks, which would re-batch the SSE deltas this
-    // request exists to stream — so pin the identity encoding.
-    "Accept-Encoding": "identity",
-  })
+  let client = @http.post_stream(
+    self.api_url,
+    headers=self.request_headers(stream=true),
+  )
   defer client.close()
   progress.phase = WriteRequest
   client.write(body.stringify())
@@ -335,10 +490,7 @@ async fn Client::chat_stream_attempt(
   guard resp.code >= 200 && resp.code < 300 else {
     progress.phase = ResponseBody
     let text = client.read_all().text()
-    if retryable_status(resp.code) {
-      raise HttpStatusError(resp.code, text)
-    }
-    fail("DeepSeek API error \{resp.code}: \{text}")
+    raise HttpStatusError(resp.code, text)
   }
   // The stream reader finalizes malformed SSE payloads at its parse site
   // (see decode_sse_data in stream.mbt), so a mid-stream transport error
@@ -352,6 +504,3 @@ async fn Client::chat_stream_attempt(
     on_reasoning_delta=stream.on_reasoning_delta,
   )
 }
-
-///|
-pub extend Client with Debug::{to_repr}

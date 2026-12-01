@@ -19,7 +19,7 @@ let pending_requests : Map[String, PendingProtocolRequest] = Map([])
 let cancelled_request_ids : Map[String, Unit] = Map([])
 
 ///|
-let request_counter : Ref[Int] = Ref(0)
+let request_counter : Ref[Int32] = Ref(0)
 
 ///|
 /// Sends a client packet over the live protocol socket. Installed at mount
@@ -43,20 +43,18 @@ fn next_request_id(prefix : String) -> String {
 ///|
 /// Sends a request packet and suspends until the response with the same id
 /// arrives. Correlation is by request id, so two in-flight requests of the
-/// same kind can no longer cross. The reject continuation is never called;
-/// failures resolve as `RemoteError` packets instead.
+/// same kind can no longer cross. Failures resolve as `RemoteError` packets.
 async fn protocol_request(
   prefix : String,
   make_packet : (String) -> @remote_protocol.ClientPacket,
-  token? : @language.CancellationToken = @language.CancellationToken::none(),
+  token~ : @language.CancellationToken = @language.CancellationToken::none(),
 ) -> @remote_protocol.ServerPacket noraise {
   let id = next_request_id(prefix)
   if token.is_cancellation_requested() {
     return cancelled_protocol_response(id)
   }
-  @js.suspend((
+  @base_browser.wait_callback((
     resolve : (@remote_protocol.ServerPacket) -> Unit,
-    _reject : (Error) -> Unit,
   ) => {
     let pending : PendingProtocolRequest = {
       resolve,
@@ -158,10 +156,7 @@ fn resolve_pending_response(packet : @remote_protocol.ServerPacket) -> Bool {
 /// providers resolve instead of leaking.
 fn fail_pending_requests(message : String) -> Unit {
   cancelled_request_ids.clear()
-  let ids : Array[String] = []
-  for id, _pending in pending_requests {
-    ids.push(id)
-  }
+  let ids : Array[String] = [ for id, _ in pending_requests => id ]
   for id in ids {
     match pending_requests.get(id) {
       Some(pending) => {

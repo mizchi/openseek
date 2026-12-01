@@ -1,14 +1,4 @@
 ///|
-/// The command to prepare for source-write-sandboxed execution.
-///
-/// `Shell` runs command text through the platform shell. `Exec` runs a program
-/// with an already-tokenized argument vector and introduces no shell.
-pub(all) enum Command {
-  Shell(String)
-  Exec(String, Array[String])
-}
-
-///|
 /// One prepared source-write-sandboxed invocation. Its process command and
 /// denial subjects stay together so output is always classified against the
 /// profile that produced it.
@@ -18,20 +8,16 @@ struct SandboxedCommand {
   /// enforcement is available, this is the platform's `sandbox-exec` binary.
   program : String
   /// Companion argument vector for `program`: the generated profile followed
-  /// by either the platform-shell invocation or the requested `Exec`
-  /// program/argv. For example, `Shell("moon check")` prepares approximately
+  /// by the requested program and its argv, with no shell in between. For
+  /// example, preparing `"moon", ["check"]` yields approximately
   /// `program = "/usr/bin/sandbox-exec"` with
-  /// `args = ["-p", "<profile>", "sh", "-c", "moon check"]` on macOS.
+  /// `args = ["-f", "<profile path>", "moon", "check"]`.
   args : Array[String]
   /// The paths a denial from this profile may name — protected directories and
   /// basenames — which is how one is told apart from a permission error this
   /// sandbox did not cause. Derived from the same profile encoded in `args`, so
   /// denial reporting cannot use metadata from another run.
   denial_subjects : Array[String]
-  /// True only for the ordinary source-readonly profile with no writable
-  /// subtree. A trusted source writer can escape this profile by running as a
-  /// standalone shell command; worker and scratch-lab profiles cannot.
-  plain_source_readonly : Bool
   /// What to tell the model when this command's output reports a denial. Held
   /// per command rather than picked by the caller, because the profiles deny
   /// different things: the source-readonly one denies source writes, the worker
@@ -40,7 +26,7 @@ struct SandboxedCommand {
 }
 
 ///|
-/// Prepare `command` under the source-write sandbox for `workspace_root`, or
+/// Prepare `program args` under the source-write sandbox for `workspace_root`, or
 /// return `None` when this process cannot enforce one — `sandbox-exec` missing,
 /// the availability probe failing, or a nested sandbox that forbids
 /// re-sandboxing. `None` means exactly "enforcement unavailable"; the fallback
@@ -50,17 +36,27 @@ struct SandboxedCommand {
 /// protection.
 ///
 /// The root is resolved to its real path here, because the kernel matches
-/// profile rules against realpaths. The rules are built from the tree as it
-/// exists now — renaming the root or subtree afterwards makes them stale, so
-/// prepare the command close to where it runs.
+/// profile rules against realpaths. The rules name the root and subtree as they
+/// resolve now — renaming either afterwards makes them stale, so prepare the
+/// command close to where it runs.
 ///
 /// `writable_subtree` re-allows writes below one directory — a scratch lab or
 /// throwaway build directory — via a last-match-wins allow rule. It is resolved
 /// too; when resolution fails the unresolved path is used, which can only
 /// under-allow, never over-allow.
+///
+/// `profile_path` is a caller-owned file in an existing temporary directory.
+/// The generated profile is written there and passed with `sandbox-exec -f`,
+/// the transport the worker profile needs for its list of denied roots.
+/// Keep the file until `sandbox-exec` has loaded it; retaining it until the
+/// command exits avoids racing that load. Its final rule denies writes to the
+/// profile even inside a writable lab. Prepare again before a new spawn.
+/// A write failure raises rather than disabling protection.
 pub async fn SandboxedCommand::create_if_available(
-  workspace_root : String,
-  command : Command,
+  program : String,
+  args : Array[String],
+  workspace_root~ : String,
+  profile_path~ : String,
   writable_subtree? : String,
 ) -> SandboxedCommand? {
   // Inputs are validated BEFORE the availability probe, so a caller bug is
@@ -69,10 +65,7 @@ pub async fn SandboxedCommand::create_if_available(
   let real_root = @fs.realpath(workspace_root)
   let subtree = match writable_subtree {
     Some(dir) => {
-      let real_dir = @fs.realpath(dir) catch {
-        error if @async.is_being_cancelled() => raise error
-        _ => dir
-      }
+      let real_dir = @fs.realpath(dir) catch { _ => dir }
       let normalized = @workspace_path.strip_trailing_slash(
         @path.Path(real_dir).normalize().to_string(),
       )
@@ -91,17 +84,13 @@ pub async fn SandboxedCommand::create_if_available(
     real_root,
     writable_lab?=subtree,
   )
-  let args = match command {
-    Shell(cmd) => sandbox_exec_args(data.profile, cmd)
-    Exec(program, args) => ["-p", data.profile, program, ..args]
-  }
+  let profile_path = write_profile_file(data.profile, profile_path)
   Some({
     program: SandboxExecPath,
-    args,
+    args: sandbox_exec_file_args(profile_path, program, args),
     // Copied: the profile cache hands out its own array, and this command must
     // keep classifying with the subjects of the profile it actually runs under.
     denial_subjects: data.denial_subjects.copy(),
-    plain_source_readonly: subtree is None,
     denial_feedback: source_write_denial_feedback,
   })
 }
@@ -136,13 +125,4 @@ pub fn SandboxedCommand::output_reports_denial(
 /// one that actually refused.
 pub fn SandboxedCommand::denial_feedback(self : SandboxedCommand) -> String {
   self.denial_feedback
-}
-
-///|
-/// Whether this command uses the ordinary source-readonly profile, where a
-/// normally trusted source writer may succeed when retried by itself.
-pub fn SandboxedCommand::allows_standalone_trusted_writer(
-  self : SandboxedCommand,
-) -> Bool {
-  self.plain_source_readonly
 }

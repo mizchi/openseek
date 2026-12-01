@@ -14,12 +14,13 @@
 ///|
 fn reference_location(
   uri : String,
-  start_line : Int,
-  start_column : Int,
-  end_line : Int,
-  end_column : Int,
+  start_line : Int32,
+  start_column : Int32,
+  end_line : Int32,
+  end_column : Int32,
 ) -> @language.Location {
   {
+    is_test: None,
     uri: try! @base_common.Uri::parse(uri),
     range: Range(start_line, start_column, end_line, end_column),
   }

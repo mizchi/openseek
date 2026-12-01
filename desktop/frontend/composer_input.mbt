@@ -1,4 +1,18 @@
 ///|
+/// One stable composer slot shared by both conversation providers.
+fn Model::connection_banner(self : Model) -> @composer.ContextComponent {
+  @composer.ConnectionBanner(
+    device_name=if !self.is_desktop &&
+      self.focused_device() is Some(device) &&
+      device.reconnect_failures > 0 {
+      Some(self.focused_device_name())
+    } else {
+      None
+    },
+  )
+}
+
+///|
 /// Project the root application state into the composer's fixed package
 /// boundary. This method is the only place where composer availability and
 /// surrounding root-owned presentation are derived from `Model`.
@@ -7,6 +21,9 @@
 /// simply does not place it — so a model with no conversation projects a
 /// dormant composer rather than inventing one to draft against.
 fn Model::composer_input(self : Model) -> @composer.Input {
+  if self.cloud_composer_input() is Some(input) {
+    return input
+  }
   guard self.active_conversation() is Some(conv) else {
     return self.dormant_composer_input()
   }
@@ -16,33 +33,43 @@ fn Model::composer_input(self : Model) -> @composer.Input {
     session: conv.session_id,
   }
   let identity : @composer.Identity = {
-    owner,
-    archive_generation: self.composer_entry_retirements.length(),
+    owner: @interop.Host(owner),
+    archive_generation: self.composer_entry_changes.length(),
   }
   let checkout_ready = checkout is Some(value) && value.is_ready()
+  let queue_save_pending = conv.saving_queue_edit()
+  let semantic_selection_pending = conv.pending_semantic_submission is Some(_)
   // Sending needs a live engine and a workspace to run in — nothing about the
   // transcript. The record is what the turn writes, not a precondition for
   // starting one, so a reload in flight or a failed one never gates Send.
-  let root_ready = self.bridge_state() is Connected &&
+  let root_ready = conv.prompt_ready() &&
+    self.bridge_state() is Connected &&
     self.api_ready() &&
+    self.conversation_model_ready(conv.engine_model) &&
     checkout_ready
   let primary_action : @composer.PrimaryAction = if conv.is_running() {
     @composer.Running(
       queue_available=true,
       steer_available=root_ready &&
+        !semantic_selection_pending &&
         conv.run is Open(stage~, ..) &&
         !(stage is Cancelling),
       can_stop=can_stop(conv),
-      submit=if conv.queue_edit_id is Some(_) {
+      submit=if conv.queue_edit is Some(_) {
         @composer.SaveQueue
-      } else if self.followup_behavior is FollowupQueue {
+      } else if self.followup_behavior() is FollowupQueue {
         @composer.Queue
       } else {
         @composer.Steer
       },
     )
   } else {
-    @composer.Send(available=root_ready && conv.compaction is NotCompacting)
+    @composer.Send(
+      available=root_ready &&
+        !semantic_selection_pending &&
+        !queue_save_pending &&
+        conv.controls.compaction is NotCompacting,
+    )
   }
   let status : Array[@composer.StatusComponent] = [
     @composer.ModelStatus(self.openseek_model_chip(conv)),
@@ -50,6 +77,13 @@ fn Model::composer_input(self : Model) -> @composer.Input {
   if self.openseek_reasoning_chip(conv) is Some(control) {
     status.push(@composer.ReasoningStatus(control))
   }
+  status.push(
+    @composer.ApprovalStatus({
+      mode: self.approval_for(conv.device, conv.session_id),
+      open: self.select_menu is Some(OpenSeekApprovalMenu),
+      enabled: !conv.is_running(),
+    }),
+  )
   if conv.git_presentation() is Some(presentation) {
     status.push(
       @composer.GitStatus({ presentation, open: self.git_details_open, }),
@@ -62,14 +96,7 @@ fn Model::composer_input(self : Model) -> @composer.Input {
   // projects only typed state, so no caller-owned DOM or command can alter
   // the component's child ordering.
   let context : Array[@composer.ContextComponent] = [
-    @composer.ConnectionBanner(
-      device_name=if self.console is Some(_) &&
-        self.bridge_state() is BridgeLost(_) {
-        Some(self.focused_device_name())
-      } else {
-        None
-      },
-    ),
+    self.connection_banner(),
     // Sub-runs dock here rather than at the transcript's tail: a child turn's
     // progress is live run status that no durable event describes, and the
     // scroller shows only what the record can place. The plan is the mirror
@@ -80,15 +107,58 @@ fn Model::composer_input(self : Model) -> @composer.Input {
   // availability, and the top-bar status is owned by the run state — without
   // this notice a dismissed setup modal leaves a greyed Send with no
   // explanation and no way back to the form.
+  if !conv.prompt_ready() {
+    context.push(
+      @composer.ApiSetupNotice(
+        text=self
+          .host_settings_error()
+          .unwrap_or(@settings.text(self.locale, LoadingSettings)),
+      ),
+    )
+  }
+  // A model this host cannot run is not swapped for another one behind the
+  // user's back: Send stays out of reach until the entry is re-added, one of
+  // the endpoint's own models is picked, or the provider changes back.
+  match self.model_availability(conv.engine_model) {
+    ModelEntryDeleted =>
+      context.push(
+        @composer.ApiSetupNotice(
+          text=@settings.text(self.locale, ModelDeletedNotice),
+        ),
+      )
+    ModelNotOnEndpoint =>
+      context.push(
+        @composer.ApiSetupNotice(
+          text=@settings.text(self.locale, ModelNotOnEndpointNotice),
+        ),
+      )
+    ModelNoneSaved =>
+      context.push(
+        @composer.ApiSetupNotice(
+          text=@settings.text(self.locale, CustomModelsMissingNotice),
+        ),
+      )
+    ModelReady => ()
+  }
   if self.api_setup_banner_visible() {
-    let text = if self.settings_status() is SetupRequired {
-      "No endpoint URL configured — Send is disabled."
-    } else if self.api_provider is Glm {
-      "No GLM API key configured — Send is disabled."
+    let text = if self.api_provider() is MoonBit365 {
+      shell_text(self.locale, NoMoonBit365Account)
+    } else if self.settings_status() is SetupRequired {
+      shell_text(self.locale, NoEndpoint)
+    } else if self.api_provider() is Glm {
+      shell_text(self.locale, NoGlmKey)
+    } else if self.api_provider() is OpenRouter {
+      shell_text(self.locale, NoOpenRouterKey)
     } else {
-      "No DeepSeek API key configured — Send is disabled."
+      shell_text(self.locale, NoDeepSeekKey)
     }
     context.push(@composer.ApiSetupNotice(text~))
+  }
+  if self.balance_notice() is Some(notice) {
+    context.push(notice)
+  }
+  if self.moonbit365_privacy_notice_visible() {
+    context.push(@composer.MoonBit365PrivacyNotice)
   }
   // First among the notices, because it is the only one the turn is waiting
   // on: everything else here is advice, and this is a question with a tool
@@ -98,6 +168,14 @@ fn Model::composer_input(self : Model) -> @composer.Input {
       @composer.ApprovalRequest({
         tool_name: pending.tool_name,
         detail: pending.detail,
+        target_label: if pending.tool_name == "session.send" &&
+          self.focused_device() is Some(device) &&
+          device.sessions.iter().find_first(item => item.id == pending.detail)
+          is Some(item) {
+          item.title
+        } else {
+          None
+        },
         body: pending.body,
         answered: pending.answered,
       }),
@@ -109,42 +187,71 @@ fn Model::composer_input(self : Model) -> @composer.Input {
   if !steering.is_empty() {
     context.push(
       @composer.PendingSteerPanel(
-        items=steering.map(steer => user_display_text(steer.content)),
+        items=steering.map(steer => {
+          id: steer.submission_id,
+          content: user_display_text(steer.content) +
+          (if steer.images.is_empty() { "" } else { " [Image]" }),
+        }),
       ),
     )
   }
   let queued_items : Array[@composer.QueuedInput] = []
   let interactive = conv.run is Open(stage~, ..) && !(stage is Cancelling)
   for item in conv.queued_inputs {
-    if steering.iter().any(input => input.submission_id == item.id) {
+    if steering.any(input => input.submission_id == item.id) {
       continue
     }
-    let queueing = conv.pending_steers
-      .iter()
-      .any(input => {
-        input.behavior is FollowupQueue && input.submission_id == item.id
-      })
+    let queueing = conv.pending_steers.any(input => {
+      input.behavior is FollowupQueue && input.submission_id == item.id
+    })
     queued_items.push({
       id: item.id,
-      content: user_display_text(item.content),
+      content: user_display_text(item.content) +
+      (if item.images.is_empty() { "" } else { " [Image]" }),
       state: if queueing {
         @composer.Queueing
       } else {
         @composer.Queued(
-          editing=conv.queue_edit_id == Some(item.id),
+          editing=conv.queue_edit is Some(edit) && edit.id() == item.id,
           interactive~,
+          steer_available=true,
         )
       },
     })
   }
   if !queued_items.is_empty() {
-    context.push(@composer.QueuedInputPanel(items=queued_items))
+    context.push(
+      @composer.QueuedInputPanel(
+        items=queued_items,
+        enabled=!queue_save_pending,
+      ),
+    )
   }
-  match conv.compaction {
+  if !conv.shell_commands.is_empty() {
+    context.push(
+      @composer.ShellCommandsRunning(
+        commands=conv.shell_commands.map(pending => pending.command),
+      ),
+    )
+  }
+  match conv.controls.compaction {
     Requested | Compacting =>
       context.push(@composer.CompactionNotice(queued=false))
     Queued => context.push(@composer.CompactionNotice(queued=true))
     NotCompacting => ()
+  }
+  // A turn that stops at the model's context ceiling ends without an answer
+  // in the transcript: the engine checkpoints instead of replying, and the
+  // next turn carries the work on from that summary. Say so where the person
+  // is about to type, next to the offer that sends the next turn.
+  if conv.run is NoRun(ended~) &&
+    ended is Some(RunFinished(ContextYield)) &&
+    conv.controls.compaction is NotCompacting {
+    context.push(
+      @composer.ContextYieldNotice(
+        continue_available=root_ready && conv.draft_empty(),
+      ),
+    )
   }
   match checkout {
     None => context.push(@composer.WorktreePlacementNotice)
@@ -157,38 +264,23 @@ fn Model::composer_input(self : Model) -> @composer.Input {
       )
     Some(_) => ()
   }
-  let pending : @composer.GoalPending? = conv.goal_pending.map(command => {
-    match command.request {
-      Setting(text) => @composer.GoalSetting(text)
-      Clearing => @composer.GoalClearing
-    }
-  })
   let file_index = self.composer_file_index()
   {
     identity,
-    draft: { task: conv.task, mentions: conv.mentions, },
+    draft: { images: conv.images, task: conv.task, mentions: conv.mentions, },
     // The outer run heartbeat and child-run lanes are both typed live status,
     // rendered by the composer above the draft rather than persisted into the
     // transcript.
-    run: conv.run_heartbeat(),
-    goal: {
-      draft: conv.goal_edit.map(edit => edit.draft),
-      standing: conv.goal,
-      pending,
-    },
-    slash_commands: [
-      {
-        label: "/compact",
-        detail: "Summarize and shrink this conversation's context",
-        command: "compact",
-      },
-      {
-        label: "/goal",
-        detail: "Set or clear this conversation's standing goal",
-        command: "goal",
-      },
-    ],
+    goal: conv.controls.input(),
+    slash_commands: self.openseek_commands(
+      editing_queue=conv.queue_edit is Some(_),
+    ),
+    // Editing a queued message rewrites that message; it never runs one.
+    shell_available: conv.queue_edit is None,
+    history: conv.sent_prompts(shell=conv.queue_edit is None),
     root: self.conversation_root(conv),
+    cloud_access: None,
+    staged_attachments: [],
     installed_skills: self.installed_skills,
     context_generation: self.composer_context_generation,
     turn_id: match conv.run {
@@ -196,28 +288,58 @@ fn Model::composer_input(self : Model) -> @composer.Input {
       _ => None
     },
     submission_sequence: self.submission_sequence,
-    retirements: self.composer_entry_retirements,
+    entry_changes: self.composer_entry_changes,
+    prediction: conv.prediction,
+    prediction_source: if self.screen is Chat &&
+      root_ready &&
+      conv.run is NoRun(ended~) &&
+      conv.controls.compaction is NotCompacting &&
+      conv.queued_inputs.is_empty() &&
+      conv.pending_steers.is_empty() &&
+      conv.shell_commands.is_empty() &&
+      conv.controls.edit is None &&
+      conv.queue_edit is None &&
+      conv.watermark > 0 {
+      @engine_session.prediction_source(
+        conv.prediction,
+        conv.watermark,
+        completed=ended is Some(RunFinished(Completed)),
+      )
+    } else {
+      None
+    },
     file_candidates: self.file_search().candidates,
     open_files: self.live_editor_files(),
-    active_file: @dock.active_file(self.dock),
+    active_file: self.active_workspace_file(),
     file_index,
     presentation: {
+      // Custom models accept images by default; built-in tiers keep their route rule.
+      images_enabled: self.conversation_model_ready(conv.engine_model) &&
+      (
+        conv.engine_model is Custom(_) ||
+        (
+          conv.engine_model is Deepseek(V4Flash) &&
+          self.api_provider() is (Deepseek | Custom)
+        )
+      ),
       context,
       status,
-      placeholder: if conv.goal_edit is Some(_) {
-        "Describe the standing goal for this conversation — Enter sets it, Esc cancels."
-      } else if conv.queue_edit_id is Some(_) {
-        "Edit the queued message — Enter saves it."
+      placeholder: if conv.controls.edit is Some(_) {
+        shell_text(self.locale, GoalPlaceholder)
+      } else if conv.queue_edit is Some(_) {
+        shell_text(self.locale, EditQueuePlaceholder)
       } else if conv.is_running() {
-        if self.followup_behavior is FollowupQueue {
-          "Queue a follow-up for the next turn."
+        if self.followup_behavior() is FollowupQueue {
+          shell_text(self.locale, QueuePlaceholder)
         } else {
-          "Steer the running task — your message joins it at the next step."
+          shell_text(self.locale, SteerPlaceholder)
         }
       } else {
-        "Ask SeekMoon to inspect, edit, or explain this workspace."
+        shell_text(self.locale, AskPlaceholder)
       },
-      disabled: false,
+      // Freeze submissions while their snapshot or queue mutation is in
+      // flight, so a later edit cannot be cleared by an earlier response.
+      disabled: semantic_selection_pending || queue_save_pending,
       primary_action,
     },
   }
@@ -255,15 +377,17 @@ fn Model::codex_composer_input(self : Model) -> @composer.Input {
   } else {
     @files.Search([], [], None)
   }
-  self.codex.composer_input({
+  let input = self.codex.composer_input(locale=self.locale, {
     channel: self.focused,
     // The model state is root-built because a cross-agent pick on a
     // composing draft leaves the Codex package entirely. The resulting
     // action still returns through the shared composer's typed route.
     model_control: self.codex_model_chip(),
     reasoning_control: self.codex.reasoning_effort_chip(
-      self.select_menu == Some(CodexReasoningMenu),
+      locale=self.locale,
+      self.select_menu is Some(CodexReasoningMenu),
     ),
+    permission_menu_open: self.select_menu is Some(CodexPermissionMenu),
     file_candidates: search.candidates,
     open_files: if workspace_ready {
       self.live_editor_files()
@@ -271,7 +395,7 @@ fn Model::codex_composer_input(self : Model) -> @composer.Input {
       []
     },
     active_file: if workspace_ready {
-      @dock.active_file(self.dock)
+      self.active_workspace_file()
     } else {
       None
     },
@@ -281,6 +405,39 @@ fn Model::codex_composer_input(self : Model) -> @composer.Input {
       @composer.FileIndexEmpty(epoch=self.file_panel.request_epoch)
     },
   })
+  let input = {
+    ..input,
+    presentation: {
+      ..input.presentation,
+      context: [self.connection_banner(), ..input.presentation.context],
+      primary_action: if self.bridge_state() is Connected {
+        input.presentation.primary_action
+      } else {
+        match input.presentation.primary_action {
+          Send(..) => @composer.Send(available=false)
+          SaveQueuedInput(..) => @composer.SaveQueuedInput(available=false)
+          Running(submit~, ..) =>
+            @composer.Running(
+              submit~,
+              steer_available=false,
+              can_stop=false,
+              queue_available=false,
+            )
+        }
+      },
+    },
+  }
+  if self.codex_project_adoption_pending() {
+    {
+      ..input,
+      presentation: {
+        ..input.presentation,
+        primary_action: @composer.Send(available=false),
+      },
+    }
+  } else {
+    input
+  }
 }
 
 ///|
@@ -290,24 +447,33 @@ fn Model::codex_composer_input(self : Model) -> @composer.Input {
 fn Model::dormant_composer_input(self : Model) -> @composer.Input {
   {
     identity: {
-      owner: { channel: self.focused, session: self.active_session, },
-      archive_generation: self.composer_entry_retirements.length(),
+      owner: @interop.Host({
+        channel: self.focused,
+        session: self.active_session,
+      }),
+      archive_generation: self.composer_entry_changes.length(),
     },
-    draft: { task: "", mentions: [], },
-    run: None,
+    draft: { images: [], task: "", mentions: [], },
     goal: { draft: None, standing: None, pending: None, },
     slash_commands: [],
+    shell_available: false,
+    history: [],
     root: None,
+    cloud_access: None,
+    staged_attachments: [],
     installed_skills: self.installed_skills,
     context_generation: self.composer_context_generation,
     turn_id: None,
     submission_sequence: self.submission_sequence,
-    retirements: self.composer_entry_retirements,
+    entry_changes: self.composer_entry_changes,
+    prediction_source: None,
+    prediction: None,
     file_candidates: [],
     open_files: [],
     active_file: None,
     file_index: self.composer_file_index(),
     presentation: {
+      images_enabled: false,
       context: [],
       status: [],
       placeholder: "",
@@ -315,4 +481,141 @@ fn Model::dormant_composer_input(self : Model) -> @composer.Input {
       primary_action: @composer.Send(available=false),
     },
   }
+}
+
+///|
+/// The prompts the user sent in this conversation, oldest first, in the form
+/// the composer shows them again: typed text with chip markers, no envelopes.
+/// A `!` command comes back as the `!command` draft that ran it, but only where
+/// the composer runs those (`shell`), and a prompt that itself starts with `!`
+/// is left out: recalled without the chips or images it may have carried, it
+/// would read as a shell command. A prompt repeating the one before it is left
+/// out too.
+fn Conversation::sent_prompts(
+  self : Conversation,
+  shell~ : Bool,
+) -> Array[String] {
+  let prompts : Array[String] = []
+  for item in self.messages {
+    guard item.kind is User(content~) else { continue }
+    let text = content.text()
+    let shown = if @command_context.parse(text) is Some(result) {
+      if !shell {
+        continue
+      }
+      "!\{result.command}"
+    } else {
+      let shown = user_display_text(text)
+      if shown.has_prefix("!") {
+        continue
+      }
+      shown
+    }
+    if !shown.is_blank() && prompts.last() != Some(shown) {
+      prompts.push(shown)
+    }
+  }
+  prompts
+}
+
+///|
+/// What `/ultrareview [focus]` sends. It ends on `Focus:`, which the text typed
+/// after the command completes.
+const UltrareviewPrompt : String =
+  #|Review the changes on this branch with the bundled review swarm.
+  #|
+  #|1. Use git to find the merge base of HEAD with the default branch.
+  #|2. Call the `mbtx` tool with `filename: "@builtin/review.mbtx"` and `args: ["--swarm", "--sha", <merge base>, "--", <criteria>]`. The criteria are the Focus text below or, when it is empty, "The changes since that base are correct, well-structured and tested."
+  #|3. Wait for the job with `job_wait` and read it with `job_output`; a job that failed on a blocker still has its findings there. Report the merged findings: verified ones first, then unverified ones, then the refuted list.
+  #|
+  #|Focus:
+
+///|
+/// What `/simplify [focus]` sends. It ends on `Focus:`, which the text typed
+/// after the command completes.
+const SimplifyPrompt : String =
+  #|Sweep this repository for safe simplifications with the bundled simplify workflow.
+  #|
+  #|1. Call the `mbtx` tool with `filename: "@builtin/simplify.mbtx"` and `ptc: true` so it can start subagents. Pass a leading width and workflow options (`--rounds N`, `--pr`, `--no-pr`, `--scouts N`, `--max-prs N`, `--path DIR`) as separate args. For example, `/simplify 16 --rounds 4 --pr` uses `["16", "--rounds", "4", "--pr"]`. Pass remaining focus text after `--`. With no flags or focus, pass no args.
+  #|2. Wait for the job with `job_wait` and read it with `job_output`. Report the base branch and commit the sweep used. If preflight fails, report why and stop. Leave the session checkout as it is.
+  #|3. Report the stop reason, remaining package count, pull requests it opened, rejected changes, skipped packages and their reasons. Include worker and reviewer validation issues for each affected package, even after a successful retry or an accepted review.
+  #|
+  #|Focus:
+
+///|
+/// What `/shrink [focus]` sends. It ends on `Focus:`, which the text typed
+/// after the command completes.
+const ShrinkPrompt : String =
+  #|Shrink this repository's public API to a fixed point with the bundled shrink workflow.
+  #|
+  #|1. Call the `mbtx` tool with `filename: "@builtin/shrink.mbtx"` and `args: ["--", <focus>]`, where the focus is the Focus text below; when it is empty, pass no args. If the repository's AGENTS.md names the targets its checks build (such as native and js), put `--check-target <target>` for each before `--`, and `--check-in <dir>` for each separate workspace it names that imports this one (a directory with its own moon.work).
+  #|2. Wait for the job with `job_wait` and read it with `job_output`. If the run stops before starting (not at the repository root, uncommitted changes, HEAD not on the default branch, gh not signed in), report why and stop: do not commit, stash or push anything to get past it.
+  #|3. Report the stacked pull requests it opened, in order, with what each round removed from the interface and kept in exports.mbt; the changes the reviewers rejected; and the packages it gave up on. If it printed a "continue from" line, show it, and do not run it yourself.
+  #|
+  #|Focus:
+
+///|
+/// What `/dream [focus]` sends. It ends on `Focus:`, which the text typed
+/// after the command completes.
+const DreamPrompt : String =
+  #|Consolidate recent OpenSeek sessions into durable project memory and reusable skills with the bundled dream workflow.
+  #|
+  #|1. Call the `mbtx` tool with `filename: "@builtin/dream.mbtx"` and `args: ["--", <focus>]`, where the focus is the Focus text below; when it is empty, pass no args.
+  #|2. Wait for the job with `job_wait` and read it with `job_output`.
+  #|3. Report what was added, updated, or pruned in `.openseek/memory/` (MEMORY.md, topics/, and skills/), or say plainly if everything was already up to date.
+  #|
+  #|Focus:
+
+///|
+fn Model::openseek_commands(
+  self : Model,
+  editing_queue~ : Bool,
+) -> Array[@composer.SlashCommand] {
+  let commands : Array[@composer.SlashCommand] = [
+    {
+      label: "/compact",
+      detail: shell_text(self.locale, CompactContext),
+      command: "compact",
+      prompt: None,
+    },
+    {
+      label: "/goal",
+      detail: shell_text(self.locale, SetGoal),
+      command: "goal",
+      prompt: None,
+    },
+    {
+      label: "/ultrareview",
+      detail: shell_text(self.locale, UltraReview),
+      command: "ultrareview",
+      prompt: Some(UltrareviewPrompt),
+    },
+    {
+      label: "/simplify",
+      detail: shell_text(self.locale, SimplifyProject),
+      command: "simplify",
+      prompt: Some(SimplifyPrompt),
+    },
+    {
+      label: "/shrink",
+      detail: shell_text(self.locale, ShrinkApi),
+      command: "shrink",
+      prompt: Some(ShrinkPrompt),
+    },
+    {
+      label: "/dream",
+      detail: shell_text(self.locale, DreamConsolidate),
+      command: "dream",
+      prompt: Some(DreamPrompt),
+    },
+  ]
+  if !editing_queue {
+    commands.push({
+      label: "/feedback",
+      detail: shell_text(self.locale, SubmitFeedback),
+      command: "feedback",
+      prompt: None,
+    })
+  }
+  commands
 }

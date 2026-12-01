@@ -142,6 +142,7 @@ fn CodeEditorWidget::rebuild_agent_feedback_widgets(
     let widget_id = "agent-feedback-widget-\{wc.widget_id_pool.to_string()}"
     wc.widget_id_pool += 1
     let widget = @agent_feedback_browser.AgentFeedbackEditorWidget(
+      localization=self.services.localization,
       self.agent_feedback_widget_host(),
       widget_id,
       group,
@@ -217,7 +218,7 @@ fn CodeEditorWidget::agent_feedback_widget_host(
 fn CodeEditorWidget::layout_agent_feedback_widget(
   self : CodeEditorWidget,
   widget : @agent_feedback_browser.AgentFeedbackEditorWidget,
-  start_line : Int,
+  start_line : Int32,
 ) -> Unit {
   widget.set_anchor_line(start_line)
   let line_height = self.configuration.snapshot().font_info.line_height.to_double()
@@ -369,13 +370,5 @@ fn CodeEditorWidget::prune_agent_feedback_reply_drafts(
       known.set(comment_id, true)
     }
   }
-  let orphaned : Array[String] = []
-  for comment_id, _ in wc.reply_drafts {
-    if known.get(comment_id) is None {
-      orphaned.push(comment_id)
-    }
-  }
-  for comment_id in orphaned {
-    wc.reply_drafts.remove(comment_id)
-  }
+  wc.reply_drafts.retain((comment_id, _) => known.contains(comment_id))
 }

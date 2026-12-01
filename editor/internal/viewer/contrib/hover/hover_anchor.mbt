@@ -9,15 +9,16 @@
 /// Monaco compares participant objects by identity; the multi-target MoonBit
 /// port mints an explicit identity so copying or rebuilding a participant
 /// handle cannot change anchor equality or adoption.
+#derive(Eq, Debug)
 struct HoverParticipantOwner {
-  id : Int
-} derive(Eq, Debug)
+  id : Int32
+}
 
 ///|
-let next_hover_participant_owner_id : Ref[Int] = Ref(0)
+let next_hover_participant_owner_id : Ref[Int32] = Ref(0)
 
 ///|
-pub fn HoverAnchor::priority(self : HoverAnchor) -> Int {
+pub fn HoverAnchor::priority(self : HoverAnchor) -> Int32 {
   match self {
     HoverRangeAnchor(priority~, ..)
     | HoverForeignElementAnchor(priority~, ..) => priority

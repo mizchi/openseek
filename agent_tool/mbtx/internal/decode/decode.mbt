@@ -1,13 +1,21 @@
 ///|
-/// Decoded arguments of the `mbtx` tool: a self-contained MoonBit
-/// program (`.mbtx` single-file script) to compile and run, the backend
-/// `target` to run it on, and an optional `cwd` (the working directory the
-/// program runs in; `None` means the workspace root).
+/// Inline code, an existing script, or code to save before running.
+#derive(Debug)
+pub enum Program {
+  Source(String)
+  File(String)
+  Save(String, String)
+}
+
+///|
+/// Decoded program and execution options. `None` cwd means workspace root.
+#derive(Debug)
 pub struct MbtxInput {
-  source : String
+  program : Program
+  /// Script arguments, excluding the executable name. Defaults to empty.
+  args : Array[String]
   /// Presentation metadata, inherited by a background job.
   description : String?
-  target : String
   cwd : String?
   /// Whether compiler warnings appear in the run output — decoded from the
   /// `"on"`/`"off"` tool argument, defaulting to `"off"` (suppressed).
@@ -18,38 +26,25 @@ pub struct MbtxInput {
   /// the field, but a model that sends it anyway must be told what happened,
   /// not silently run confined while believing otherwise.
   escalated : Bool
-  /// Whether the snippet declares that it will DELEGATE — run a
-  /// `moonbitlang/workflow` workflow whose children must be visible. Only
-  /// then does the tool reserve child ordinals and a run directory and hand
-  /// the snippet a `WORKFLOW_HOST`; every other snippet gets none, so the
-  /// announcement of a workflow means one was asked for. Decoded whatever the
-  /// tool was built with, for the same reason as `escalated`: a model that
-  /// asks on a session that cannot host must be told, not quietly run
-  /// without its children.
-  subrun : Bool
-} derive(Debug)
-
-///|
-/// The moon backends `--target` accepts.
-fn valid_target(target : String) -> Bool {
-  // `native` is deliberately absent: moonrun's policy — the only confinement
-  // that holds off macOS — applies to the wasm backend alone, and
-  // `--wasm-policy` is silently ignored elsewhere. Letting a snippet name
-  // `native` would hand it a one-argument way out of the sandbox. The
-  // remaining alternatives cannot spawn or touch the filesystem at all.
-  target is ("wasm" | "wasm-gc" | "js" | "llvm")
+  /// Enable run-scoped programmatic access to explicitly registered leaf tools.
+  ptc : Bool?
 }
 
 ///|
-/// Decode `mbtx` tool-call arguments. `source` is a required string
-/// holding a full `.mbtx` program (an optional leading `import { … }` block,
-/// then the program including its own `main`). `target` is an optional backend
-/// name defaulting to `wasm`, which is the backend moonrun's policy sandbox
-/// applies to — a snippet may not simply ask for an unsandboxed one, so the
-/// compute-only backends are the only alternatives offered. `cwd` is an
-/// optional working directory for the program (defaults to the workspace
+/// Decode `mbtx` tool-call arguments. At least one of `source` and `filename`
+/// is required; both means save and run a writable script. `source` is a string
+/// holding a full `.mbtx` program (optional leading `---` front matter with
+/// its `import { … }` block, then the program including its own `main`). The
+/// backend is fixed to wasm;
+/// supplying the removed `target` field fails with migration guidance. `cwd`
+/// is an optional working directory for the program (defaults to the workspace
 /// root). Failures name the offending field.
 pub fn decode(arguments : Json) -> MbtxInput raise {
+  if arguments is { "target": _, .. } {
+    fail(
+      "arguments without target; mbtx always runs on wasm. Remove target and retry",
+    )
+  }
   // The local dispatcher does not enforce JSON Schema. Reject the removed
   // field explicitly so a stale caller cannot silently get the runtime-less
   // 300s foreground behavior while believing it requested a job.
@@ -59,150 +54,89 @@ pub fn decode(arguments : Json) -> MbtxInput raise {
     )
   }
   match arguments {
-    { "source": String(source), .. } => {
-      let description = match arguments {
-        { "description": String(text), .. } => Some(text)
-        { "description": Null, .. } => None
-        { "description": _, .. } => fail("arguments.description to be a string")
-        _ => None
+    Object(fields) => {
+      let program = match (fields.get("source"), fields.get("filename")) {
+        (Some(String(source)), Some(String(filename))) => {
+          guard !filename.is_blank() else {
+            fail(
+              "arguments.filename to be a nonblank filesystem path when saving source",
+            )
+          }
+          guard !filename.has_prefix("@") else {
+            fail(
+              "a filesystem path when source is supplied. Namespaced scripts are read-only: call {\"filename\":\"@builtin/read.mbtx\"} without source, or save your custom source as {\"source\":\"...\",\"filename\":\"check.mbtx\"}",
+            )
+          }
+          Save(source, filename)
+        }
+        (Some(_), Some(_)) =>
+          fail(
+            "source and filename to both be strings for save-and-run. Omit unused fields entirely instead of sending null",
+          )
+        (Some(String(source)), None) => Source(source)
+        (None, Some(String(filename))) => {
+          guard !filename.is_blank() else {
+            fail(
+              "arguments.filename to be a nonblank path to an existing script, for example {\"filename\":\"./check.mbtx\"}. Omit source entirely",
+            )
+          }
+          File(filename)
+        }
+        (None, None) =>
+          fail(
+            "source or filename. Use {\"source\":\"fn main { println(42) }\"} for inline code, {\"filename\":\"./check.mbtx\"} for an existing script, or both strings to save and run. Omit unused fields entirely; do not send null",
+          )
+        (Some(_), None) =>
+          fail(
+            "arguments.source to be a string containing a complete .mbtx program. To run a saved script, omit source entirely and use {\"filename\":\"./check.mbtx\"}; do not send source: null",
+          )
+        (None, Some(_)) =>
+          fail(
+            "arguments.filename to be a string naming an existing script, for example {\"filename\":\"./check.mbtx\"}. For inline code, omit filename entirely and pass source; do not send filename: null",
+          )
       }
-      let target = match arguments {
-        { "target": String(t), .. } => t
-        { "target": Null, .. } => "wasm"
-        { "target": _, .. } => fail("arguments.target to be a string")
-        _ => "wasm"
+      let args : Array[String] = match fields.get("args") {
+        None => []
+        Some(Array(values)) =>
+          values.map(value => {
+            guard value is String(text) else {
+              fail("arguments.args to be an array of strings")
+            }
+            text
+          })
+        Some(_) => fail("arguments.args to be an array of strings")
       }
-      guard valid_target(target) else {
-        fail("arguments.target to be one of wasm, wasm-gc, js, llvm")
+      let description = optional_string(fields, "description")
+      let cwd = optional_string(fields, "cwd")
+      let warning = match fields.get("warning") {
+        Some(String("on")) => true
+        Some(String("off")) | Some(Null) | None => false
+        _ => fail("arguments.warning to be \"on\" or \"off\"")
       }
-      let cwd = match arguments {
-        { "cwd": String(c), .. } => Some(c)
-        { "cwd": Null, .. } => None
-        { "cwd": _, .. } => fail("arguments.cwd to be a string")
-        _ => None
+      let escalated = match fields.get("escalated") {
+        Some(True) => true
+        Some(False) | Some(Null) | None => false
+        _ => fail("arguments.escalated to be a boolean")
       }
-      let warning = match arguments {
-        { "warning": String("on"), .. } => true
-        { "warning": String("off"), .. } => false
-        { "warning": Null, .. } => false
-        { "warning": _, .. } =>
-          fail("arguments.warning to be \"on\" or \"off\"")
-        _ => false
+      let ptc = match fields.get("ptc") {
+        Some(True) => Some(true)
+        Some(False) => Some(false)
+        // Like every other optional argument here, an explicit null is unset.
+        None | Some(Null) => None
+        _ => fail("arguments.ptc to be a boolean")
       }
-      let escalated = match arguments {
-        { "escalated": True, .. } => true
-        { "escalated": False, .. } | { "escalated": Null, .. } => false
-        { "escalated": _, .. } => fail("arguments.escalated to be a boolean")
-        _ => false
-      }
-      let subrun = match arguments {
-        { "subrun": True, .. } => true
-        { "subrun": False, .. } | { "subrun": Null, .. } => false
-        { "subrun": _, .. } => fail("arguments.subrun to be a boolean")
-        _ => false
-      }
-      { source, description, target, cwd, warning, escalated, subrun, }
+      { program, args, description, cwd, warning, escalated, ptc, }
     }
-    Object(_) => fail("arguments.source")
     _ => fail("object arguments")
   }
 }
 
 ///|
-test "decode reads source with the default wasm target" {
-  let input = decode({ "source": "fn main { println(1) }" })
-  assert_eq(input.source, "fn main { println(1) }")
-  assert_eq(input.target, "wasm")
-}
-
-///|
-test "decode rejects the removed background flag with migration guidance" {
-  let message = try {
-    decode({ "source": "x", "run_in_background": true }) |> ignore
-    "accepted"
-  } catch {
-    error => "\{error}"
+/// An optional string argument; an explicit null is unset.
+fn optional_string(fields : Map[String, Json], name : String) -> String? raise {
+  match fields.get(name) {
+    Some(String(text)) => Some(text)
+    None | Some(Null) => None
+    _ => fail("arguments.\{name} to be a string")
   }
-  assert_true(message.contains("was removed"))
-  assert_true(message.contains("automatic"))
-}
-
-///|
-/// `native` is the one backend a snippet may not ask for: moonrun's policy —
-/// the confinement that holds on every platform — applies to wasm alone, and
-/// `--wasm-policy` is silently ignored elsewhere, so naming `native` would be
-/// a one-argument way out of the sandbox.
-test "decode refuses the unsandboxed native target" {
-  let refused = try {
-    decode({ "source": "fn main {  }", "target": "native" }) |> ignore
-    "accepted"
-  } catch {
-    error => "\{error}"
-  }
-  assert_false(refused == "accepted")
-  assert_true(refused.contains("wasm"))
-}
-
-///|
-test "decode accepts an explicit target" {
-  let input = decode({ "source": "fn main {  }", "target": "wasm-gc" })
-  assert_eq(input.target, "wasm-gc")
-}
-
-///|
-test "decode defaults cwd to None and reads an explicit cwd" {
-  assert_true(decode({ "source": "x" }).cwd is None)
-  assert_eq(decode({ "source": "x", "cwd": "sub/dir" }).cwd, Some("sub/dir"))
-}
-
-///|
-test "decode defaults warning to off and reads on/off" {
-  assert_false(decode({ "source": "x" }).warning)
-  assert_false(decode({ "source": "x", "warning": "off" }).warning)
-  assert_true(decode({ "source": "x", "warning": "on" }).warning)
-}
-
-///|
-/// Argument shapes `decode` must refuse. Only the refusal itself is pinned
-/// here; the two tests above stay separate because they also pin the wording
-/// the model is supposed to read.
-test "decode rejects malformed arguments" {
-  let malformed : Array[Json] = [
-    // An unknown warning value, a non-string cwd, an unknown target, a
-    // missing source, and arguments that are not an object at all.
-    { "source": "x", "warning": "loud" },
-    { "source": "x", "cwd": 3 },
-    { "source": "x", "description": 3 },
-    { "source": "x", "target": "banana" },
-    { "code": "x" },
-    Json("x"),
-  ]
-  for arguments in malformed {
-    let failed = try {
-      decode(arguments) |> ignore
-      false
-    } catch {
-      _ => true
-    }
-    assert_true(failed, msg="accepted \{arguments.stringify()}")
-  }
-}
-
-///|
-/// Re-export the derived `Debug` representation as a trait extension so the
-/// method stays callable. Deliberately not promoted into a method on
-/// `MbtxInput` — the derived `Debug` impl is the real API.
-#deprecated("the derived Debug impl is the API; use @debug.repr or the trait directly")
-#doc(hidden)
-pub extend MbtxInput with Debug::{to_repr}
-
-///|
-test "description is optional presentation metadata" {
-  assert_eq(decode({ "source": "x" }).description, None)
-  assert_eq(decode({ "source": "x", "description": null }).description, None)
-  assert_eq(
-    decode({ "source": "x", "description": "Run tests" }).description,
-    Some("Run tests"),
-  )
-  assert_eq(decode({ "source": "x", "description": "" }).description, Some(""))
 }

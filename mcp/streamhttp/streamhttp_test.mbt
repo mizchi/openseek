@@ -25,6 +25,9 @@ struct SeenHeaders {
   mut protocol_version : String
   mut accept : String
   mut deleted_session : String
+  // A configured non-reserved extra, recorded on both request paths.
+  mut post_authorization : String?
+  mut delete_authorization : String?
 }
 
 ///|
@@ -32,9 +35,7 @@ struct SeenHeaders {
 /// `Mcp-Session-Id` header; notifications answered 202; `tools/list` answered as
 /// an SSE stream (one notification event, then the reply). Returns the endpoint
 /// URL and the headers seen on the `tools/list` request.
-async fn mock_mcp_endpoint(
-  group : @async.TaskGroup[Unit],
-) -> (String, SeenHeaders)? {
+async fn mock_mcp_endpoint(group : @async.TaskGroup) -> (String, SeenHeaders)? {
   guard bind_test_server("local TCP bind unavailable; skipping http mcp test")
     is Some(server) else {
     return None
@@ -44,22 +45,29 @@ async fn mock_mcp_endpoint(
     protocol_version: "",
     accept: "",
     deleted_session: "",
+    post_authorization: None,
+    delete_authorization: None,
   }
   group.spawn_bg(no_wait=true, allow_failure=true) <| () => {
     server.run_forever(
-      (request, body, conn) => {
-        let text = body.read_all().text()
+      (request, conn) => {
+        let text = conn.text.read_all()
         if request.meth is Delete {
           for key, value in request.headers {
             if key == "mcp-session-id" {
               seen.deleted_session = value
             }
+            if key == "authorization" {
+              seen.delete_authorization = Some(value)
+            }
           }
           conn.send_response(200, "OK")
           return
         }
-        let message = @json.parse(text) catch { _ => Json::null() }
+        let message = @json.parse(text) catch { _ => null }
         match message {
+          { "method": "server/discover", .. } =>
+            conn.send_response(400, "Bad Request")
           { "method": "initialize", "id": id, .. } => {
             let reply : Json = {
               "jsonrpc": "2.0",
@@ -73,7 +81,7 @@ async fn mock_mcp_endpoint(
               "Content-Type": "application/json",
               "Mcp-Session-Id": "session-123",
             })
-            conn.write(reply.stringify())
+            conn.text.write(reply.stringify())
           }
           { "method": "tools/list", "id": id, .. } => {
             for key, value in request.headers {
@@ -81,6 +89,7 @@ async fn mock_mcp_endpoint(
                 "mcp-session-id" => seen.session_id = value
                 "mcp-protocol-version" => seen.protocol_version = value
                 "accept" => seen.accept = value
+                "authorization" => seen.post_authorization = Some(value)
                 _ => ()
               }
             }
@@ -90,18 +99,18 @@ async fn mock_mcp_endpoint(
             // A notification event before the reply, framed with lone CRs (the
             // third terminator SSE permits), then the reply as a CRLF-framed
             // multi-line data event.
-            conn.write(
+            conn.text.write(
               "event: message\rdata: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/progress\",\"params\":{}}\r\r",
             )
-            conn.flush()
+            conn.flush_partial_data()
             // Split at a token boundary: SSE joins the lines with a newline,
             // which JSON tolerates only between tokens. The reply is spelled
             // out here rather than built and stringified, because the split is
             // the point of the test.
-            conn.write(
+            conn.text.write(
               "data: {\"jsonrpc\":\"2.0\",\"id\":\{id.stringify()},\r\ndata: \"result\":{\"tools\":[{\"name\":\"fetch\",\"description\":\"Fetch a URL\",\"inputSchema\":{\"type\":\"object\"}}]}}\r\n\r\n",
             )
-            conn.flush()
+            conn.flush_partial_data()
             // Hold the stream open past the reply: the client must release the
             // exchange (and answer promptly) instead of reading to EOF.
             @async.sleep(3000)
@@ -113,15 +122,24 @@ async fn mock_mcp_endpoint(
       max_connections=8,
     )
   }
-  Some(("http://127.0.0.1:\{server.addr.port()}/mcp", seen))
+  Some(("http://127.0.0.1:\{server.local_addr().port}/mcp", seen))
 }
 
 ///|
 async test "http connect handshakes, lists tools over SSE, and echoes session headers" {
   @async.with_task_group() <| group => {
     guard mock_mcp_endpoint(group) is Some((url, seen)) else { return }
-    let conn = connect_or_fail(group, url)
-    assert_eq(conn.init().server_name, "http-mock")
+    // A configured extra must reach both paths, and a forged session id must
+    // not displace the transport's own (`reserved_header`).
+    let conn = connect_or_fail(
+      group,
+      url,
+      headers=Map([
+        ("Authorization", "Bearer test-token"),
+        ("mCp-SeSsIoN-iD", "forged"),
+      ]),
+    )
+    assert_eq(conn.init().server_name, Some("http-mock"))
     assert_eq(conn.init().protocol_version, "2025-11-25")
     let tools = conn.client().list_tools()
     assert_eq(tools.length(), 1)
@@ -130,6 +148,9 @@ async test "http connect handshakes, lists tools over SSE, and echoes session he
     assert_eq(seen.session_id, "session-123")
     assert_eq(seen.protocol_version, "2025-11-25")
     assert_true(seen.accept.contains("text/event-stream"))
+    // The configured non-reserved extra reached the POST, and the reserved one
+    // did not displace the session id the server assigned.
+    assert_eq(seen.post_authorization, Some("Bearer test-token"))
     conn.shutdown()
     // Shutdown releases the server session with a best-effort DELETE.
     for _ in 0..<100 {
@@ -139,6 +160,8 @@ async test "http connect handshakes, lists tools over SSE, and echoes session he
       @async.sleep(20)
     }
     assert_eq(seen.deleted_session, "session-123")
+    // The same merge policy ran for the teardown DELETE.
+    assert_eq(seen.delete_authorization, Some("Bearer test-token"))
   }
 }
 
@@ -178,11 +201,11 @@ async test "a server ping mid-stream is answered while the stream is open" {
     let pongs : @async.Queue[Json] = Queue(kind=Unbounded)
     group.spawn_bg(no_wait=true, allow_failure=true) <| () => {
       server.run_forever(
-        (_request, body, conn) => {
-          let message = @json.parse(body.read_all().text()) catch {
-            _ => Json::null()
-          }
+        (_request, conn) => {
+          let message = @json.parse(conn.text.read_all()) catch { _ => null }
           match message {
+            { "method": "server/discover", .. } =>
+              conn.send_response(400, "Bad Request")
             { "method": "initialize", "id": id, .. } =>
               answer_initialize(conn, id)
             { "method": "tools/list", "id": id, .. } => {
@@ -192,10 +215,10 @@ async test "a server ping mid-stream is answered while the stream is open" {
               // Ask the client for a ping mid-stream and WAIT for its pong
               // before answering the request — the old inline-SSE design
               // deadlocked exactly here.
-              conn.write(
+              conn.text.write(
                 "data: {\"jsonrpc\":\"2.0\",\"id\":\"srv-ping\",\"method\":\"ping\"}\n\n",
               )
-              conn.flush()
+              conn.flush_partial_data()
               let pong = pongs.get()
               assert_true(pong is { "id": "srv-ping", "result": _, .. })
               let reply : Json = {
@@ -203,7 +226,7 @@ async test "a server ping mid-stream is answered while the stream is open" {
                 "id": id,
                 "result": { "tools": [{ "name": "late" }] },
               }
-              conn.write("data: \{reply.stringify()}\n\n")
+              conn.text.write("data: \{reply.stringify()}\n\n")
             }
             // The pong (a response, no method) — route it to the stream handler.
             { "id": "srv-ping", .. } => {
@@ -218,7 +241,7 @@ async test "a server ping mid-stream is answered while the stream is open" {
     }
     let conn = connect_or_fail(
       group,
-      "http://127.0.0.1:\{server.addr.port()}/mcp",
+      "http://127.0.0.1:\{server.local_addr().port}/mcp",
     )
     let tools = @async.with_timeout_opt(10000, () => conn.client().list_tools())
     guard tools is Some(tools) else {
@@ -240,18 +263,18 @@ async test "an http error fails the request fast" {
     }
     group.spawn_bg(no_wait=true, allow_failure=true) <| () => {
       server.run_forever(
-        (_request, body, conn) => {
-          let message = @json.parse(body.read_all().text()) catch {
-            _ => Json::null()
-          }
+        (_request, conn) => {
+          let message = @json.parse(conn.text.read_all()) catch { _ => null }
           match message {
+            { "method": "server/discover", .. } =>
+              conn.send_response(400, "Bad Request")
             { "method": "initialize", "id": id, .. } =>
               answer_initialize(conn, id)
             { "method": "tools/list", .. } => {
               conn.send_response(500, "Internal Server Error", extra_headers={
                 "Content-Type": "text/plain",
               })
-              conn.write("boom")
+              conn.text.write("boom")
             }
             _ => conn.send_response(202, "Accepted")
           }
@@ -261,7 +284,7 @@ async test "an http error fails the request fast" {
     }
     let conn = connect_or_fail(
       group,
-      "http://127.0.0.1:\{server.addr.port()}/mcp",
+      "http://127.0.0.1:\{server.local_addr().port}/mcp",
     )
     // Bounded well below any outer timeout: the failure must arrive promptly.
     let outcome = @async.with_timeout_opt(5000, () => {
@@ -270,13 +293,83 @@ async test "an http error fails the request fast" {
         "no error raised"
       } catch {
         @jsonrpc.Failed(code~, message~, data=_) => "failed \{code}: \{message}"
-        error if @async.is_being_cancelled() => raise error
         _ => "other error"
       }
     })
     guard outcome is Some(outcome) else { fail("request did not fail fast") }
     assert_true(outcome.contains("failed -32000"))
     assert_true(outcome.contains("HTTP 500"))
+    conn.shutdown()
+  }
+}
+
+///|
+/// A server that forgets the legacy session answers 404 to every later
+/// request, and nothing reinitializes it: the request fails with the reason,
+/// and the connection ends so its owner can report the server as lost. The
+/// session is already gone, so closing sends no DELETE.
+async test "an expired legacy session fails the request and ends the connection" {
+  @async.with_task_group() <| group => {
+    guard bind_test_server("local TCP bind unavailable; skipping expiry test")
+      is Some(server) else {
+      return
+    }
+    let mut deleted = false
+    group.spawn_bg(no_wait=true, allow_failure=true) <| () => {
+      server.run_forever(
+        (request, conn) => {
+          if request.meth is Delete {
+            deleted = true
+            conn.send_response(200, "OK")
+            return
+          }
+          let message = @json.parse(conn.text.read_all()) catch { _ => null }
+          match message {
+            { "method": "server/discover", .. } =>
+              conn.send_response(400, "Bad Request")
+            { "method": "initialize", "id": id, .. } => {
+              let reply : Json = {
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": { "protocolVersion": "2025-11-25" },
+              }
+              conn.send_response(200, "OK", extra_headers={
+                "Content-Type": "application/json",
+                "Mcp-Session-Id": "session-123",
+              })
+              conn.text.write(reply.stringify())
+            }
+            { "method": "tools/list", .. } =>
+              conn.send_response(404, "Not Found")
+            _ => conn.send_response(202, "Accepted")
+          }
+        },
+        max_connections=8,
+      )
+    }
+    let conn = connect_or_fail(
+      group,
+      "http://127.0.0.1:\{server.local_addr().port}/mcp",
+    )
+    let client = conn.client()
+    let closed : @async.Queue[Unit] = Queue(kind=Unbounded)
+    client.set_close_handler(() => {
+      ignore(closed.try_put(()) catch { _ => false })
+    })
+    let outcome = @async.with_timeout_opt(5000, () => {
+      try {
+        client.list_tools() |> ignore
+        "no error raised"
+      } catch {
+        @jsonrpc.Failed(message~, ..) => message
+        _ => "other error"
+      }
+    })
+    guard outcome is Some(outcome) else { fail("request did not fail fast") }
+    assert_true(outcome.contains("session expired"))
+    @async.with_timeout(5000, () => closed.get())
+    assert_true(client.is_closed())
+    assert_false(deleted)
     conn.shutdown()
   }
 }
@@ -292,26 +385,26 @@ async test "tools/list waits for the initialized notification to complete" {
       is Some(server) else {
       return
     }
-    let initialized_done : Ref[Bool] = { val: false, }
-    let list_saw_initialized : Ref[Bool] = { val: false, }
+    let mut initialized_done : Bool = false
+    let mut list_saw_initialized : Bool = false
     group.spawn_bg(no_wait=true, allow_failure=true) <| () => {
       server.run_forever(
-        (_request, body, conn) => {
-          let message = @json.parse(body.read_all().text()) catch {
-            _ => Json::null()
-          }
+        (_request, conn) => {
+          let message = @json.parse(conn.text.read_all()) catch { _ => null }
           match message {
+            { "method": "server/discover", .. } =>
+              conn.send_response(400, "Bad Request")
             { "method": "initialize", "id": id, .. } =>
               answer_initialize(conn, id)
             { "method": "notifications/initialized", .. } => {
               // A slow lifecycle handler: without the transport's gate, the
               // detached tools/list POST overtakes this notification.
               @async.sleep(150)
-              initialized_done.val = true
+              initialized_done = true
               conn.send_response(202, "Accepted")
             }
             { "method": "tools/list", "id": id, .. } => {
-              list_saw_initialized.val = initialized_done.val
+              list_saw_initialized = initialized_done
               let reply : Json = {
                 "jsonrpc": "2.0",
                 "id": id,
@@ -320,7 +413,7 @@ async test "tools/list waits for the initialized notification to complete" {
               conn.send_response(200, "OK", extra_headers={
                 "Content-Type": "application/json",
               })
-              conn.write(reply.stringify())
+              conn.text.write(reply.stringify())
             }
             _ => conn.send_response(202, "Accepted")
           }
@@ -330,11 +423,11 @@ async test "tools/list waits for the initialized notification to complete" {
     }
     let conn = connect_or_fail(
       group,
-      "http://127.0.0.1:\{server.addr.port()}/mcp",
+      "http://127.0.0.1:\{server.local_addr().port}/mcp",
     )
     let tools = conn.client().list_tools()
     assert_eq(tools[0].name, "ordered")
-    assert_true(list_saw_initialized.val)
+    assert_true(list_saw_initialized)
     conn.shutdown()
   }
 }
@@ -344,12 +437,14 @@ async test "tools/list waits for the initialized notification to complete" {
 /// fails the test. Every test but the unreachable-endpoint one wants exactly
 /// this.
 async fn connect_or_fail(
-  group : @async.TaskGroup[Unit],
+  group : @async.TaskGroup,
   url : String,
+  headers~ : Map[String, String] = Map([]),
 ) -> @streamhttp.HttpConnection {
   @streamhttp.connect(
     group,
     url~,
+    headers~,
     client_name="openseek",
     client_version="0.1",
     handshake_timeout_ms=10000,
@@ -368,5 +463,5 @@ async fn answer_initialize(conn : @http.ServerConnection, id : Json) -> Unit {
   conn.send_response(200, "OK", extra_headers={
     "Content-Type": "application/json",
   })
-  conn.write(reply.stringify())
+  conn.text.write(reply.stringify())
 }

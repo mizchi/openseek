@@ -1,11 +1,11 @@
 # Verified OpenSeek CLI Documentation
 
 These examples are executed by `moon cram test tests/cram`. The Moon wrapper
-builds the native package at `cmd/openseek` first, then exposes the executable
+builds the native executable packages first, then exposes their executables
 on `PATH` as `openseek.exe`.
 
 `openseek` is the headless automation CLI: a subcommand tree under `run`,
-`serve`, `review`, `subrun`, `mcp`, and `sessions` (the interactive terminal UI
+`serve`, `mcp`, and `sessions` (the interactive terminal UI
 is the separate `openseek_tui` binary, maintained in its own repository). Every
 command here is offline: it either prints help or fails argument validation
 before the agent contacts DeepSeek, so the suite needs no API key and makes no
@@ -25,17 +25,17 @@ Usage: openseek [options] <command>
 DeepSeek-backed MoonBit coding agent (headless automation CLI).
 
 Commands:
-  run       Run one task headlessly; stream JSONL events on stdout.
+  setup     Install bundled rg and missing dependencies in ~/.moon and ~/.openseek.
+  run       Run one task headlessly; print its answer on stdout and its progress on stderr.
   serve     Session server: read JSONL commands (prompt/steer/cancel/compact/goal) from stdin.
   mcp       List configured MCP servers and the tools they expose.
-  review    Read-only code review of base...HEAD; prints a JSON ReviewReport.
-  subrun    INTERNAL: run one subagent kind as a child of this engine (input JSON on stdin; stdin EOF cancels).
   sessions  Manage durable sessions.
 
 Options:
   -h, --help                             Show help information.
-  --api-key <api-key>                    API key for the selected chat provider. [default: ]
-  --model <model>                        Chat model: deepseek-v4-flash, deepseek-v4-pro, kimi-k2.7-code, kimi-k2.7-code-highspeed, glm-5.3, or glm-5.3-flash. [env: OPENSEEK_MODEL] [default: deepseek-v4-flash]
+  -V, --version                          Show version information.
+  --api-key <api-key>                    API key for the selected chat provider. [env: OPENSEEK_API_KEY] [default: ]
+  --model <model>                        Chat model: deepseek-flash, deepseek-v4-pro, kimi-k2.7-code, kimi-k2.7-code-highspeed, glm-5.3, glm-5.3-flash, or any model id configured in Settings. [env: OPENSEEK_MODEL] [default: deepseek-flash]
   --api-url <api-url>                    OpenAI-compatible chat completions endpoint. [env: OPENSEEK_API_URL] [default: ]
   --retry-attempts <retry-attempts>      Total tries per model request before giving up on a retryable failure (429, 5xx, or a transport error); 1 disables retrying. Omit for the client default. [env: OPENSEEK_RETRY_ATTEMPTS]
   --retry-backoff-ms <retry-backoff-ms>  Delay before the first model-request retry; it doubles per attempt, capped at 60s. Omit for the client default. [env: OPENSEEK_RETRY_BACKOFF_MS]
@@ -49,6 +49,15 @@ The root carries the engine-shared options (`--api-key`, `--model`, …) as
 globals, so any subcommand sees them. The interactive UI's own options
 (`--prompt`, `--engine`, `--continue`) live on the separate `openseek_tui`
 binary (its own repository, `moonbitlang/openseek_tui`).
+
+## Version
+
+`openseek --version` prints the engine's module version and exits successfully.
+
+```mooncram
+$ openseek.exe --version
+openseek 0.8.2
+```
 
 ## A Misspelled Subcommand Is An Error, Not A Prompt
 
@@ -127,15 +136,15 @@ behind a headless run.
 $ openseek.exe run --help
 Usage: openseek run [options] [task...]
 
-Run one task headlessly; stream JSONL events on stdout.
+Run one task headlessly; print its answer on stdout and its progress on stderr.
 
 Arguments:
   task...  Task description.
 
 Options:
   -h, --help                                                   Show help information.
-  --api-key <api-key>                                          API key for the selected chat provider. [default: ]
-  --model <model>                                              Chat model: deepseek-v4-flash, deepseek-v4-pro, kimi-k2.7-code, kimi-k2.7-code-highspeed, glm-5.3, or glm-5.3-flash. [env: OPENSEEK_MODEL] [default: deepseek-v4-flash]
+  --api-key <api-key>                                          API key for the selected chat provider. [env: OPENSEEK_API_KEY] [default: ]
+  --model <model>                                              Chat model: deepseek-flash, deepseek-v4-pro, kimi-k2.7-code, kimi-k2.7-code-highspeed, glm-5.3, glm-5.3-flash, or any model id configured in Settings. [env: OPENSEEK_MODEL] [default: deepseek-flash]
   --api-url <api-url>                                          OpenAI-compatible chat completions endpoint. [env: OPENSEEK_API_URL] [default: ]
   --retry-attempts <retry-attempts>                            Total tries per model request before giving up on a retryable failure (429, 5xx, or a transport error); 1 disables retrying. Omit for the client default. [env: OPENSEEK_RETRY_ATTEMPTS]
   --retry-backoff-ms <retry-backoff-ms>                        Delay before the first model-request retry; it doubles per attempt, capped at 60s. Omit for the client default. [env: OPENSEEK_RETRY_BACKOFF_MS]
@@ -144,15 +153,22 @@ Options:
   --session <session>                                          Create or resume this durable session id.
   --session-root <session-root>                                Directory containing durable OpenSeek sessions. [default: .openseek]
   --no-session                                                 Run ephemerally: do not record this run to a durable session.
+  --inspect                                                    Watch this run live in the browser: start (or reuse) the session viewer, `moonx moonbitlang/inspect --ensure --watch`, print its link and open it in your default browser before the agent starts. Needs a recorded session.
   --review-gate                                                On goal(met), audit the worktree against the goal with a review subagent and inject the findings as an advisory notice.
+  --cancel-on-stdin-eof                                        For a parent that launches this run: read the JSON request as one line, keep reading stdin, and cancel the run when it closes. Needs --input-format json. The run delegates no further work.
   --dir <dir>                                                  Workspace directory for relative paths; creates only the final path component if its parent exists. [default: .]
   --system-prompt-file <system-prompt-file>                    Read the complete system prompt from this file instead of the built-in prompt. [env: OPENSEEK_SYSTEM_PROMPT_FILE] [default: ]
   --system-prompt-addendum-file <system-prompt-addendum-file>  Append this file to the selected system prompt for prompt experiments. [env: OPENSEEK_SYSTEM_PROMPT_ADDENDUM_FILE] [default: ]
   --global-skills-dir <global-skills-dir>                      User-level skills directory advertised alongside workspace skills; empty means $HOME/.openseek/skills, or %USERPROFILE%/.openseek/skills on Windows. [env: OPENSEEK_GLOBAL_SKILLS_DIR] [default: ]
-  --mcp-config <mcp-config>                                    Path to a JSON file of MCP servers ({"mcpServers": {"<name>": {"command", "args", "env"} | {"url", "headers"}}}); each server's tools (stdio subprocess or Streamable HTTP) are exposed to the agent, namespaced mcp__<server>__<tool>. Empty disables MCP. [env: OPENSEEK_MCP_CONFIG] [default: ]
-  --review-deadline <review-deadline>                          Wall-clock deadline in milliseconds for one review audit (the review tool or --review-gate); default 900000 (15 minutes).
-  --approval <approval>                                        What happens when a tool asks permission to run without its sandbox: never (default; refuse without asking, and do not offer the argument to the model), ask (prompt the controller over the command stream and wait), always (grant without asking). [env: OPENSEEK_APPROVAL] [default: never]
-  --concurrency <concurrency>                                  Run the task in N sibling copies of --dir concurrently (best-of-N). Any explicit value, including 1, copies --dir into <dir>_run_<i> and never writes to --dir itself; omit the flag for a single in-place run. [default: 1]
+  --skills-dir <skills-dir>                                    Another skills directory, advertised alongside the user-level and workspace ones, which shadow its same-named skills. Repeat to add more; empty values are ignored. [default: ]
+  --mcp-config <mcp-config>                                    Path to a JSON file of MCP servers ({"mcpServers": {"<name>": {"command", "args", "env"} | {"url", "headers"}}}); each server's tools (stdio subprocess or Streamable HTTP) are offered to the agent's scripts through the tools SDK's mcp package. A skill directory may bring servers of its own in an mcp.json beside its SKILL.md. Each server connects when a script first reaches it. Repeat to merge files in order; later servers with the same name replace earlier ones. Empty values are ignored; an empty value alone loads no file, even with OPENSEEK_MCP_CONFIG set. [env: OPENSEEK_MCP_CONFIG] [default: ]
+  --review-deadline <review-deadline>                          Wall-clock deadline in milliseconds for one --review-gate audit; default 900000 (15 minutes).
+  --approval <approval>                                        What happens when a tool needs permission (sandbox escalation or file deletion): never (default; refuse without asking), ask (prompt the controller over the command stream and wait), always (grant without asking), review (a reviewer subagent decides against the user's own messages; what it cannot settle goes to the controller under serve and is refused under run), yolo (automatically grant each request without review or a prompt). [env: OPENSEEK_APPROVAL] [default: never]
+  --result-file <result-file>                                  Write how the run ended (status, answer, session, token usage) to this file as JSON once it is over; see docs/run-result.md. A missing file means the run did not finish.
+  --result-root <result-root>                                  The directory --result-file must be written in: the result must be a new file inside it. A launcher pins it to decide where a run it starts may write.
+  --kind <kind>                                                Run a preset instead of the general agent: explore, review, approval, worker, pattern-repair, or echo (general selects the general agent). Needs --input-format json; the request's input is the preset's input.
+  --claim <claim>                                              Start the --kind run in the --session its launcher claimed for it, presenting the claim's token. Without it, a --kind run refuses a session that already exists.
+  --input-format <input-format>                                text: the task is the command-line words. json: read one JSON request from stdin instead (see docs/run-result.md). [default: text]
 ```
 
 `--approval ask` is refused here rather than accepted and then never honoured:
@@ -162,7 +178,7 @@ deadline no one was ever going to beat.
 
 ```mooncram
 $ env DEEPSEEK=test-key openseek.exe run --approval ask "probe" 2>&1
-error: --approval ask needs a controller to ask: this command reads no commands, so use never (refuse escalation) or always (grant it unasked)
+error: --approval ask needs a controller to ask: this command reads no commands, so use never (refuse escalation), always (grant it unasked), or review (a reviewer decides; what it cannot settle is refused)
 [1]
 ```
 
@@ -174,7 +190,7 @@ must hand it `@env.get_env_vars()` — and this case fails if it ever stops.
 
 ```mooncram
 $ env DEEPSEEK=test-key OPENSEEK_APPROVAL=ask openseek.exe run "probe" 2>&1
-error: --approval ask needs a controller to ask: this command reads no commands, so use never (refuse escalation) or always (grant it unasked)
+error: --approval ask needs a controller to ask: this command reads no commands, so use never (refuse escalation), always (grant it unasked), or review (a reviewer decides; what it cannot settle is refused)
 [1]
 ```
 
@@ -196,8 +212,35 @@ $ sh <<'EOF'
 > rm -f "$stdout" "$stderr"
 > EOF
 exit-non-zero
-error: an API key is required for deepseek-v4-flash: pass --api-key
+error: an API key is required for deepseek-flash: pass --api-key
 stdout-empty
+```
+
+## A Result File Says How the Run Ended
+
+`--result-file PATH` writes one JSON object when the run is over, whether it
+succeeded or not; `docs/run-result.md` is the full contract. A stale file at
+`PATH` is replaced. The result is written even when stderr cannot be written
+(the second run creates a new workspace and fails reporting it), since a
+parent reads the file, not the streams.
+
+```mooncram
+$ sh <<'EOF'
+> dir=$(mktemp -d)
+> echo stale > "$dir/result.json"
+> env -u DEEPSEEK -u KIMI -u OPENSEEK_MODEL openseek.exe run --no-session --dir "$dir/ws" --result-file "$dir/result.json" task > /dev/null 2>&1
+> echo "exit $?"
+> cat "$dir/result.json"
+> rm "$dir/result.json"
+> env -u DEEPSEEK -u KIMI -u OPENSEEK_MODEL openseek.exe run --no-session --dir "$dir/ws2" --result-file "$dir/result.json" task > /dev/null 2< /dev/null
+> echo "exit $?"
+> cat "$dir/result.json"
+> rm -rf "$dir"
+> EOF
+exit 1
+{"version":1,"status":"failed","reason":"an API key is required for deepseek-flash: pass --api-key"}
+exit 1
+{"version":1,"status":"failed","reason":"an API key is required for deepseek-flash: pass --api-key"}
 ```
 
 ## Unknown Options Are Rejected Before Task Text
@@ -233,7 +276,7 @@ $ sh <<'EOF'
 > rm -f "$stdout" "$stderr"
 > EOF
 exit-non-zero
-error: an API key is required for deepseek-v4-flash: pass --api-key
+error: an API key is required for deepseek-flash: pass --api-key
 stdout-empty
 ```
 
@@ -266,14 +309,78 @@ compacted session demo events 1..2; last_sequence=3
 {"version":1,"id":"demo","system_prompt":"system","events":[{"sequence":1,"item":{"kind":"user","payload":{"content":"hello"}}},{"sequence":2,"item":{"kind":"assistant","payload":{"content":"answer","tool_calls":[]}}},{"sequence":3,"item":{"kind":"summary","payload":{"content":"hello and answer","from_sequence":1,"to_sequence":2}}}]}
 ```
 
+## `openseek sessions fork` Continues A Conversation Another Way
+
+`sessions fork <id>` copies a session into a new one and prints the new id,
+which `--session` then resumes. The copy ends where the last finished turn
+ended: the prompt that opened a turn still in flight stays with the original.
+The fork's system prompt is built for the fork: it names the fork's own
+scratch directory, where the original's prompt named the original's. A
+`[session forked]` runtime notice follows the copied history, telling the
+model that the files were not copied with it.
+`--through` stops at the end of an earlier turn and must name a turn's
+terminal event; an id that already exists is never replaced.
+
+```mooncram
+$ sh <<'EOF'
+> tmp=$(mktemp -d)
+> mkdir -p "$tmp/sessions/demo"
+> cat > "$tmp/sessions/demo/openseek_session-demo.jsonl" <<'JSONL'
+> {"version":1,"id":"demo","system_prompt":"system"}
+> {"sequence":1,"ts":0,"item":{"kind":"user","payload":{"content":"hello"}}}
+> {"sequence":2,"ts":0,"item":{"kind":"terminal","payload":{"kind":"finished","message":"answer"}}}
+> {"sequence":3,"ts":0,"item":{"kind":"user","payload":{"content":"go on"}}}
+> JSONL
+> env -u DEEPSEEK openseek.exe sessions fork demo --as retry --session-root "$tmp"
+> env -u DEEPSEEK openseek.exe sessions show retry --session-root "$tmp" | grep -o '"item":{"kind":"[a-z_]*"' | cut -d'"' -f6
+> env -u DEEPSEEK openseek.exe sessions show retry --session-root "$tmp" | grep -o 'sessions/[a-z]*/scratch'
+> env -u DEEPSEEK openseek.exe sessions fork demo --as retry --session-root "$tmp" 2>&1 || echo exit-non-zero
+> env -u DEEPSEEK openseek.exe sessions fork demo --as early --through 1 --session-root "$tmp" 2>&1 || echo exit-non-zero
+> env -u DEEPSEEK openseek.exe sessions list --session-root "$tmp" | cut -f1 | sort
+> rm -rf "$tmp"
+> EOF
+retry
+user
+terminal
+runtime_notice
+sessions/retry/scratch
+error: session retry already exists
+exit-non-zero
+error: no turn of session demo ends at sequence 1
+exit-non-zero
+demo
+retry
+```
+
+The fork's prompt also advertises the skills of each `--skills-dir`, as a new
+session's does, so the fork's agent is told of the skills — and the MCP
+servers they bring — that its engine is given.
+
+```mooncram
+$ sh <<'EOF'
+> tmp=$(mktemp -d)
+> mkdir -p "$tmp/sessions/demo" "$tmp/skills/tracker"
+> cat > "$tmp/sessions/demo/openseek_session-demo.jsonl" <<'JSONL'
+> {"version":1,"id":"demo","system_prompt":"system"}
+> {"sequence":1,"ts":0,"item":{"kind":"user","payload":{"content":"hello"}}}
+> {"sequence":2,"ts":0,"item":{"kind":"terminal","payload":{"kind":"finished","message":"answer"}}}
+> JSONL
+> printf -- '---\ndescription: Track issues.\n---\n' > "$tmp/skills/tracker/SKILL.md"
+> env -u DEEPSEEK OPENSEEK_GLOBAL_SKILLS_DIR="$tmp/no-global" openseek.exe sessions fork demo --as with-skills --session-root "$tmp" --skills-dir "$tmp/skills" >/dev/null
+> env -u DEEPSEEK openseek.exe sessions show with-skills --session-root "$tmp" | grep -o 'tracker — Track issues\.'
+> rm -rf "$tmp"
+> EOF
+tracker — Track issues.
+```
+
 ## `openseek run` Records A Session By Default
 
 `openseek run "task"` records its conversation to a generated
 `cli-YYYYMMDD-HHMMSS-mmm` session under `--session-root` (default `.openseek`),
 exactly as if `--session` had been passed — "what did the agent do?" is usually
 asked after the run, when an unrecorded answer is gone for good. The run
-announces the recording with a `session_started` event on stdout, so the id is
-in the event stream; afterwards the run is
+announces the recording with a `session <id> (<session root>)` line on stdout, so
+the id is in the run's own output; afterwards the run is
 visible to `sessions list`, `sessions show`, the viz server, and `--session
 <id>` resumption.
 
@@ -289,19 +396,22 @@ budget, and the suite's runtime should not track its default.
 $ sh <<'EOF'
 > tmp=$(mktemp -d)
 > cd "$tmp"
-> if env DEEPSEEK=test-key OPENSEEK_RETRY_ATTEMPTS=1 openseek.exe run --api-url "http://127.0.0.1:9/chat/completions" "say hi" > out.jsonl 2>/dev/null; then echo exit-zero; else echo exit-non-zero; fi
-> grep -c '"event":"session_started"' out.jsonl
+> if env DEEPSEEK=test-key OPENSEEK_RETRY_ATTEMPTS=1 openseek.exe run --api-url "http://127.0.0.1:9/chat/completions" "say hi" > out.txt 2> err.txt; then echo exit-zero; else echo exit-non-zero; fi
+> grep -c '^session cli-' err.txt
+> wc -c < out.txt | tr -d ' '
 > env -u DEEPSEEK openseek.exe sessions list | cut -f1 | sed -E 's/cli-[0-9]{8}-[0-9]{6}-[0-9]{3}(-[A-Za-z0-9]+)?/cli-<stamp>/'
 > rm -rf "$tmp"
 > EOF
 exit-non-zero
 1
+0
 cli-<stamp>
 ```
 
-The stdout stream is a protocol, not a log: events are written straight to
-stdout by their own writer, and the engine links no logger at all, so a logging
-environment variable cannot silence them. This case guards against the stream
+`run`'s output is rendered from the event stream, not from a log: events reach
+the terminal through their own writer, and the engine links no logger at all,
+so a logging environment variable cannot silence them. The session line on
+stderr is one such event. This case guards against the stream
 ever being routed back through one: once, events went through `@xlog`, and
 `MOON_XLOG=warn` dropped the whole stream — a TUI attached to that engine
 rendered nothing with no error to explain it.
@@ -311,8 +421,8 @@ $ sh <<'EOF'
 > tmp=$(mktemp -d)
 > cd "$tmp"
 > for level in warn error; do
->   env DEEPSEEK=test-key OPENSEEK_RETRY_ATTEMPTS=1 MOON_XLOG=$level openseek.exe run --api-url "http://127.0.0.1:9/chat/completions" --dir "$tmp/$level" "say hi" > "out-$level.jsonl" 2>/dev/null
->   echo "$level: $(grep -c '"event":"agent_step"' "out-$level.jsonl")"
+>   env DEEPSEEK=test-key OPENSEEK_RETRY_ATTEMPTS=1 MOON_XLOG=$level openseek.exe run --api-url "http://127.0.0.1:9/chat/completions" --dir "$tmp/$level" "say hi" > /dev/null 2> "err-$level.txt"
+>   echo "$level: $(grep -c '^session cli-' "err-$level.txt")"
 > done
 > rm -rf "$tmp"
 > EOF
@@ -334,20 +444,55 @@ $ sh <<'EOF'
 ephemeral
 ```
 
+## A Session Keeps Its Model
+
+A durable session records the model and thinking mode it runs on in
+`model.json`, beside its transcript, once the run has recorded something.
+Resuming the session with `--session` runs on that model again; a `--model` or
+`--thinking` the run was configured with (by flag or by `OPENSEEK_MODEL` /
+`OPENSEEK_THINKING`) wins and becomes the session's from then on. The second
+run below passes neither, so the recorded `deepseek-v4-pro` and `max` stay;
+the third changes only the thinking mode. `sessions list --format json` reports
+the record as `model_settings` (`null` for a session without one), and
+`sessions fork` carries it into the fork.
+
+```mooncram
+$ sh <<'EOF'
+> tmp=$(mktemp -d)
+> cd "$tmp"
+> run() { env -u OPENSEEK_MODEL -u OPENSEEK_THINKING DEEPSEEK=test-key OPENSEEK_RETRY_ATTEMPTS=1 openseek.exe run --session demo --api-url "http://127.0.0.1:9/chat/completions" "$@" "say hi" >/dev/null 2>&1; }
+> run --model deepseek-v4-pro --thinking max
+> cat .openseek/sessions/demo/model.json; echo
+> run
+> cat .openseek/sessions/demo/model.json; echo
+> run --thinking high
+> cat .openseek/sessions/demo/model.json; echo
+> env -u DEEPSEEK openseek.exe sessions list --format json | grep -o '"model_settings":{[^}]*}'
+> env -u DEEPSEEK openseek.exe sessions fork demo --as retry >/dev/null
+> cat .openseek/sessions/retry/model.json; echo
+> rm -rf "$tmp"
+> EOF
+{"model":"deepseek-v4-pro","thinking":"max"}
+{"model":"deepseek-v4-pro","thinking":"max"}
+{"model":"deepseek-v4-pro","thinking":"high"}
+"model_settings":{"model":"deepseek-v4-pro","thinking":"high"}
+{"model":"deepseek-v4-pro","thinking":"high"}
+```
+
 ## `--dir` Selects The Workspace Root
 
 `--dir` defaults to `.`, but it can point a run at another workspace. When the
 final path component is missing and the parent exists, OpenSeek creates that one
-directory, logs `workspace_created`, and resolves the default session root under
+directory, reports it on stderr, and resolves the default session root under
 it.
 
 ```mooncram
 $ sh <<'EOF'
 > tmp=$(mktemp -d)
 > mkdir -p "$tmp/parent"
-> if env DEEPSEEK=test-key OPENSEEK_RETRY_ATTEMPTS=1 openseek.exe run --dir "$tmp/parent/new" --api-url "http://127.0.0.1:9/chat/completions" "say hi" > "$tmp/out.jsonl" 2>/dev/null; then echo exit-zero; else echo exit-non-zero; fi
+> if env DEEPSEEK=test-key OPENSEEK_RETRY_ATTEMPTS=1 openseek.exe run --dir "$tmp/parent/new" --api-url "http://127.0.0.1:9/chat/completions" "say hi" > /dev/null 2> "$tmp/err.txt"; then echo exit-zero; else echo exit-non-zero; fi
 > if test -d "$tmp/parent/new"; then echo dir-created; else echo dir-missing; fi
-> grep -c '"event":"workspace_created"' "$tmp/out.jsonl"
+> grep -c '^created ' "$tmp/err.txt"
 > env -u DEEPSEEK openseek.exe sessions list --dir "$tmp/parent/new" | cut -f1 | sed -E 's/cli-[0-9]{8}-[0-9]{6}-[0-9]{3}(-[A-Za-z0-9]+)?/cli-<stamp>/'
 > env -u DEEPSEEK openseek.exe sessions list --dir "$tmp/parent/fresh" > "$tmp/session-list.out"
 > if test -d "$tmp/parent/fresh"; then echo session-dir-created; else echo session-dir-missing; fi
@@ -396,6 +541,37 @@ $ printf '{"command":"steer","text":"too late"}\n' | env DEEPSEEK=test-key opens
 "event":"steer_dropped"
 ```
 
+Tagged steering keeps its submission id in the rejection receipt:
+
+```mooncram
+$ printf '{"command":"steer","text":"too late","submission_id":"late-steer"}\n' | env DEEPSEEK=test-key openseek.exe serve 2>/dev/null | grep '"event":"steer_dropped"'
+{"event":"steer_dropped","content":"too late","submission_id":"late-steer"}
+```
+
+The engine reports what it holds of its MCP servers without being asked: an
+`mcp_status` event as soon as it starts, and another each time that state
+changes. Every one carries the whole state, so a controller keeps the latest.
+A server connects in the background when a script first reaches it, so
+commands are read meanwhile. With nothing configured there are no configs and
+no servers:
+
+```mooncram
+$ env DEEPSEEK=test-key openseek.exe serve </dev/null 2>/dev/null | grep '"event":"mcp_status"'
+{"event":"mcp_status","status":{"configs":[],"servers":[]}}
+```
+
+A configured server is listed from the start, `idle` until a script reaches
+it, even one that could never start:
+
+```mooncram
+$ sh <<'EOF'
+> printf '{"mcpServers":{"notes":{"command":"openseek-no-such-mcp-server"}}}' > mcp.json
+> env DEEPSEEK=test-key openseek.exe serve --mcp-config mcp.json </dev/null 2>/dev/null | grep '"event":"mcp_status"'
+> rm -f mcp.json
+> EOF
+{"event":"mcp_status","status":{"configs":[{"path":"mcp.json","state":"loaded"}],"servers":[{"name":"notes","transport":"stdio","target":"openseek-no-such-mcp-server","state":"idle"}]}}
+```
+
 `serve` takes no positional; a stray task is rejected by the parser before
 anything runs.
 
@@ -437,7 +613,7 @@ $ sh <<'EOF'
 > PKG
 > cat > "$tmp/cmd/echoargs/main.mbt" <<'MBT'
 > ///|
-> fn main raise {
+> fn main {
 >   let matches = @argparse.parse(
 >     Command(
 >       "echoargs",
@@ -463,4 +639,22 @@ $ sh <<'EOF'
 > EOF
 input=sample.toml
 stdin=true
+```
+
+## Multiple MCP Configuration Files
+
+The validation command accepts repeated paths. Explicit arguments replace the
+environment fallback, and empty arguments do not name a file.
+
+```mooncram
+$ sh <<'EOF'
+> d=$(mktemp -d)
+> cd "$d"
+> printf '{"mcpServers":{}}' > first.json
+> printf '{"mcpServers":{}}' > second.json
+> OPENSEEK_MCP_CONFIG=missing.json openseek.exe mcp --mcp-config first.json --mcp-config= --mcp-config=second.json
+> cd /
+> rm -rf "$d"
+> EOF
+first.json, second.json: no servers configured
 ```

@@ -1,11 +1,42 @@
 ///|
-/// Options shared by the agent-running mains (`cmd/openseek` here and the
+let provider_api_key_options : Map[String, String] = {
+  "DEEPSEEK": "deepseek-api-key",
+  "KIMI": "kimi-api-key",
+  "GLM": "glm-api-key",
+}
+
+///|
+/// Resolve a nonblank chat key from the parsed options. An explicit
+/// `--api-key` wins, followed by the selected provider's option or environment
+/// variable, then `OPENSEEK_API_KEY`.
+pub fn resolve_api_key(
+  model : @deepseek.Model,
+  matches : @argparse.Matches,
+) -> String? {
+  let generic_key = match matches.values.get("api-key") {
+    Some([key, ..]) if !key.is_blank() => Some(key.trim().to_owned())
+    _ => None
+  }
+  if matches.sources.get("api-key") is Some(Argv) && generic_key is Some(_) {
+    return generic_key
+  }
+  if provider_api_key_options.get(model.api_key_env()) is Some(option) &&
+    matches.values.get(option) is Some([key, ..]) &&
+    !key.is_blank() {
+    Some(key.trim().to_owned())
+  } else {
+    generic_key
+  }
+}
+
+///|
+/// Options shared by the agent-running mains (the root CLI here and the
 /// `openseek_tui` binary in `moonbitlang/openseek_tui`): `--api-key`,
 /// `--model`, `--api-url`, `--retry-attempts`, `--retry-backoff-ms`,
 /// `--max-steps`, `--thinking`, `--session`, `--session-root`, plus the
 /// provider-specific key options.
 ///
-/// `cmd/openseek` installs these on its root command with `global=true`, so
+/// The root CLI installs these on its root command with `global=true`, so
 /// they read the same value in any position — `openseek --api-key k run`,
 /// `openseek run --api-key k` — and the engine subcommands inherit them rather
 /// than redeclaring (redeclaring a global is a build error). `openseek_tui`
@@ -16,47 +47,36 @@
 /// `global` is a parameter so the TUI main can build a standalone (non-global)
 /// command.
 pub fn agent_shared_options(
-  global? : Bool = false,
+  global~ : Bool = false,
 ) -> Array[@argparse.OptionArg] {
   [
     OptionArg(
       "api-key",
       long="api-key",
+      env=@deepseek.CustomApiKeyEnv,
       default_values=[""],
       global~,
       about="API key for the selected chat provider.",
     ),
-    OptionArg(
-      "deepseek-api-key",
-      long="deepseek-api-key",
-      env="DEEPSEEK",
-      default_values=[""],
-      global~,
-      hidden=true,
-    ),
-    OptionArg(
-      "kimi-api-key",
-      long="kimi-api-key",
-      env="KIMI",
-      default_values=[""],
-      global~,
-      hidden=true,
-    ),
-    OptionArg(
-      "glm-api-key",
-      long="glm-api-key",
-      env="GLM",
-      default_values=[""],
-      global~,
-      hidden=true,
-    ),
+    ..[
+      for env, name in provider_api_key_options => {
+        @argparse.OptionArg(
+          name,
+          long=name,
+          env~,
+          default_values=[""],
+          global~,
+          hidden=true,
+        )
+      }
+    ],
     OptionArg(
       "model",
       long="model",
       env="OPENSEEK_MODEL",
       default_values=[@deepseek.Deepseek(V4Flash).to_string()],
       global~,
-      about="Chat model: deepseek-v4-flash, deepseek-v4-pro, kimi-k2.7-code, kimi-k2.7-code-highspeed, glm-5.3, or glm-5.3-flash.",
+      about="Chat model: deepseek-flash, deepseek-v4-pro, kimi-k2.7-code, kimi-k2.7-code-highspeed, glm-5.3, glm-5.3-flash, or any model id configured in Settings.",
     ),
     OptionArg(
       "api-url",

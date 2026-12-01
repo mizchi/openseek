@@ -1,6 +1,119 @@
 import { test, expect } from '@playwright/test';
 import { VizBrowserHarness } from './support/viz_browser_harness.js';
 
+test('standalone exports show embedded images and interactive artifacts', async ({ page }) => {
+  const viewer = new VizBrowserHarness(page);
+  const events = viewer.events.trim().split('\n').map(line => JSON.parse(line));
+  const user = events.find(event => event.item?.kind === 'user');
+  user.item.payload.content = [
+    { type: 'text', text: 'Inspect the session viewer' },
+    { type: 'image', media_type: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==' },
+  ];
+  events.find(event => event.item?.kind === 'assistant').item.payload.content =
+    '```openseek-file artifact\nscratch/artifact/chart.html\n```';
+  viewer.events = events.map(event => JSON.stringify(event)).join('\n') + '\n';
+  await viewer.install({ standalone: true, artifacts: {
+    '/api/artifacts/viz-1': JSON.stringify({
+      'scratch/artifact/chart.html': '<button onclick="this.textContent=\'Clicked\'">Chart</button>',
+    }),
+  } });
+  await viewer.goto();
+  await viewer.openSession();
+  for (const mode of ['Raw log', 'Model view']) {
+    await page.getByRole('button', { name: mode, exact: true }).click();
+    await expect(page.locator('img[alt="Image"]').first()).toBeVisible();
+    const chart = page.frameLocator('iframe.workspace-artifact').getByRole('button');
+    await chart.click();
+    await expect(chart).toHaveText('Clicked');
+  }
+  expect(viewer.pageErrors).toEqual([]);
+});
+
+test('standalone artifacts sync viewer theme without reloading and auto-resize to content', async ({ page }) => {
+  await page.emulateMedia({ colorScheme: 'dark' });
+  const viewer = new VizBrowserHarness(page);
+  const events = viewer.events.trim().split('\n').map(line => JSON.parse(line));
+  events.find(event => event.item?.kind === 'assistant').item.payload.content =
+    '```openseek-file artifact\nscratch/artifact/themed.html\n```';
+  viewer.events = events.map(event => JSON.stringify(event)).join('\n') + '\n';
+  const artifactHtml = [
+    '<!doctype html><html><head><style>',
+    'body { margin: 0; color: light-dark(#111827, #f9fafb); background: transparent; }',
+    '#tall { height: 740px; }',
+    '</style></head><body>',
+    '<button id="inc" type="button">0</button>',
+    '<div id="theme"></div>',
+    '<div id="changes"></div>',
+    '<div id="tall">Tall chart</div>',
+    '<script>',
+    'const themeEl = document.getElementById("theme");',
+    'const changesEl = document.getElementById("changes");',
+    'const changes = [];',
+    'const render = () => {',
+    '  const ctx = window.openseekArtifact?.hostContext;',
+    '  themeEl.textContent = `${document.documentElement.dataset.theme}|${ctx?.theme}|${getComputedStyle(document.body).color}`;',
+    '  changesEl.textContent = changes.join(",");',
+    '};',
+    'let count = 0;',
+    'document.getElementById("inc").addEventListener("click", e => {',
+    '  count += 1;',
+    '  e.target.textContent = String(count);',
+    '});',
+    'let lastTheme = window.openseekArtifact?.hostContext?.theme;',
+    'window.openseekArtifact?.onHostContextChange(next => {',
+    '  if (next.theme !== lastTheme) {',
+    '    lastTheme = next.theme;',
+    '    changes.push(next.theme);',
+    '  }',
+    '  render();',
+    '});',
+    'render();',
+    '</script></body></html>',
+  ].join('\n');
+  await viewer.install({ standalone: true, artifacts: {
+    '/api/artifacts/viz-1': JSON.stringify({
+      'scratch/artifact/themed.html': artifactHtml,
+    }),
+  } });
+  await viewer.goto();
+  await viewer.openSession();
+
+  const iframe = page.locator('iframe.workspace-artifact');
+  const frame = page.frameLocator('iframe.workspace-artifact');
+  await expect(iframe).toBeVisible();
+  await expect(frame.locator('#theme')).toContainText('dark|dark|rgb(249, 250, 251)');
+
+  // Height auto-resizes to fit the 740px body instead of staying at the CSS default.
+  await expect.poll(async () => {
+    const box = await iframe.boundingBox();
+    return box ? box.height : 0;
+  }).toBeGreaterThanOrEqual(740);
+
+  // Mutate stateful UI inside the iframe, then toggle viewer themes and ensure
+  // state and resized height survive without reloading srcdoc.
+  await frame.locator('#inc').click();
+  await expect(frame.locator('#inc')).toHaveText('1');
+
+  await page.getByRole('button', { name: 'Light', exact: true }).click();
+  await expect(frame.locator('#theme')).toContainText('light|light|rgb(17, 24, 39)');
+  await expect(frame.locator('#changes')).toHaveText('light');
+  await expect(frame.locator('#inc')).toHaveText('1');
+  const heightAfterLight = (await iframe.boundingBox())?.height ?? 0;
+  expect(heightAfterLight).toBeGreaterThanOrEqual(740);
+
+  await page.getByRole('button', { name: 'Dark', exact: true }).click();
+  await expect(frame.locator('#theme')).toContainText('dark|dark|rgb(249, 250, 251)');
+  await expect(frame.locator('#changes')).toHaveText('light,dark');
+  await expect(frame.locator('#inc')).toHaveText('1');
+
+  await page.getByRole('button', { name: 'System', exact: true }).click();
+  await page.emulateMedia({ colorScheme: 'light' });
+  await expect(frame.locator('#theme')).toContainText('light|light|rgb(17, 24, 39)');
+  await expect(frame.locator('#inc')).toHaveText('1');
+
+  expect(viewer.pageErrors).toEqual([]);
+});
+
 test('session filters and argument modes change what the reader can see', async ({ page }) => {
   const viewer = new VizBrowserHarness(page);
   await viewer.install();
@@ -39,30 +152,54 @@ test('session filters and argument modes change what the reader can see', async 
   expect(viewer.pageErrors).toEqual([]);
 });
 
-test('build-error filter separates build diagnostics from other failures', async ({ page }) => {
-  const viewer = new VizBrowserHarness(page);
-  await viewer.install();
-  await viewer.goto();
-  await viewer.openSession();
-  await page.getByRole('button', { name: 'Raw log' }).click();
+for (const mode of ['Raw log', 'Model view']) {
+  test(`build-error filter separates build diagnostics from other failures in ${mode}`, async ({ page }) => {
+    const viewer = new VizBrowserHarness(page);
+    const events = viewer.events.trim().split('\n').map(line => JSON.parse(line));
+    const buildResult = events.find(event => event.item?.kind === 'tool_result' &&
+      event.item.payload.tool_call_id === 'mbtx-build');
+    buildResult.item.payload.content = [
+      { type: 'text', text: 'type mismatch' },
+      { type: 'image', media_type: 'image/png', data: 'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==' },
+    ];
+    viewer.events = events.map(event => JSON.stringify(event)).join('\n') + '\n';
+    await viewer.install();
+    await viewer.goto();
+    await viewer.openSession();
+    await page.getByRole('button', { name: mode, exact: true }).click();
 
-  const buildFailure = page.locator('details.card').filter({ hasText: 'type mismatch' });
-  const buildCall = page.locator('summary.tool-call-name').filter({ hasText: 'Check <compiler> diagnostics' });
-  await expect(buildCall).toBeVisible();
-  await expect(buildCall).toContainText('mbtx (build failed, exit=1)');
-  const runtimeFailure = page.locator('details.card').filter({ hasText: 'runtime trap' });
-  const shellFailure = page.locator('details.card').filter({ hasText: 'fixture failure' });
-  await page.getByRole('button', { name: 'Build errors only', exact: true }).click();
-  await expect(buildFailure).toBeVisible();
-  await expect(runtimeFailure).toBeHidden();
-  await expect(shellFailure).toBeHidden();
+    const buildFailure = page.locator('details.card').filter({ hasText: 'type mismatch' });
+    await expect(buildFailure).toHaveClass(/\berror\b/);
+    await expect(buildFailure.locator(':scope > summary')).toContainText('Tool error · mbtx');
+    await buildFailure.locator(':scope > summary').click();
+    await expect(buildFailure.getByText(
+      mode === 'Raw log' ? '[Image: image/png, 70 bytes]' : '[Image]',
+      { exact: true },
+    )).toBeVisible();
+    const buildCall = page.locator('summary.tool-call-name').filter({ hasText: 'Check <compiler> diagnostics' });
+    const runtimeCall = page.locator('summary.tool-call-name').filter({ hasText: 'mbtx run' });
+    await expect(buildCall).toBeVisible();
+    await expect(buildCall).toContainText('mbtx build 🚩');
+    await expect(page.locator('.tool-call-build-failed')).toContainText('Check <compiler> diagnostics');
+    await expect(page.locator('.tool-call-run-failed')).toContainText('runtime error');
+    const runtimeFailure = page.locator('details.card').filter({ hasText: 'runtime trap' });
+    const shellFailure = page.locator('details.card').filter({ hasText: 'fixture failure' });
+    await page.getByRole('button', { name: 'Build errors only', exact: true }).click();
+    await expect(buildFailure).toBeVisible();
+    await expect(buildCall).toBeVisible();
+    await expect(runtimeCall).toBeHidden();
+    await expect(runtimeFailure).toBeHidden();
+    await expect(shellFailure).toBeHidden();
 
-  await page.getByRole('button', { name: 'Errors only', exact: true }).click();
-  await expect(buildFailure).toBeVisible();
-  await expect(runtimeFailure).toBeVisible();
-  await expect(shellFailure).toBeVisible();
-  expect(viewer.pageErrors).toEqual([]);
-});
+    await page.getByRole('button', { name: 'Errors only', exact: true }).click();
+    await expect(buildFailure).toBeVisible();
+    await expect(buildCall).toBeVisible();
+    await expect(runtimeCall).toBeVisible();
+    await expect(runtimeFailure).toBeVisible();
+    await expect(shellFailure).toBeVisible();
+    expect(viewer.pageErrors).toEqual([]);
+  });
+}
 
 test('a dropped session file replaces the served selection without another fetch', async ({ page }) => {
   const viewer = new VizBrowserHarness(page);
@@ -246,6 +383,42 @@ test('a tool pairing link brings its distant result into view', async ({ page })
   await expect(pairingLinks.last()).not.toBeInViewport();
   await pairingLinks.first().click();
   await expect(pairingLinks.last()).toBeInViewport({ ratio: 1 });
+  expect(viewer.pageErrors).toEqual([]);
+});
+
+test('a write body is highlighted by its path extension', async ({ page }) => {
+  const viewer = new VizBrowserHarness(page);
+  const writeCall = (id, path, content) => ({ id, name: 'write', arguments: JSON.stringify({ path, content }) });
+  viewer.events = viewer.eventLog([
+    {
+      sequence: 1,
+      item: {
+        kind: 'assistant',
+        payload: {
+          content: '',
+          tool_calls: [
+            writeCall('write-mbtx', 'git.mbtx', 'async fn main {\n  println("hi")\n}'),
+            writeCall('write-txt', 'notes.txt', 'fn is not code here'),
+          ],
+        },
+      },
+    },
+  ]);
+  await viewer.install();
+  await viewer.goto();
+  await viewer.openSession();
+  await page.getByRole('button', { name: 'Raw log' }).click();
+
+  const bodies = page.locator('.arg-field').filter({ hasText: 'content' }).locator('pre.moonbit-source');
+  await expect(bodies).toHaveCount(2);
+  const mbtx = bodies.first();
+  await expect(mbtx.locator('.mtk3').first()).toHaveText('async');
+  await expect(mbtx.locator('.mtk5').first()).toContainText('"hi"');
+  await expect(mbtx.locator('.moonbit-line')).toHaveCount(3);
+  // An extension without a tokenizer keeps plain, numbered text.
+  const plain = bodies.last();
+  await expect(plain).toContainText('fn is not code here');
+  await expect(plain.locator('[class^="mtk"]')).toHaveCount(0);
   expect(viewer.pageErrors).toEqual([]);
 });
 
@@ -443,23 +616,92 @@ test('the prompt rail previews typed prompts and jumps to them', async ({ page }
   expect(viewer.pageErrors).toEqual([]);
 });
 
-test("a subagent transcript's task is not captioned as the user's", async ({ page }) => {
+test('scrubber navigation preserves hash state and clamps its transient tooltip', async ({ page }) => {
+  await page.setViewportSize({ width: 900, height: 500 });
   const viewer = new VizBrowserHarness(page);
-  viewer.sessionId = 'viz-1-sr-1';
-  viewer.events = viewer.eventLog([
-    { sequence: 1, item: { kind: 'user', payload: { content: 'Question: which version?' } } },
-    {
-      sequence: 2,
-      item: { kind: 'assistant', payload: { content: 'Looking it up.', tool_calls: [] } },
-    },
-  ], { id: viewer.sessionId });
+  viewer.events = viewer.eventLog(Array.from({ length: 30 }, (_, i) => ({
+    sequence: i * 2 + 2,
+    item: { kind: 'assistant', payload: { content: `Step ${i + 1}`, tool_calls: [] } },
+  })));
+  await viewer.install();
+  // Sequence 3 is absent: restore to the following visible anchor, not the top.
+  await viewer.goto('#s=viz-1&v=raw&seq=3&extra=keep');
+  await expect(page.locator('#seq-4')).toBeInViewport();
+  const segments = page.locator('.step-seg');
+  await expect(segments).toHaveCount(30);
+  const tip = page.locator('.scrubber-tip');
+  for (const segment of [segments.first(), segments.last()]) {
+    await segment.hover();
+    await expect(tip).toBeVisible();
+    await expect(tip).toHaveText(await segment.getAttribute('data-label'));
+    const bounds = await tip.boundingBox();
+    expect(bounds.x).toBeGreaterThanOrEqual(7);
+    expect(bounds.x + bounds.width).toBeLessThanOrEqual(893);
+  }
+  const historyLength = await page.evaluate(() => history.length);
+  await segments.last().click();
+  await expect(page.locator('#seq-60')).toBeInViewport();
+  await expect(tip).toBeHidden();
+  const hash = await page.evaluate(() => Object.fromEntries(new URLSearchParams(location.hash.slice(1))));
+  expect(hash).toMatchObject({ s: 'viz-1', v: 'raw', extra: 'keep' });
+  expect(await page.evaluate(() => history.length)).toBe(historyLength);
+  await expect(page.locator('.step-seg.current')).toHaveCount(1);
+  expect(viewer.pageErrors).toEqual([]);
+});
+
+test('--watch refreshes the open session as its log grows', async ({ page }) => {
+  const viewer = new VizBrowserHarness(page);
+  await viewer.install({ watchMs: 200 });
+  await viewer.goto();
+  await viewer.openSession();
+  await expect(page.locator('.header-meta')).toContainText('live');
+
+  // Polls while nothing changed ask with the size the viewer already has.
+  await expect.poll(() => viewer.apiRequests.filter(url => url.includes('known_bytes=')).length)
+    .toBeGreaterThan(1);
+
+  viewer.events += JSON.stringify({
+    sequence: 8,
+    ts: 8_000,
+    item: { kind: 'user', payload: { content: 'A prompt that arrived later' } },
+  }) + '\n';
+  await expect(page.locator('.card').getByText('A prompt that arrived later', { exact: true }))
+    .toBeVisible();
+  await expect(page.locator('.header-meta')).toContainText('8 event(s)');
+  expect(viewer.pageErrors).toEqual([]);
+});
+
+test('a served viewer without --watch never polls', async ({ page }) => {
+  const viewer = new VizBrowserHarness(page);
   await viewer.install();
   await viewer.goto();
   await viewer.openSession();
-  await page.getByRole('button', { name: 'Raw log' }).click();
+  await page.waitForTimeout(600);
+  await expect(page.locator('.header-meta')).not.toContainText('live');
+  expect(viewer.apiRequests.filter(url => url.includes('known_bytes='))).toEqual([]);
+});
 
-  await expect(page.locator('.card.user.delegated')).toHaveCount(1);
-  await expect(page.locator('.card.user.delegated')).toContainText('Task from parent');
-  await expect(page.locator('.card.user.typed')).toHaveCount(0);
+test('--watch opens a linked session once it starts', async ({ page }) => {
+  // `openseek run --inspect` prints its link before the run records anything,
+  // so the page can load before the session is listed.
+  const viewer = new VizBrowserHarness(page);
+  await viewer.install({ watchMs: 200 });
+  await viewer.goto('#s=run-late');
+  await expect(page.getByText('waiting for run-late to start…')).toBeVisible();
+
+  viewer.extraSessionRows.push({
+    key: 'run-late',
+    id: 'run-late',
+    root_label: '/workspace/.openseek',
+    is_marker: true,
+    last_active: 2,
+    first_prompt: 'A run that started after its link',
+  });
+  viewer.childEvents.set('run-late', viewer.eventLog([
+    { sequence: 1, item: { kind: 'user', payload: { content: 'A run that started after its link' } } },
+  ], { id: 'run-late' }));
+
+  await expect(page.locator('.header-id', { hasText: 'run-late' })).toBeVisible();
+  await expect(page.locator('.header-meta')).toContainText('live');
   expect(viewer.pageErrors).toEqual([]);
 });

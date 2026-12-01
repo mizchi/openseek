@@ -15,7 +15,7 @@
 /// so a pathological session name cannot overflow it — beyond that the id is
 /// simply not a child id, which is the fail-closed reading (it renders as an
 /// ordinary session rather than folding under a parent it may not have).
-pub fn split_child_session_id(id : String) -> (String, Int)? {
+pub fn split_child_session_id(id : String) -> (String, Int32)? {
   let marker = "-sr-"
   let mut offset = 0
   let mut last = None
@@ -34,13 +34,11 @@ pub fn split_child_session_id(id : String) -> (String, Int)? {
   let digits = id[start + marker.length():]
   guard !digits.is_empty() &&
     digits.length() <= 9 &&
-    digits.iter().all(c => c.is_ascii_digit()) else {
+    digits.all(c => c.is_ascii_digit()) else {
     return None
   }
-  let ordinal = for c in digits; ordinal = 0 {
-    continue ordinal * 10 + (c.to_int() - '0'.to_int())
-  } nobreak {
-    ordinal
-  }
+  let ordinal = digits.fold(init=0, (ordinal, c) => {
+    ordinal * 10 + (c.to_int() - '0'.to_int())
+  })
   Some((id[:start].to_owned(), ordinal))
 }

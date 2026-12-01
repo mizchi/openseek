@@ -3,8 +3,6 @@
 ///
 /// The fields mirror the two HTTP responses consumed by `cmd/viz_app`: the
 /// session-list row and the raw JSONL envelope for that row.
-/// The fields mirror the two HTTP responses consumed by `cmd/viz_app`: the
-/// session-list row and the raw JSONL envelope for that row.
 struct Session {
   key : String
   id : String
@@ -14,6 +12,7 @@ struct Session {
   last_active : Double?
   first_prompt : String
   events : String
+  artifacts : Map[String, String]
 }
 
 ///|
@@ -27,17 +26,25 @@ pub fn Session::Session(
   last_active~ : Double?,
   first_prompt~ : String,
   events~ : String,
+  artifacts~ : Map[String, String] = Map([]),
 ) -> Session {
-  { key, id, root, root_label, is_marker, last_active, first_prompt, events, }
+  {
+    key,
+    id,
+    root,
+    root_label,
+    is_marker,
+    last_active,
+    first_prompt,
+    events,
+    artifacts,
+  }
 }
 
 ///|
 /// Encode the sidebar row consumed by `/api/sessions`.
 fn Session::listing_json(self : Session) -> Json {
-  let last_active : Json = match self.last_active {
-    Some(seconds) => Json::number(seconds)
-    None => Json::null()
-  }
+  let last_active = self.last_active.map_or(null, n => Json::number(n))
   {
     "key": self.key,
     "id": self.id,
@@ -86,15 +93,18 @@ pub fn StandaloneExport::render(
   self : StandaloneExport,
   sessions : Array[Session],
 ) -> String raise {
-  let listing = sessions.map(session => session.listing_json()).to_json()
-  let data : Map[String, Json] = Map([])
-  data["/api/sessions"] = Json(listing.stringify())
-  for session in sessions {
-    data["/api/sessions/\{session.key}"] = Json(
-      session.envelope_json().stringify(),
-    )
-  }
-  let blob = self.escape_json_for_html(data.to_json().stringify())
+  self.render_json(self.json(sessions))
+}
+
+///|
+/// Embed an already serialized dataset from `json`, so a caller that also
+/// keeps the JSON serializes the captured sessions only once.
+pub fn StandaloneExport::render_json(
+  self : StandaloneExport,
+  json : String,
+) -> String raise {
+  // Escape HTML script-data transitions while preserving the decoded JSON text.
+  let blob = json.replace_all(old="<", new="\\u003c")
   let bundle = self.escape_script_close(self.bundle_js)
   let scripts = "<script>window.__OPENSEEK_DATA__ = \{blob};</script>\n<script>\n\{bundle}\n</script>"
   let marker = "<script src=\"/viz_app.js\"></script>"
@@ -108,13 +118,28 @@ pub fn StandaloneExport::render(
 }
 
 ///|
-/// Escape HTML script-data transitions while preserving the decoded JSON text.
-fn StandaloneExport::escape_json_for_html(
-  self : StandaloneExport,
-  json : String,
+/// Downloadable JSON is exactly the visualizer dataset embedded in HTML,
+/// before HTML escaping. Both formats must use the same captured sessions.
+pub fn StandaloneExport::json(
+  _self : StandaloneExport,
+  sessions : Array[Session],
 ) -> String {
-  let _ = self
-  json.replace_all(old="<", new="\\u003c")
+  let listing = Json(sessions.map(session => session.listing_json()))
+  let data : Map[String, Json] = Map([])
+  data["/api/sessions"] = Json(listing.stringify())
+  for session in sessions {
+    data["/api/sessions/\{session.key}"] = Json(
+      session.envelope_json().stringify(),
+    )
+    if !session.artifacts.is_empty() {
+      let artifacts : Map[String, Json] = Map([])
+      for path, content in session.artifacts {
+        artifacts[path] = Json(content)
+      }
+      data["/api/artifacts/\{session.id}"] = Json(Json(artifacts).stringify())
+    }
+  }
+  Json(data).stringify()
 }
 
 ///|
@@ -143,7 +168,7 @@ fn StandaloneExport::escape_script_close(
 fn StandaloneExport::is_script_close_tail(
   self : StandaloneExport,
   chars : Array[Char],
-  index : Int,
+  index : Int32,
 ) -> Bool {
   let _ = self
   let tail = ['/', 's', 'c', 'r', 'i', 'p', 't']

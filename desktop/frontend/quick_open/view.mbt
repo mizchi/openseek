@@ -1,6 +1,7 @@
-// The palette's markup and the two after-render DOM writes it needs. The
-// element ids below are also the handles those writes use, so they are private
-// constants rather than literals repeated at each site.
+// The palette's markup and after-render focus and dismissal handling.
+
+///|
+const DialogId : String = "quick-open-dialog"
 
 ///|
 const InputId : String = "quick-open-input"
@@ -9,21 +10,38 @@ const InputId : String = "quick-open-input"
 const ListId : String = "quick-open-list"
 
 ///|
-fn row_id(index : Int) -> String {
+fn row_id(index : Int32) -> String {
   "quick-open-row-\{index}"
 }
 
 ///|
-/// Move keyboard focus into the palette input once it exists. Opening renders
-/// the dialog for the first time, so the write waits for that render.
+/// Open the palette and focus its input after rendering the search run.
 fn focus_after_render() -> @cmd.Cmd {
+  @cmd.batch([
+    @dialog.show(DialogId),
+    @cmd.custom_cmd(
+      _ => {
+        if @dom.document().get_element_by_id(InputId).to_option() is Some(input) {
+          if input.to_html_element() is Some(element) {
+            element.focus()
+          }
+        }
+      },
+      kind=@cmd.after_render,
+    ),
+  ])
+}
+
+///|
+fn dismiss_if_closed(emit : @cmd.Emit[Msg]) -> @cmd.Cmd {
+  // A pick retires its run immediately, but native `close` arrives later.
+  // Let any show queued by the next shortcut run before checking that close.
   @cmd.custom_cmd(
-    _ => {
-      if @dom.document().get_element_by_id(InputId).to_option() is Some(input) {
-        let _ : @js.Value = @js.Value::cast_from(input).apply_with_string(
-          "focus",
-          ([] : Array[@js.Value]),
-        )
+    scheduler => {
+      if @dom.document().get_element_by_id(DialogId).to_option() is Some(node) &&
+        node.to_html_dialog_element() is Some(dialog) &&
+        !dialog.open() {
+        scheduler.add(emit(Dismiss))
       }
     },
     kind=@cmd.after_render,
@@ -31,7 +49,7 @@ fn focus_after_render() -> @cmd.Cmd {
 }
 
 ///|
-fn scroll_selection_after_render(index : Int) -> @cmd.Cmd {
+fn scroll_selection_after_render(index : Int32) -> @cmd.Cmd {
   @cmd.custom_cmd(
     _ => {
       if @dom.document().get_element_by_id(row_id(index)).to_option()
@@ -47,7 +65,7 @@ fn scroll_selection_after_render(index : Int) -> @cmd.Cmd {
 /// Codicon class for the LSP SymbolKind numeric wire value. Related kinds are
 /// intentionally grouped so the small quick-pick row has a stable visual
 /// vocabulary rather than 26 barely distinguishable glyphs.
-fn symbol_kind_icon_class(kind : Int?) -> String {
+fn symbol_kind_icon_class(kind : Int32?) -> String {
   match kind {
     Some(1) => "codicon-symbol-file"
     Some(2) | Some(3) | Some(4) | Some(19) => "codicon-symbol-namespace"
@@ -82,7 +100,7 @@ fn Item::icon_class(self : Item) -> String {
 }
 
 ///|
-fn key_attrs(emit : @cmd.Emit[Msg], selected : Int?) -> @html.Attrs {
+fn key_attrs(emit : @cmd.Emit[Msg], selected : Int32?) -> @html.Attrs {
   @html.Attrs::build().on_keydown(event => {
     if event.is_composing() {
       return @cmd.none
@@ -105,25 +123,24 @@ fn key_attrs(emit : @cmd.Emit[Msg], selected : Int?) -> @html.Attrs {
           None => @cmd.none
         }
       }
-      "Escape" => {
-        event.prevent_default()
-        emit(Dismiss)
-      }
       _ => @cmd.none
     }
   })
 }
 
 ///|
-fn empty_view(open : Open) -> @html.Html {
+fn empty_view(open : Open, locale : @i18n.Locale) -> @html.Html {
   let (class, message) = match (open.phase, open.provider()) {
-    (Debouncing | Loading, Files) => ("quick-open-empty", "Indexing files…")
+    (Debouncing | Loading, Files) =>
+      ("quick-open-empty", Message::IndexingFiles.text(locale))
     (Debouncing | Loading, Symbols) =>
-      ("quick-open-empty", "Searching symbols…")
-    (Failed, Files) => ("quick-open-empty error", "File search failed")
-    (Failed, Symbols) => ("quick-open-empty error", "Symbol search failed")
-    (Ready, Files) => ("quick-open-empty", "No files found")
-    (Ready, Symbols) => ("quick-open-empty", "No symbols found")
+      ("quick-open-empty", Message::SearchingSymbols.text(locale))
+    (Failed, Files) =>
+      ("quick-open-empty error", Message::FileSearchFailed.text(locale))
+    (Failed, Symbols) =>
+      ("quick-open-empty error", Message::SymbolSearchFailed.text(locale))
+    (Ready, Files) => ("quick-open-empty", Message::NoFiles.text(locale))
+    (Ready, Symbols) => ("quick-open-empty", Message::NoSymbols.text(locale))
   }
   @html.div(
     class~,
@@ -133,26 +150,45 @@ fn empty_view(open : Open) -> @html.Html {
 }
 
 ///|
-/// The palette, or nothing at all while it is closed. Rendering a placeholder
-/// rather than dropping the node keeps the shell's overlay child indices
-/// stable across open and close.
-fn State::view(self : State, emit : @cmd.Emit[Msg]) -> @html.Html {
-  guard self.open is Some(open) else { return @html.nothing }
-  dialog_view(emit, open)
+fn State::view(
+  self : State,
+  emit : @cmd.Emit[Msg],
+  locale : @i18n.Locale,
+) -> @html.Html {
+  let label = if self.open is Some(open) && open.provider() is Symbols {
+    Message::SearchWorkspaceSymbols.text(locale)
+  } else {
+    Message::SearchWorkspaceFiles.text(locale)
+  }
+  @rui.dialog(
+    id=DialogId,
+    class="dialog-size-medium",
+    show_close=false,
+    on_close=_ => dismiss_if_closed(emit),
+    attrs=@html.Attrs::build().aria_label(label),
+    self.open
+    .map(open => dialog_contents(emit, open, locale, label))
+    .unwrap_or(@html.nothing),
+  )
 }
 
 ///|
-fn dialog_view(emit : @cmd.Emit[Msg], open : Open) -> @html.Html {
+fn dialog_contents(
+  emit : @cmd.Emit[Msg],
+  open : Open,
+  locale : @i18n.Locale,
+  dialog_label : String,
+) -> @html.Html {
   let selected = if open.current() is Some(_) {
     Some(open.selected)
   } else {
     None
   }
   let active_id = selected.map(index => row_id(index)).unwrap_or("")
-  let (dialog_label, placeholder, group_label) = if open.provider() is Files {
-    ("Search workspace files", "Search files", "Files")
+  let (placeholder, group_label) = if open.provider() is Files {
+    (Message::SearchFiles.text(locale), Message::Files.text(locale))
   } else {
-    ("Search workspace symbols", "Search symbols", "Symbols")
+    (Message::SearchSymbols.text(locale), Message::Symbols.text(locale))
   }
   let base_input_attrs = key_attrs(emit, selected)
     .id(InputId)
@@ -200,48 +236,40 @@ fn dialog_view(emit : @cmd.Emit[Msg], open : Open) -> @html.Html {
       )
     }
   ]
-  let list_children = if rows.is_empty() { [empty_view(open)] } else { rows }
+  let list_children = if rows.is_empty() {
+    [empty_view(open, locale)]
+  } else {
+    rows
+  }
   let list_busy = match open.phase {
     Debouncing | Loading => "true"
     _ => "false"
   }
-  @html.div(class="quick-open-backdrop", on_click=emit(Dismiss), [
+  @html.div([
+    @html.div(class="quick-open-input-wrap input-surface", [
+      @icons.icon(@icons.icon_search),
+      @html.input(
+        class="field-surface",
+        input_type=@html.InputType::Text,
+        value=open.value,
+        placeholder~,
+        on_input=emit.map(value => ValueChanged(value)),
+        attrs=input_attrs,
+      ),
+    ]),
     @html.div(
-      class="quick-open-dialog",
+      class="quick-open-group-label",
+      attrs=@html.Attrs::build().id("quick-open-group-label"),
+      group_label,
+    ),
+    @html.div(
+      class="quick-open-list",
       attrs=@html.Attrs::build()
-        .role("dialog")
-        .aria_modal("true")
-        .aria_label(dialog_label)
-        .on_click(event => {
-          event.stop_propagation()
-          @cmd.none
-        }),
-      [
-        @html.div(class="quick-open-input-wrap", [
-          @icons.icon(@icons.icon_search),
-          @html.input(
-            input_type=@html.InputType::Text,
-            value=open.value,
-            placeholder~,
-            on_input=emit.map(value => ValueChanged(value)),
-            attrs=input_attrs,
-          ),
-        ]),
-        @html.div(
-          class="quick-open-group-label",
-          attrs=@html.Attrs::build().id("quick-open-group-label"),
-          group_label,
-        ),
-        @html.div(
-          class="quick-open-list",
-          attrs=@html.Attrs::build()
-            .id(ListId)
-            .role("listbox")
-            .aria_labelledby("quick-open-group-label")
-            .aria_busy(list_busy),
-          list_children,
-        ),
-      ],
+        .id(ListId)
+        .role("listbox")
+        .aria_labelledby("quick-open-group-label")
+        .aria_busy(list_busy),
+      list_children,
     ),
   ])
 }

@@ -12,6 +12,3 @@ pub impl FromJson for Usage with fn from_json(
 ) -> Usage {
   Usage::parse_json(json, path)
 }
-
-///|
-pub extend Usage with FromJson::{from_json}

@@ -5,16 +5,18 @@ using @cmd {trait Scheduler}
 /// The working-tree document behind Token/Tree's synthetic Modified models.
 /// Historical comparisons and a deleted working file deliberately carry no
 /// live document because current-checkout IDE requests would be misleading.
-pub(all) struct SemanticReviewLiveDocument {
+#derive(Eq, Debug)
+pub struct SemanticReviewLiveDocument {
   resource : @common.Uri
   path : @pathx.Relative
-} derive(Eq, Debug)
+}
 
 ///|
 /// The smallest input that can change a Token/Tree section plan. Layout is
 /// deliberately absent: switching split/inline updates existing DiffEditors
 /// and never reruns MoonDiff.
-pub(all) struct SemanticReviewInput {
+#derive(Eq, Debug)
+pub struct SemanticReviewInput {
   old_name : String
   new_name : String
   old_source : String
@@ -27,7 +29,7 @@ pub(all) struct SemanticReviewInput {
   /// Modified document for language requests.
   feedback_file : @pathx.Relative?
   live_modified : SemanticReviewLiveDocument?
-} derive(Eq, Debug)
+}
 
 ///|
 fn ReviewDiffMode::semantic_mode(
@@ -67,15 +69,19 @@ fn semantic_review_input(state : State, ctx : Ctx) -> SemanticReviewInput? {
       )
     }
     None => {
-      guard ctx.active_file is Some(path) &&
+      guard ctx.active_file is Some(file) &&
+        ctx.relative(file) is Some(path) &&
         supports_moon_diff(path.0) &&
-        state.docs.get(path) is Some(doc) &&
+        state.docs.get(file) is Some(doc) &&
         doc.visible_diff() is Some((old_source, new_source)) else {
         return None
       }
       let live_modified = match doc.state {
-        TabLoaded(absolute~, ..) => Some({ resource: absolute, path, })
-        TabDeleted
+        TabLoaded(..) => Some({ resource: file, path, })
+        TabOffice(..)
+        | TabImage(..)
+        | TabPdf(..)
+        | TabDeleted
         | TabLoading
         | TabBinary
         | TabOversized
@@ -106,6 +112,7 @@ fn State::sync_semantic_review(self : State, ctx : Ctx) -> State {
   if input == self.semantic_review_input {
     return self
   }
+  let self = self.invalidate_review_hunk_surface()
   let plan = input.bind(input => {
     @moon_diff_provider.compute_sectioned_semantic_review_plan(
       input.old_source,
@@ -138,12 +145,14 @@ fn semantic_range_label(
 
 ///|
 fn semantic_section_label(
+  locale~ : @i18n.Locale = English,
   section : @moon_diff_provider.SemanticReviewSection,
 ) -> String {
   match (section.new_context, section.old_context, section.identity) {
     (Some(context), _, _) | (None, Some(context), _) => context
-    (None, None, Some(identity)) => "Top-level #\{identity + 1}"
-    (None, None, None) => "Whole file"
+    (None, None, Some(identity)) =>
+      dynamic_text(locale, DTopLevel((identity + 1).to_string()))
+    (None, None, None) => ui(locale, WholeFile)
   }
 }
 
@@ -180,9 +189,6 @@ fn semantic_editor_host_id(key : String) -> String {
 }
 
 ///|
-const SemanticReviewScrollWidthId = "semantic-review-scroll-width"
-
-///|
 /// Semantic fragments use side-specific schemes so the language registry can
 /// expose current-checkout IDE actions on Modified without advertising them on
 /// an Original revision that the host cannot answer for.
@@ -199,6 +205,7 @@ priv enum SemanticReviewSide {
 
 ///|
 fn semantic_fallback_notice(
+  locale~ : @i18n.Locale = English,
   section : @moon_diff_provider.SemanticReviewSection,
   requested : @moon_diff_provider.MoonDiffMode,
 ) -> @html.Html {
@@ -217,13 +224,13 @@ fn semantic_fallback_notice(
     [
       @html.strong(
         if whole && tree {
-          "Lexical fallback"
+          ui(locale, LexicalFallback)
         } else if whole {
-          "Sectioning fallback"
+          ui(locale, SectioningFallback)
         } else if tree {
-          "Section lexical fallback"
+          ui(locale, SectionLexicalFallback)
         } else {
-          "Section diff fallback"
+          ui(locale, SectionDiffFallback)
         },
       ),
       @html.span(section.fallbacks.join("; ")),
@@ -236,17 +243,18 @@ fn semantic_fallback_notice(
 /// intraline spans, gutters, and alignment zones are all rendered by the real
 /// DiffEditor mounted after paint.
 fn semantic_section_view(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   section : @moon_diff_provider.SemanticReviewSection,
   requested : @moon_diff_provider.MoonDiffMode,
   collapsed : Bool,
+  state : State,
 ) -> @html.Html {
-  let label = semantic_section_label(section)
+  let label = semantic_section_label(locale~, section)
   let location = semantic_section_location(section)
   let content : Array[@html.Html] = [
-    semantic_fallback_notice(section, requested),
-    @html.div(
-      class="semantic-entry-editor-parent",
+    semantic_fallback_notice(locale~, section, requested),
+    @html.div(class="semantic-entry-editor-parent", [
       @html.div(
         attrs=@html.Attrs::build()
           .id(semantic_editor_host_id(section.key))
@@ -254,7 +262,15 @@ fn semantic_section_view(
           .data_set("semantic-section", section.key),
         ([] : Array[@html.Html]),
       ),
-    ),
+      github_review_layer(
+        locale~,
+        dispatch,
+        state.github_review,
+        section.key,
+        Some(section),
+        !collapsed && github_review_semantic_matches(state),
+      ),
+    ]),
   ]
   @html.section(
     class=if collapsed {
@@ -279,9 +295,9 @@ fn semantic_section_view(
             .aria_expanded((!collapsed).to_string())
             .aria_label(
               if collapsed {
-                "Expand \{label}"
+                dynamic_text(locale, DExpand(label.to_string()))
               } else {
-                "Collapse \{label}"
+                dynamic_text(locale, DCollapse(label.to_string()))
               },
             ),
           [
@@ -314,6 +330,7 @@ fn semantic_empty_view(message : String) -> @html.Html {
 
 ///|
 fn semantic_status_empty_view(
+  locale~ : @i18n.Locale = English,
   plan : @moon_diff_provider.SectionedSemanticReviewPlan,
   input : SemanticReviewInput,
 ) -> @html.Html? {
@@ -328,7 +345,7 @@ fn semantic_status_empty_view(
       }
       Some(
         semantic_empty_view(
-          "No changes besides ignored \{subject} were found. Turn off the relevant Ignore filter to view them.",
+          dynamic_text(locale, DIgnoredChanges(subject.to_string())),
         ),
       )
     }
@@ -336,9 +353,9 @@ fn semantic_status_empty_view(
       Some(
         semantic_empty_view(
           if input.mode is @moon_diff_provider.Tree {
-            "No structural changes found. Switch to Token or Line to inspect text."
+            ui(locale, NoStructuralText)
           } else {
-            "No token changes found."
+            ui(locale, NoTokenChanges)
           },
         ),
       )
@@ -346,9 +363,9 @@ fn semantic_status_empty_view(
       Some(
         semantic_empty_view(
           if input.mode is @moon_diff_provider.Tree {
-            "No structural changes found. Switch to Token to view text changes."
+            ui(locale, NoStructuralToken)
           } else {
-            "No declaration-owned token changes found. Switch to Line to inspect the complete file."
+            ui(locale, NoDeclarationChanges)
           },
         ),
       )
@@ -359,27 +376,30 @@ fn semantic_status_empty_view(
 
 ///|
 fn semantic_plan_view(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   plan : @moon_diff_provider.SectionedSemanticReviewPlan,
   input : SemanticReviewInput,
-  collapsed : Array[String],
+  state : State,
 ) -> @html.Html {
-  if semantic_status_empty_view(plan, input) is Some(empty) {
+  if semantic_status_empty_view(locale~, plan, input) is Some(empty) {
     return empty
   }
   let sections : Map[String, @html.Html] = Map([])
   if plan.reordered {
     sections["reordered"] = @html.div(
       class="semantic-reorder",
-      "Top-level declarations are reordered; each declaration keeps its own DiffEditor.",
+      ui(locale, ReorderedDeclarations),
     )
   }
   for section in plan.main_sections {
     sections["main:\{section.key}"] = semantic_section_view(
+      locale~,
       dispatch,
       section,
       plan.requested,
-      collapsed.contains(section.key),
+      state.semantic_review_collapsed.contains(section.key),
+      state,
     )
   }
   // Deleted identities cannot participate in the new-side order. Like VS
@@ -387,16 +407,16 @@ fn semantic_plan_view(
   // status rather than introducing a second visual document hierarchy.
   for section in plan.deleted_sections {
     sections["deleted:\{section.key}"] = semantic_section_view(
+      locale~,
       dispatch,
       section,
       plan.requested,
-      collapsed.contains(section.key),
+      state.semantic_review_collapsed.contains(section.key),
+      state,
     )
   }
   if sections.is_empty() {
-    semantic_empty_view(
-      "No semantic section changes found. Switch to Line to inspect the complete file.",
-    )
+    semantic_empty_view(ui(locale, NoSectionChanges))
   } else {
     @html.div(class="semantic-document", sections)
   }
@@ -406,15 +426,14 @@ fn semantic_plan_view(
 /// Render section metadata and stable DiffEditor mount points. Source text is
 /// intentionally absent from this HTML tree.
 pub fn semantic_review_view(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   state : State,
 ) -> @html.Html {
   guard state.semantic_review_input is Some(input) else { return @html.nothing }
   guard state.semantic_review_plan is Some(plan) else {
     return @html.div(class="semantic-review", [
-      semantic_empty_view(
-        "The semantic result was invalid. Switch to Line to inspect the complete file.",
-      ),
+      semantic_empty_view(ui(locale, InvalidSemanticResult)),
     ])
   }
   @html.div(
@@ -436,20 +455,7 @@ pub fn semantic_review_view(
           "unified"
         },
       ),
-    [
-      semantic_plan_view(dispatch, plan, input, state.semantic_review_collapsed),
-      // VS Code's MultiDiffEditor owns one horizontal scroll extent. The
-      // imperative lifecycle sizes this otherwise invisible element from the
-      // widest local DiffEditor and mirrors the outer scrollLeft into all
-      // entries.
-      @html.div(
-        attrs=@html.Attrs::build()
-          .id(SemanticReviewScrollWidthId)
-          .class("semantic-review-scroll-width")
-          .aria_hidden("true"),
-        ([] : Array[@html.Html]),
-      ),
-    ],
+    [semantic_plan_view(locale~, dispatch, plan, input, state)],
   )
 }
 
@@ -462,11 +468,14 @@ priv struct SemanticReviewEditorHost {
   live_modified : SemanticReviewLiveDocument?
   host : @dom.Element
   editor : @viewer.DiffEditor
+  actions : Ref[ReviewHunkActionBinding?]
+  mut layout : ReviewDiffLayout
   provider : @moon_diff_provider.MoonFragmentDiffProvider?
   diff_subscription : @common.Disposable
+  active_hunk_subscription : @common.Disposable
   content_height_subscription : @common.Disposable
   navigation_reveal_subscription : @common.Disposable
-  pending_navigation_reveal_generation : Ref[Int?]
+  pending_navigation_reveal_generation : Ref[Int32?]
   focus_subscription : @common.Disposable
 }
 
@@ -482,7 +491,15 @@ let semantic_review_active_key : Ref[String?] = Ref(None)
 ///|
 /// Fences deferred reveal events and animation frames across rapid navigation,
 /// section replacement, and surface teardown.
-let semantic_review_navigation_generation : Ref[Int] = Ref(0)
+let semantic_review_navigation_generation : Ref[Int32] = Ref(0)
+
+///|
+/// Keep the explicit hunk selection through the item-origin scroll, focus,
+/// and deferred centered reveal. Native scroll events arrive after setters.
+let semantic_review_navigation_pending : Ref[Bool] = Ref(false)
+
+///|
+let semantic_review_navigation_scroll_top : Ref[Double?] = Ref(None)
 
 ///|
 priv enum SemanticReviewNavigationDirection {
@@ -491,88 +508,9 @@ priv enum SemanticReviewNavigationDirection {
 }
 
 ///|
-priv suberror SemanticReviewNavigationSubscription {
-  SemanticReviewNavigationSubscription(@cmd.Emit[Msg])
-}
-
-///|
-fn semantic_review_navigation_sub_loader(
-  payload : Error,
-  scheduler : &Scheduler,
-) -> @sub.RunningSub? {
-  match payload {
-    SemanticReviewNavigationSubscription(dispatch) => {
-      let mut dispatch = dispatch
-      let target = @dom.document().as_event_target()
-      let listener : @dom.Listener = event => {
-        guard event.to_keyboard_event() is Some(keyboard) &&
-          keyboard.key() == "F7" &&
-          @dom.document().get_element_by_id(SemanticReviewHostId).to_option()
-          is Some(host) &&
-          @base_browser.event_target_has_matching_ancestor(
-            event, host, ".semantic-diff-editor-host",
-          ) else {
-          return
-        }
-        // Capture runs before the child DiffEditor performs its own cyclic F7
-        // command, so exactly one aggregate MultiDiff navigation is emitted.
-        event.prevent_default()
-        event.stop_propagation()
-        scheduler.add(
-          dispatch(
-            if keyboard.shift_key() {
-              RevealPreviousReviewDiffChange
-            } else {
-              RevealNextReviewDiffChange
-            },
-          ),
-        )
-      }
-      target.add_event_listener_with_options("keydown", listener, capture=true)
-      Some({
-        unload: _ => {
-          target.remove_event_listener_with_options(
-            "keydown",
-            listener,
-            capture=true,
-          )
-        },
-        update_tagger: payload => {
-          guard payload is SemanticReviewNavigationSubscription(next) else {
-            return
-          }
-          dispatch = next
-        },
-      })
-    }
-    _ => None
-  }
-}
-
-///|
-fn semantic_review_navigation_subscription(
-  state : State,
-  ctx : Ctx,
-  dispatch : @cmd.Emit[Msg],
-) -> @sub.Sub {
-  guard review_diff_navigation_enabled(state, ctx) &&
-    !line_diff_ready(state, ctx) else {
-    return @sub.none
-  }
-  @sub.custom_sub(
-    "fileeditor-semantic-review-navigation",
-    @sub.Local,
-    SemanticReviewNavigationSubscription(dispatch),
-    semantic_review_navigation_sub_loader,
-  )
-}
-
-///|
 fn update_semantic_review_scroll_width() -> Unit {
   guard @dom.document().get_element_by_id(SemanticReviewHostId).to_option()
-    is Some(host) &&
-    @dom.document().get_element_by_id(SemanticReviewScrollWidthId).to_option()
-    is Some(spacer) else {
+    is Some(host) else {
     return
   }
   let mut max_scroll = 0.0
@@ -582,9 +520,14 @@ fn update_semantic_review_scroll_width() -> Unit {
     }
   }
   @base_browser.set_style_property(
-    spacer,
-    "width",
-    "\{(host.get_client_width() + max_scroll).ceil()}px",
+    host,
+    "--semantic-review-viewport-width",
+    "\{host.get_client_width()}px",
+  )
+  @base_browser.set_style_property(
+    host,
+    "--semantic-review-scroll-width",
+    "\{max_scroll.ceil()}px",
   )
   sync_semantic_review_scroll_left(host.get_scroll_left())
 }
@@ -594,19 +537,9 @@ fn update_semantic_review_scroll_width() -> Unit {
 /// mirrors VS Code's `VirtualizedViewItem.setScrollLeft` without exposing each
 /// DiffEditor's own horizontal scrollbar.
 fn sync_semantic_review_scroll_left(scroll_left : Double) -> Unit {
-  // A native overflow element supplies the one visible scrollbar, but VS
-  // Code's SmoothScrollableElement does not translate the MultiDiff item DOM.
-  // Counter the browser's native translation, then project the offset into
-  // every DiffEditor so headers stay put and code moves exactly once.
-  if @dom.document().get_element_by_id(SemanticReviewHostId).to_option()
-    is Some(host) &&
-    host.query_selector(".semantic-document") is Some(document) {
-    @base_browser.set_style_property(
-      document,
-      "transform",
-      "translateX(\{scroll_left}px)",
-    )
-  }
+  // CSS pins the item DOM to the viewport during native scrolling. Only the
+  // editor contents need projection; a scroll-event transform would lag the
+  // compositor and briefly move the headers and split-pane frames.
   for _, entry in semantic_review_editors {
     entry.editor.set_scroll_left(scroll_left)
   }
@@ -622,7 +555,8 @@ fn semantic_diff_options(
       ReviewSideBySide => @viewer.SideBySide
       ReviewInline => @viewer.Inline
     },
-    automatic_inline=false,
+    automatic_inline=github_review_auto_layout.val,
+    automatic_inline_width=640.0,
     sash_enabled=true,
     diff_word_wrap=@viewer.Off,
     overview_ruler=false,
@@ -655,7 +589,7 @@ fn semantic_model_uri(side : SemanticReviewSide, key : String) -> @common.Uri? {
 fn semantic_feedback_line_offset(
   section : @moon_diff_provider.SemanticReviewSection,
   side : SemanticReviewSide,
-) -> Int? {
+) -> Int32? {
   if section.kind is @moon_diff_provider.SemanticReviewSectionKind::Whole {
     return Some(0)
   }
@@ -691,7 +625,7 @@ fn semantic_feedback_side_enabled(
 ///|
 fn project_semantic_feedback_range(
   range : @common.Range,
-  line_offset : Int,
+  line_offset : Int32,
 ) -> @common.Range {
   @common.Range(
     range.start_line_number + line_offset,
@@ -742,7 +676,7 @@ priv struct SemanticFeedbackModelProjection {
   model : @model.TextModel
   file : @pathx.Relative
   side : SemanticReviewSide
-  line_offset : Int
+  line_offset : Int32
 }
 
 ///|
@@ -808,13 +742,13 @@ fn sync_semantic_feedback(
 priv struct SemanticModifiedModelProjection {
   resource : @common.Uri
   path : @pathx.Relative
-  line_offset : Int
+  line_offset : Int32
 }
 
 ///|
 fn @moon_diff_provider.SemanticReviewSection::modified_line_offset(
   self : @moon_diff_provider.SemanticReviewSection,
-) -> Int? {
+) -> Int32? {
   semantic_feedback_line_offset(self, SemanticReviewModified)
 }
 
@@ -847,7 +781,7 @@ fn semantic_modified_model_projection(
 fn project_semantic_modified_diagnostics(
   diagnostics : ArrayView[@language.Diagnostic],
   model : @model.TextModel,
-  line_offset : Int,
+  line_offset : Int32,
 ) -> Array[@language.Diagnostic] {
   let projected : Array[@language.Diagnostic] = []
   let line_count = model.get_line_count()
@@ -929,8 +863,8 @@ fn semantic_estimated_height(
   section : @moon_diff_provider.SemanticReviewSection,
   layout : ReviewDiffLayout,
 ) -> Double {
-  let old_lines = section.original_source.split("\n").length()
-  let new_lines = section.modified_source.split("\n").length()
+  let old_lines = section.original_source.split("\n").count()
+  let new_lines = section.modified_source.split("\n").count()
   let lines = match layout {
     ReviewSideBySide => old_lines.max(new_lines)
     ReviewInline => old_lines + new_lines
@@ -1034,17 +968,25 @@ fn schedule_semantic_review_reveal_scroll(
   editor_host : @dom.Element,
   editor : @viewer.DiffEditor,
   event : @viewer.DiffEditorRevealEvent,
-  generation : Int,
+  generation : Int32,
 ) -> Unit {
   @dom.window().request_animation_frame(_ => {
-    guard semantic_review_navigation_generation.val == generation &&
-      semantic_review_active_key.val == Some(key) &&
+    guard semantic_review_navigation_generation.val == generation else {
+      return
+    }
+    guard semantic_review_active_key.val is Some(active_key) &&
+      active_key == key &&
       @base_browser.element_is_connected(editor_host) else {
+      semantic_review_navigation_pending.val = false
       return
     }
     @dom.window().request_animation_frame(_ => {
-      guard semantic_review_navigation_generation.val == generation &&
-        semantic_review_active_key.val == Some(key) &&
+      guard semantic_review_navigation_generation.val == generation else {
+        return
+      }
+      semantic_review_navigation_pending.val = false
+      guard semantic_review_active_key.val is Some(active_key) &&
+        active_key == key &&
         @base_browser.element_is_connected(editor_host) &&
         @dom.document().get_element_by_id(SemanticReviewHostId).to_option()
         is Some(scroll_host) &&
@@ -1083,6 +1025,11 @@ fn schedule_semantic_review_reveal_scroll(
           reveal_top,
           reveal_bottom,
         ),
+      )
+      // Retain the clamped browser position, including when the requested
+      // hunk cannot be centered near the beginning or end of the document.
+      semantic_review_navigation_scroll_top.val = Some(
+        scroll_host.get_scroll_top(),
       )
     })
     |> ignore
@@ -1174,7 +1121,10 @@ fn schedule_semantic_review_scroll_width_update() -> Unit {
 ///|
 fn dispose_semantic_review_editor(entry : SemanticReviewEditorHost) -> Unit {
   semantic_review_navigation_generation.val += 1
+  semantic_review_navigation_pending.val = false
+  semantic_review_navigation_scroll_top.val = None
   entry.diff_subscription.dispose()
+  entry.active_hunk_subscription.dispose()
   entry.content_height_subscription.dispose()
   entry.pending_navigation_reveal_generation.val = None
   entry.navigation_reveal_subscription.dispose()
@@ -1270,6 +1220,12 @@ fn create_semantic_review_editor(
   // below and do not wait for these compatibility layout frames.
   let diff_subscription = editor.on_did_update_diff(() => {
     schedule_semantic_review_scroll_width_update()
+    publish_current_semantic_review_active_hunk(input)
+  })
+  let active_hunk_subscription = editor.on_did_change_active_hunk(active_index => {
+    publish_semantic_review_active_hunk(
+      input, key, editor, section, active_index,
+    )
   })
   // DiffEditor publishes only after the comment ViewZone and both panes'
   // derived alignment zones have committed. Resize synchronously in that same
@@ -1279,7 +1235,7 @@ fn create_semantic_review_editor(
     apply_semantic_review_editor_height(host, editor, content_height)
     update_semantic_review_scroll_width()
   })
-  let pending_navigation_reveal_generation : Ref[Int?] = Ref(None)
+  let pending_navigation_reveal_generation : Ref[Int32?] = Ref(None)
   let navigation_reveal_subscription = editor.on_did_reveal_change(event => {
     guard pending_navigation_reveal_generation.val is Some(generation) else {
       return
@@ -1289,6 +1245,13 @@ fn create_semantic_review_editor(
   })
   let focus_listener : @dom.Listener = _ => {
     semantic_review_active_key.val = Some(key)
+    publish_semantic_review_active_hunk(
+      input,
+      key,
+      editor,
+      section,
+      editor.get_active_hunk_index(),
+    )
   }
   host.add_event_listener("focusin", focus_listener)
   let focus_subscription = @common.Disposable::from(() => {
@@ -1320,8 +1283,11 @@ fn create_semantic_review_editor(
     live_modified: input.live_modified,
     host,
     editor,
+    actions: Ref(None),
+    layout,
     provider,
     diff_subscription,
+    active_hunk_subscription,
     content_height_subscription,
     navigation_reveal_subscription,
     pending_navigation_reveal_generation,
@@ -1351,6 +1317,7 @@ fn layout_semantic_review_editors() -> Unit {
 ///|
 fn update_semantic_review_editor_layout(layout : ReviewDiffLayout) -> Unit {
   for _, entry in semantic_review_editors {
+    entry.layout = layout
     entry.editor.update_options(semantic_diff_options(layout))
     entry.editor.layout()
   }
@@ -1365,6 +1332,7 @@ fn refresh_semantic_review_editor_options() -> Unit {
       @viewer.SideBySide => ReviewSideBySide
       @viewer.Inline => ReviewInline
     }
+    entry.layout = layout
     entry.editor.update_options(semantic_diff_options(layout))
     entry.editor.layout()
   }
@@ -1374,7 +1342,10 @@ fn refresh_semantic_review_editor_options() -> Unit {
 
 ///|
 fn clear_semantic_review_editors() -> Unit {
+  semantic_review_projection.val = None
   semantic_review_navigation_generation.val += 1
+  semantic_review_navigation_pending.val = false
+  semantic_review_navigation_scroll_top.val = None
   let keys = semantic_review_editors.to_array().map(pair => pair.0)
   for key in keys {
     if semantic_review_editors.get(key) is Some(entry) {
@@ -1388,10 +1359,47 @@ fn clear_semantic_review_editors() -> Unit {
 }
 
 ///|
-fn semantic_review_navigation_index(current : String?) -> Int {
-  guard current is Some(current) else { return 0 }
-  let index = semantic_review_order.search(current)
-  index.unwrap_or(0)
+fn semantic_review_navigation_index(current : String?) -> Int32? {
+  guard current is Some(current) else { return None }
+  semantic_review_order.search(current)
+}
+
+///|
+fn semantic_review_hunk_position(
+  key : String,
+  active_index : Int32?,
+) -> ReviewHunkPosition? {
+  guard active_index is Some(active_index) else { return None }
+  let mut current : Int32? = None
+  let mut total = 0
+  for section_key in semantic_review_order {
+    let count = semantic_review_editors
+      .get(section_key)
+      .map(entry => entry.editor.get_hunks().length())
+      .unwrap_or(0)
+    if section_key == key && active_index >= 0 && active_index < count {
+      current = Some(total + active_index)
+    }
+    total += count
+  }
+  ReviewHunkPosition::from_zero_based(current, total)
+}
+
+///|
+fn publish_current_semantic_review_active_hunk(
+  input : SemanticReviewInput,
+) -> Unit {
+  guard semantic_review_active_key.val is Some(key) &&
+    semantic_review_editors.get(key) is Some(entry) else {
+    return
+  }
+  publish_semantic_review_active_hunk(
+    input,
+    key,
+    entry.editor,
+    entry.section,
+    entry.editor.get_active_hunk_index(),
+  )
 }
 
 ///|
@@ -1399,55 +1407,112 @@ fn arm_semantic_review_navigation_reveal(
   entry : SemanticReviewEditorHost,
 ) -> Unit {
   semantic_review_navigation_generation.val += 1
+  semantic_review_navigation_pending.val = true
+  semantic_review_navigation_scroll_top.val = None
   entry.pending_navigation_reveal_generation.val = Some(
     semantic_review_navigation_generation.val,
   )
 }
 
 ///|
-/// Move within the focused DiffEditor first, then cycle across Token/Tree
-/// items exactly like VS Code's MultiDiffEditor navigation action.
+/// Project logical changes even when a section is collapsed and has no mounted
+/// editor. Unchanged context and ignored mappings do not count as coverage.
+fn semantic_review_section_changes(
+  section : @moon_diff_provider.SemanticReviewSection,
+) -> ReviewHunk {
+  let document = match section.diff {
+    @moon_diff_provider.SemanticReviewDiff::Fragment(document) => document
+    @moon_diff_provider.SemanticReviewDiff::Line =>
+      @diff.get_line_document_diff_provider().compute_diff(
+        @model.TextSnapshot(section.original_source),
+        @model.TextSnapshot(section.modified_source),
+        { ignore_trim_whitespace: true, },
+      )
+  }
+  ReviewHunk::from_diff_hunk(
+    {
+      members: [
+        for change in document.changes if change.kind is Visible => {
+          change.mapping
+        }
+      ],
+    },
+    semantic_feedback_line_offset(section, SemanticReviewOriginal),
+    semantic_feedback_line_offset(section, SemanticReviewModified),
+  )
+}
+
+///|
+fn semantic_review_section_navigation_index(
+  state : State,
+  change : ChangedFile?,
+  sections : Array[@moon_diff_provider.SemanticReviewSection],
+  current : Int32?,
+  previous : Bool,
+) -> Int32? {
+  let mut index = match current {
+    Some(index) => index + (if previous { -1 } else { 1 })
+    None => if previous { sections.length() - 1 } else { 0 }
+  }
+  while index >= 0 && index < sections.length() {
+    let hunk = semantic_review_section_changes(sections[index])
+    if !hunk.is_empty() &&
+      !(change is Some(change) &&
+      state.review_hunk_state(change, hunk) == ReviewHunkViewed) {
+      return Some(index)
+    }
+    index += if previous { -1 } else { 1 }
+  }
+  None
+}
+
+///|
+/// Move within the focused DiffEditor, then sections, then the review queue.
 fn navigate_semantic_review_change(
   dispatch : @cmd.Emit[Msg],
-  collapsed : Array[String],
+  state : State,
+  ctx : Ctx,
   direction : SemanticReviewNavigationDirection,
 ) -> @cmd.Cmd {
   @cmd.custom_cmd(scheduler => {
-    guard !semantic_review_order.is_empty() else { return }
-    let index = semantic_review_navigation_index(semantic_review_active_key.val)
-    let current = semantic_review_order[index]
-    if !collapsed.contains(current) &&
-      semantic_review_editors.get(current) is Some(entry) {
-      arm_semantic_review_navigation_reveal(entry)
-      let revealed = match direction {
-        SemanticReviewPrevious =>
-          entry.editor.reveal_previous_change_without_wrap()
-        SemanticReviewNext => entry.editor.reveal_next_change_without_wrap()
-      }
-      if revealed {
+    let change = active_review_change(state, ctx)
+    let previous = direction is SemanticReviewPrevious
+    let sections = semantic_sections(state.semantic_review_plan)
+    let current_index = semantic_review_navigation_index(
+      semantic_review_active_key.val,
+    )
+    if current_index is Some(index) {
+      let current = semantic_review_order[index]
+      if !state.semantic_review_collapsed.contains(current) &&
+        semantic_review_editors.get(current) is Some(entry) &&
+        review_editor_navigation_index(
+          state,
+          change,
+          entry.editor,
+          semantic_feedback_line_offset(entry.section, SemanticReviewOriginal),
+          semantic_feedback_line_offset(entry.section, SemanticReviewModified),
+          previous,
+          edge=false,
+        )
+        is Some(hunk_index) {
         semantic_review_active_key.val = Some(current)
-        entry.editor.focus()
+        arm_semantic_review_navigation_reveal(entry)
+        reveal_review_editor_hunk(entry.editor, hunk_index)
         return
       }
-      entry.pending_navigation_reveal_generation.val = None
     }
-    let target_index = match direction {
-      SemanticReviewPrevious =>
-        if index == 0 {
-          semantic_review_order.length() - 1
-        } else {
-          index - 1
-        }
-      SemanticReviewNext => (index + 1) % semantic_review_order.length()
-    }
-    scheduler.add(
-      dispatch(
-        RevealSemanticReviewSectionChange(
-          semantic_review_order[target_index],
-          direction is SemanticReviewPrevious,
+    if semantic_review_section_navigation_index(
+        state, change, sections, current_index, previous,
+      )
+      is Some(index) {
+      scheduler.add(
+        dispatch(
+          RevealSemanticReviewSectionChange(sections[index].key, previous),
         ),
-      ),
-    )
+      )
+    } else {
+      scheduler.add(dispatch(ReviewDiffFileBoundary(previous)))
+    }
   })
 }
 
@@ -1455,24 +1520,38 @@ fn navigate_semantic_review_change(
 /// Complete a cross-item navigation after Rabbita has expanded and committed
 /// the destination section.
 fn reveal_semantic_review_section_change(
+  state : State,
+  ctx : Ctx,
   key : String,
   reveal_last : Bool,
 ) -> @cmd.Cmd {
   @cmd.custom_cmd(
     _scheduler => {
+      let change = active_review_change(state, ctx)
       guard semantic_review_editors.get(key) is Some(entry) &&
-        @base_browser.element_is_connected(entry.host) else {
+        @base_browser.element_is_connected(entry.host) &&
+        review_editor_navigation_index(
+          state,
+          change,
+          entry.editor,
+          semantic_feedback_line_offset(entry.section, SemanticReviewOriginal),
+          semantic_feedback_line_offset(entry.section, SemanticReviewModified),
+          reveal_last,
+          edge=true,
+        )
+        is Some(index) else {
         return
       }
       semantic_review_active_key.val = Some(key)
-      reveal_semantic_review_item_start(entry.host)
       arm_semantic_review_navigation_reveal(entry)
-      if reveal_last {
-        entry.editor.reveal_last_diff()
-      } else {
-        entry.editor.reveal_first_diff()
+      reveal_semantic_review_item_start(entry.host)
+      reveal_review_editor_hunk(entry.editor, index)
+      // The destination can already have this local hunk selected, so its
+      // active-hunk event need not fire. Publish the changed global section
+      // explicitly instead of waiting for an unrelated model reconciliation.
+      if state.semantic_review_input is Some(input) {
+        publish_current_semantic_review_active_hunk(input)
       }
-      entry.editor.focus()
     },
     kind=@cmd.after_render,
   )
@@ -1481,81 +1560,181 @@ fn reveal_semantic_review_section_change(
 ///|
 /// Reconcile section widgets after Rabbita has committed their keyed hosts.
 /// Unchanged sections retain their editor models, selection, and scroll state.
-fn sync_semantic_review_editors(state : State) -> @cmd.Cmd {
-  @cmd.custom_cmd(
-    _scheduler => {
-      guard state.semantic_review_input is Some(input) else {
-        clear_semantic_review_editors()
-        return
+fn sync_semantic_review_editors(
+  dispatch : @cmd.Emit[Msg],
+  state : State,
+  ctx : Ctx,
+) -> @cmd.Cmd {
+  @cmd.custom_cmd(scheduler => {
+    let scheduled = pending_semantic_review_sync.val is Some(_)
+    pending_semantic_review_sync.val = Some((dispatch, state, ctx))
+    if !scheduled {
+      scheduler.add(
+        @cmd.custom_cmd(
+          scheduler => {
+            guard pending_semantic_review_sync.val
+              is Some((dispatch, state, ctx)) else {
+              return
+            }
+            pending_semantic_review_sync.val = None
+            reconcile_semantic_review_editors(scheduler, dispatch, state, ctx)
+          },
+          kind=@cmd.after_render,
+        ),
+      )
+    }
+  })
+}
+
+///|
+// After-render commands from a batch of messages must apply the latest model
+// once, not replay stale snapshots against the same committed DOM.
+let pending_semantic_review_sync : Ref[(@cmd.Emit[Msg], State, Ctx)?] = Ref(
+  None,
+)
+
+///|
+#derive(Eq)
+priv struct SemanticReviewProjection {
+  input : SemanticReviewInput
+  plan : @moon_diff_provider.SectionedSemanticReviewPlan?
+  collapsed : Array[String]
+  layout : ReviewDiffLayout
+}
+
+///|
+let semantic_review_projection : Ref[(SemanticReviewProjection, @dom.Element)?] = Ref(
+  None,
+)
+
+///|
+fn reconcile_semantic_review_editors(
+  scheduler : &@cmd.Scheduler,
+  dispatch : @cmd.Emit[Msg],
+  state : State,
+  ctx : Ctx,
+) -> Unit {
+  // Model installation and layout can publish synchronously. Reconnect
+  // only after the whole section collection belongs to the current input.
+  review_hunk_bridge_target.val = None
+  guard state.semantic_review_input is Some(input) else {
+    clear_semantic_review_editors()
+    sync_review_hunk_bridge_target(state, ctx, msg => {
+      scheduler.add(dispatch(msg))
+    })
+    sync_review_hunk_actions(state)
+    return
+  }
+  let projection : SemanticReviewProjection = {
+    input,
+    plan: state.semantic_review_plan,
+    collapsed: state.semantic_review_collapsed,
+    layout: state.review_diff_layout,
+  }
+  let host = @dom.document().get_element_by_id(SemanticReviewHostId).to_option()
+  let needs_reconcile = !(semantic_review_projection.val
+    is Some((previous, previous_host)) &&
+    previous == projection &&
+    host is Some(host) &&
+    previous_host.is_same_node(host.as_node()))
+  let desired = semantic_sections(state.semantic_review_plan)
+  let desired_keys = desired.map(section => section.key)
+  let visible_keys = desired_keys.filter(key => {
+    !state.semantic_review_collapsed.contains(key)
+  })
+  if needs_reconcile {
+    semantic_review_order.clear()
+    semantic_review_order.append(desired_keys)
+    if semantic_review_active_key.val is Some(key) &&
+      !visible_keys.contains(key) {
+      semantic_review_active_key.val = None
+    }
+    if semantic_review_active_key.val is None && !visible_keys.is_empty() {
+      semantic_review_active_key.val = Some(visible_keys[0])
+    }
+    let stale = semantic_review_editors
+      .to_array()
+      .map(pair => pair.0)
+      .filter(key => !desired_keys.contains(key))
+    for key in stale {
+      if semantic_review_editors.get(key) is Some(entry) {
+        dispose_semantic_review_editor(entry)
+        semantic_review_editors.remove(key)
       }
-      let desired = semantic_sections(state.semantic_review_plan)
-      let desired_keys = desired.map(section => section.key)
-      semantic_review_order.clear()
-      semantic_review_order.append(desired_keys)
-      if semantic_review_active_key.val is Some(key) &&
-        !desired_keys.contains(key) {
-        semantic_review_active_key.val = None
-      }
-      let stale = semantic_review_editors
-        .to_array()
-        .map(pair => pair.0)
-        .filter(key => !desired_keys.contains(key))
-      for key in stale {
-        if semantic_review_editors.get(key) is Some(entry) {
-          dispose_semantic_review_editor(entry)
-          semantic_review_editors.remove(key)
-        }
-      }
-      for section in desired {
-        let key = section.key
-        guard @dom.document()
-          .get_element_by_id(semantic_editor_host_id(key))
-          .to_option()
-          is Some(host) else {
-          if semantic_review_editors.get(key) is Some(previous) {
-            dispose_semantic_review_editor(previous)
-            semantic_review_editors.remove(key)
-          }
-          continue
-        }
-        let reusable = semantic_review_editors
-          .get(key)
-          .map(previous => {
-            previous.section == section &&
-            previous.old_name == input.old_name &&
-            previous.new_name == input.new_name &&
-            previous.feedback_file == input.feedback_file &&
-            previous.live_modified == input.live_modified &&
-            previous.host.is_same_node(host.as_node())
-          })
-          .unwrap_or(false)
-        if reusable {
-          let entry = semantic_review_editors[key]
-          entry.editor.update_options(
-            semantic_diff_options(state.review_diff_layout),
-          )
-          entry.editor.layout()
-          continue
-        }
+    }
+    for section in desired {
+      let key = section.key
+      guard @dom.document()
+        .get_element_by_id(semantic_editor_host_id(key))
+        .to_option()
+        is Some(host) else {
         if semantic_review_editors.get(key) is Some(previous) {
           dispose_semantic_review_editor(previous)
           semantic_review_editors.remove(key)
         }
-        if create_semantic_review_editor(
-            input,
-            section,
-            state.review_diff_layout,
-            host,
-          )
-          is Some(entry) {
-          semantic_review_editors[key] = entry
-        }
+        continue
       }
-      update_semantic_review_scroll_width()
-      schedule_semantic_review_scroll_width_update()
-    },
-    kind=@cmd.after_render,
-  )
+      let reusable = semantic_review_editors
+        .get(key)
+        .map(previous => {
+          previous.section == section &&
+          previous.old_name == input.old_name &&
+          previous.new_name == input.new_name &&
+          previous.feedback_file == input.feedback_file &&
+          previous.live_modified == input.live_modified &&
+          previous.host.is_same_node(host.as_node())
+        })
+        .unwrap_or(false)
+      if reusable {
+        let entry = semantic_review_editors[key]
+        if entry.layout != state.review_diff_layout {
+          entry.layout = state.review_diff_layout
+          entry.editor.update_options(
+            semantic_diff_options(state.review_diff_layout),
+          )
+        }
+        continue
+      }
+      if semantic_review_editors.get(key) is Some(previous) {
+        dispose_semantic_review_editor(previous)
+        semantic_review_editors.remove(key)
+      }
+      if create_semantic_review_editor(
+          input,
+          section,
+          state.review_diff_layout,
+          host,
+        )
+        is Some(entry) {
+        semantic_review_editors[key] = entry
+      }
+    }
+    semantic_review_projection.val = host.map(host => (projection, host))
+  }
+  sync_review_hunk_bridge_target(state, ctx, msg => scheduler.add(dispatch(msg)))
+  if semantic_review_active_key.val is Some(key) &&
+    semantic_review_editors.get(key) is Some(entry) {
+    publish_semantic_review_active_hunk(
+      input,
+      key,
+      entry.editor,
+      entry.section,
+      entry.editor.get_active_hunk_index(),
+    )
+  } else if visible_keys.is_empty() {
+    publish_review_active_hunk(
+      ReviewSemanticSurface,
+      None,
+      None,
+      None,
+      ready=true,
+    )
+  }
+  sync_review_hunk_actions(state)
+  if needs_reconcile {
+    update_semantic_review_scroll_width()
+    schedule_semantic_review_scroll_width_update()
+  }
 }
 
 ///|
@@ -1563,13 +1742,3 @@ pub extend SemanticReviewInput with Eq::{equal, not_equal}
 
 ///|
 pub extend SemanticReviewInput with Debug::{to_repr}
-
-///|
-#deprecated("Use `==` or the `Eq` trait directly", skip_current_package=true)
-#doc(hidden)
-pub extend SemanticReviewLiveDocument with Eq::{equal, not_equal}
-
-///|
-#deprecated("Use `Debug::to_repr` via the trait or `Repr(value)` instead", skip_current_package=true)
-#doc(hidden)
-pub extend SemanticReviewLiveDocument with Debug::{to_repr}

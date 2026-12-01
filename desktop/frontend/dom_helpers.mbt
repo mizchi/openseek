@@ -30,12 +30,10 @@ fn color_scheme_query() -> @js.Value? {
 }
 
 ///|
-/// Whether the host prefers a dark color scheme, read once at startup
-/// (`initial_model`) and kept fresh by `watch_color_scheme`. The app's own
-/// palette flips via the `prefers-color-scheme` media query in CSS; this
-/// mirror of it drives the embedded viewer's `data-theme`, which CSS cannot
-/// reach.
-fn host_prefers_dark() -> Bool {
+/// Initial browser preference. The native host supplies its own preference
+/// over the bridge instead of using CEF's window-dependent media query.
+fn host_prefers_dark(is_desktop : Bool) -> Bool {
+  guard !is_desktop else { return false }
   guard color_scheme_query() is Some(query) else { return false }
   (@js.Cast::into(query.get_with_string("matches")) : Bool?) is Some(true)
 }
@@ -43,12 +41,7 @@ fn host_prefers_dark() -> Bool {
 ///|
 /// Mirror the effective model theme onto the document root after update. CSS
 /// owns the palette; the command keeps the DOM write out of the pure handler.
-fn Theme::apply(
-  self : Theme,
-  system_dark : Bool,
-  is_desktop : Bool,
-  dispatch : @cmd.Emit[Msg],
-) -> @cmd.Cmd {
+fn Theme::apply(self : Theme, system_dark : Bool) -> @cmd.Cmd {
   let value = if self.is_dark(system_dark) { "dark" } else { "light" }
   @cmd.batch([
     @cmd.custom_cmd(_ => {
@@ -56,49 +49,56 @@ fn Theme::apply(
         root.set_attribute("data-theme", value)
       }
     }),
-    if is_desktop {
-      app_set_titlebar_theme(dispatch, value == "dark")
-    } else {
-      @cmd.none
-    },
     @fileeditor.apply_theme(value),
   ])
 }
 
 ///|
-/// Apply one monospace choice to CSS code surfaces and both imperative text
-/// widgets. The editor and terminal commands also update their measured font
-/// state and existing DOM.
-fn AppFont::apply(self : AppFont) -> @cmd.Cmd {
-  let wire = self.wire()
-  let family = self.css_family()
-  @cmd.batch([
-    @cmd.custom_cmd(_ => {
-      if @dom.document().get_document_element() is Some(root) {
-        root.set_attribute("data-font", wire)
-      }
-    }),
-    @fileeditor.apply_font_family(family),
-    @terminal.apply_font_family(family),
-  ])
+/// The mounted document's root size comes from our integer-pixel CSS scale,
+/// including when no user preference overrides the stylesheet default.
+fn AppFontSize::current() -> AppFontSize {
+  let root = @dom.document().get_document_element().unwrap()
+  let size = @dom.window()
+    .get_computed_style(root)
+    .get_property_value("font-size")
+    .trim()
+    .to_owned()
+  AppFontSize::parse(size.strip_suffix("px").unwrap().to_owned()).unwrap()
 }
 
 ///|
-/// Apply one type scale to CSS and both measured text widgets. The root token
-/// changes ordinary app text; editor and terminal commands apply the visually
-/// matched monospace size and recompute glyph geometry immediately.
-fn AppFontSize::apply(self : AppFontSize) -> @cmd.Cmd {
-  let wire = self.wire()
-  let pixels = self.pixels()
-  @cmd.batch([
-    @cmd.custom_cmd(_ => {
-      if @dom.document().get_document_element() is Some(root) {
-        root.set_attribute("data-font-size", wire)
-      }
-    }),
-    @fileeditor.apply_font_size(pixels),
-    @terminal.apply_font_size(pixels),
-  ])
+/// Apply root CSS and measured-renderer updates together: CSS changes alone do
+/// not update code/diff Viewer font metrics. Run even without a saved preference
+/// so pre-mount pixel caches receive the stylesheet default.
+fn apply_app_font_size(font_size : AppFontSize?) -> @cmd.Cmd {
+  @cmd.custom_cmd(scheduler => {
+    guard @dom.document().get_document_element() is Some(root) &&
+      root.to_html_element() is Some(html) else {
+      return
+    }
+    let style = html.get_style()
+    match font_size {
+      Some(size) =>
+        style.set_property("--font-size-base", "\{size.base_pixels()}px")
+      None => ignore(style.remove_property("--font-size-base"))
+    }
+    scheduler.add(
+      @fileeditor.apply_font_size(
+        AppFontSize::current().base_pixels().to_double(),
+      ),
+    )
+    // The terminal intentionally uses the compact scale, not the code/diff
+    // Viewer's body scale. The registered <length> resolves rem/calc to pixels
+    // after applying the root setting, as it does on mount.
+    let size = @dom.window()
+      .get_computed_style(root)
+      .get_property_value("--font-size-sm")
+      .trim()
+      .to_owned()
+    guard size.strip_suffix("px") is Some(value) else { return }
+    let pixels = @string.parse_double(value) catch { _ => return }
+    scheduler.add(@terminal.apply_font_size(pixels))
+  })
 }
 
 ///|
@@ -108,7 +108,8 @@ let color_scheme_watched : Ref[Bool] = Ref(false)
 /// Follow the host's dark-mode preference, feeding changes back as
 /// `ColorSchemeChanged`. Update retains every report and applies it immediately
 /// only while Settings remains on System.
-fn watch_color_scheme(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
+fn watch_color_scheme(dispatch : @cmd.Emit[Msg], is_desktop : Bool) -> @cmd.Cmd {
+  guard !is_desktop else { return @cmd.none }
   @cmd.custom_cmd(scheduler => {
     guard !color_scheme_watched.val else { return }
     guard color_scheme_query() is Some(query) else { return }
@@ -129,12 +130,11 @@ fn watch_color_scheme(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
 /// it. Going through CSSOM rather than the `style` attribute preserves the
 /// properties other writers own (the sidebar's dragged width, the editor's).
 fn set_root_custom_property(name : String, value : String) -> Unit {
-  guard @dom.document().get_document_element() is Some(root) else { return }
-  let style : @js.Value = @js.Value::cast_from(root).get_with_string("style")
-  let _ : @js.Value = style.apply_with_string("setProperty", [
-    @js.Value::cast_from(name),
-    @js.Value::cast_from(value),
-  ])
+  guard @dom.document().get_document_element() is Some(root) &&
+    root.to_html_element() is Some(html) else {
+    return
+  }
+  html.get_style().set_property(name, value)
 }
 
 ///|
@@ -174,5 +174,29 @@ fn measure_scrollbar_lane() -> @cmd.Cmd {
     let lane = (ScrollbarProbeSide.to_double() - probe.get_client_width()).to_int()
     body.remove_child(node)
     set_root_custom_property(ScrollbarLaneProperty, "\{lane}px")
+  })
+}
+
+///|
+/// Serialize reads so a later OS notification cannot be overwritten by an
+/// older startup reply. Query failures preserve the last known preference.
+fn fetch_system_appearance(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
+  @cmd.custom_cmd(scheduler => {
+    @js.Promise::from_async(() => {
+      let appearance = @interop.bridge_request_in_order(
+        @interop.ChannelId::Local,
+        @commands.app_system_appearance,
+        @protocol.NoPayload,
+      ) catch {
+        error => {
+          scheduler.add(
+            dispatch(HostActionFailed(@interop.bridge_error_text(error))),
+          )
+          return
+        }
+      }
+      scheduler.add(dispatch(ColorSchemeChanged(appearance.dark)))
+    })
+    |> ignore
   })
 }

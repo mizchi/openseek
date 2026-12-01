@@ -12,6 +12,7 @@
 /// `ISessionEditorComment` trimmed to the single agent-feedback source.
 /// `id` is the prefixed navigation/anchor id (`to_session_editor_comment_id`);
 /// `source_id` is the raw `AgentFeedback.id` the service mutations take.
+#derive(Debug)
 pub struct SessionEditorComment {
   id : String
   source_id : String
@@ -21,7 +22,7 @@ pub struct SessionEditorComment {
   text : String
   replies : Array[String]
   state : @agent_feedback_api.AgentFeedbackState
-} derive(Debug)
+}
 
 ///|
 /// `toSessionEditorCommentId(source, sourceId)` with the source fixed to
@@ -39,20 +40,20 @@ fn to_session_editor_comment_id(source_id : String) -> String {
 pub fn get_session_editor_comments(
   items : Array[@agent_feedback_api.AgentFeedback],
 ) -> Array[SessionEditorComment] {
-  let comments : Array[SessionEditorComment] = []
-  for item in items {
-    guard item.state != Resolved else { continue }
-    comments.push({
-      id: to_session_editor_comment_id(item.id),
-      source_id: item.id,
-      kind: item.kind,
-      resource: item.resource,
-      range: item.range,
-      text: item.text,
-      replies: item.replies,
-      state: item.state,
-    })
-  }
+  let comments : Array[SessionEditorComment] = [
+    for item in items if item.state != Resolved => {
+      {
+        id: to_session_editor_comment_id(item.id),
+        source_id: item.id,
+        kind: item.kind,
+        resource: item.resource,
+        range: item.range,
+        text: item.text,
+        replies: item.replies,
+        state: item.state,
+      }
+    }
+  ]
   comments.sort_by(compare_session_editor_comments)
   comments
 }
@@ -64,7 +65,7 @@ pub fn get_session_editor_comments(
 fn compare_session_editor_comments(
   a : SessionEditorComment,
   b : SessionEditorComment,
-) -> Int {
+) -> Int32 {
   let by_resource = a.resource.to_string().compare(b.resource.to_string())
   if by_resource != 0 {
     return by_resource
@@ -85,7 +86,7 @@ fn compare_session_editor_comments(
 /// so grouping accounts for long comments that would overlap the next
 /// widget. ~50 characters per widget line, +1 for the item header, plus the
 /// replies at the same rate.
-fn estimate_expanded_comment_lines(comment : SessionEditorComment) -> Int {
+fn estimate_expanded_comment_lines(comment : SessionEditorComment) -> Int32 {
   let chars_per_line = 50
   let text_length = comment.text.length().max(1)
   let text_lines = (text_length + chars_per_line - 1) / chars_per_line
@@ -106,7 +107,7 @@ fn estimate_expanded_comment_lines(comment : SessionEditorComment) -> Int {
 /// so a long comment pulls in items below it.
 pub fn group_nearby_session_editor_comments(
   items : Array[SessionEditorComment],
-  line_threshold? : Int = 5,
+  line_threshold~ : Int32 = 5,
 ) -> Array[Array[SessionEditorComment]] {
   if items.is_empty() {
     return []

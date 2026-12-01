@@ -1,86 +1,59 @@
 # Remove Tool
 
-`remove` deletes a file the agent created earlier this session, gated on that
-provenance and carrying a required rationale for the audit trail. It is the
-delete verb of the tool-mediated file API: `read`, `write`, and
-`edit`/`multi_edit` already exist, but there was no in-workflow way to delete a
-file — the shell sandbox blocks `rm` on source paths, and routing other
-deletions through `shell` bypasses provenance entirely.
+`remove(path, reason)` deletes a regular file, unlinks a symbolic link, or
+recursively deletes a directory.
 
-`remove` deletes a path **only** when the session's
-[`FileStateMap`](../file_state.mbt) records it as `Created` — one the agent
-itself created this session — so removing it merely undoes the agent's own
-work. A pre-existing file (one the agent never created, or only modified) is
-refused.
+- Files recorded as created by this session whose contents still match the
+  recorded digest are deleted automatically.
+- A nonempty directory tree is also deleted automatically when every directory
+  was created by this session and every contained file still matches its
+  recorded digest.
+- Existing files, files made by external commands, and files changed since the
+  agent last wrote them require one-shot approval through `ApprovalChannel`.
+  The question shows the path, the agent's reason, and why approval is needed.
+- Empty directories are deleted automatically using non-recursive `rmdir`;
+  if an entry appears before removal, it fails without deleting that entry.
+- Other nonempty directories require approval for the named directory and all
+  its contents, including hidden files and empty subdirectories.
+- Symbolic links, including dangling links, require approval. A link inside a
+  directory is a leaf in the approved tree. Unlinking it preserves its target.
+  A trailing slash on the link still unlinks the entry. Intermediate links
+  resolve normally when addressing an entry below them.
+- Missing entries, workspace roots and their ancestors, and standalone special files are
+  rejected without requesting approval.
+- Valid targets outside a configured write scope require one-shot approval.
+  Each grant applies to the requested operation only.
 
-## Design Rationale
+## Approval and concurrency
 
-The gate is provenance, not file type. `remove` handles any file the agent
-created: for a source file it is the *only* way to delete it (the sandbox
-blocks `rm` on `.mbt`/`.mbt.md`/manifest paths), and for any other file it is
-the *provenance-checked* path where a bare `shell rm` is not. Deleting a
-`.mbt`/`.mbt.md` file runs module `moon check` and appends the feedback, so a
-break the deletion causes surfaces in the result exactly as it does after
-`write`/`edit`.
+The channel uses the existing session permission policy: `ask` waits for the
+controller, `always` grants automatically, and `never` provides no channel.
+Rejection, cancellation, or an absent/unavailable channel leaves the target intact.
+Workers currently have no approval channel; they report the blocked deletion
+to their parent instead of bypassing confinement.
 
-Because deletion is irreversible, every call carries a `reason`. The rationale
-is recorded in the (durable) success message — `ok: removed <path> (reason:
-…)` — so a destructive action can be audited after the fact.
+Approving a directory authorizes recursive removal of the named directory and
+its contents at execution time. Files
+added, edited, or renamed while the prompt is open are included. The tool
+checks that the path still names a directory at the approved location, then
+calls the filesystem's recursive removal operation. A filesystem failure can
+leave a partially removed tree.
 
-## Safety Model
+A standalone file approval covers its location and raw-byte SHA-256. A
+standalone symlink approval covers its name in the resolved parent directory
+and requires that the entry still be a symlink when approval returns.
 
-`Created` alone is not a delete capability (see the
-[`FileStateMap`](../file_state.mbt) docs). Three guards gate a removal:
+The definition owns its locking through `FileStateMap::with_access`: the initial
+check and automatic deletion share one locked phase; approval waits outside
+the lock; the recheck and approved deletion share another. Do not wrap this
+definition in `FileStateMap::serialize`, which would hold the lock during the
+human interaction and deadlock other file tools.
 
-- **Content revalidation.** The gate is `created_and_unchanged`, which pairs the
-  `Created` provenance with a content digest (SHA-256) of what the agent last
-  wrote. `remove` reads the file back at delete time, hashes it, and refuses on a
-  mismatch, so a path *rebound to different content* since the agent wrote it — a
-  `git checkout -- x.mbt` restoring a tracked file the agent had recreated, or a
-  `mv` onto the path — is not deleted. And a targeted `edit` cannot launder a
-  rebind: `record_edited` downgrades a `Created` file whose pre-edit content is
-  not what the agent last wrote. A read failure at delete time also refuses.
-- **Forget on delete.** After a successful removal the provenance is dropped
-  (`FileStateMap::forget`), so a path recreated after a removal reads as unknown
-  and a second `remove` refuses it.
-- **No symlink following.** The regular-file check uses `follow_symlink=false`,
-  so a path replaced by a symlink is refused rather than followed to its target.
-
-The digest is captured from the content the tools already hold in memory — so
-identity capture never stats the filesystem and never races cancellation — and,
-being a content *version*, it cannot collide the way coarse-resolution or
-`mv`-preserved mtimes can. A different file with byte-identical content passes,
-which is harmless (deleting identical bytes deletes the agent's own content).
-Keys are the exact resolved path `write` used, so an unrecognized spelling reads
-as unknown and is conservatively refused rather than risking a wrong-file
-deletion.
-
-## Arguments
-
-| Name     | Type   | Required | Notes |
-| -------- | ------ | -------- | ----- |
-| `path`   | string | yes | Filesystem path. Relative paths resolve against the workspace root. Must name an existing regular file the agent created this session. |
-| `reason` | string | yes | A short, **non-empty** explanation of why the file is being deleted, recorded with the result for auditing. A blank (whitespace-only) reason is rejected. |
-
-## Action
-
-The action is always `Respond(ToolOutput(...))`; the agent loop forwards
-`ToolOutput.content` to the model. `is_error` is `false` on success and `true`
-otherwise. The body has one of these shapes:
-
-- `"ok: removed <path> (reason: <reason>)"` — the file was deleted. When the
-  target is a `.mbt`/`.mbt.md` file inside a MoonBit module, bounded module-root
-  `moon check` feedback is appended after the success line, starting with
-  `"moon check:"`.
-- `"error removing <path>: not created by the agent this session — ..."` — the
-  gate refused: the file is pre-existing, or the agent only modified it.
-- `"error removing <path>: no such file"` / `"... not a regular file; remove
-  deletes regular files"` — the path is missing, a directory, or a symlink.
-- `"error removing <path>: <error>"` — the unlink itself failed (e.g. permission
-  denied).
-- `"error: remove requires arguments.path"` / `"... arguments.reason"` /
-  `"... arguments.reason to be a non-empty explanation"` / `"... object
-  arguments"` — invalid payload.
+A successful deletion clears provenance and records the nonblank `reason` in
+the response. Deleting `.mbt`/`.mbt.md` files also appends bounded `moon check`
+feedback. Errors return `is_error=true` and distinguish rejected, cancelled,
+unavailable, changed-file, and filesystem failures. This tool does not create
+recovery backups.
 
 ## Examples
 
@@ -110,7 +83,7 @@ async test "remove deletes an agent-created file through the registry" {
     let file_state = @agent_tool.FileStateMap::FileStateMap()
     file_state.record_created(
       path,
-      @agent_tool.content_digest(@fs.read_file(path).text()),
+      @agent_tool.content_digest(@fs.read_text(path)),
     )
     let tools = @agent_tool.Tools([@remove.definition(file_state~)])
     // Build the arguments as JSON and stringify: a Windows temp path would
@@ -136,7 +109,7 @@ async test "remove deletes an agent-created file through the registry" {
 
 ```moonbit check
 ///|
-async test "remove refuses a file the agent did not create" {
+async test "remove refuses an existing file without an approval channel" {
   @vfs.with_tmpdir(prefix="openseek-remove-readme-refuse-", dir => {
     let path = "\{dir}/lib.mbt"
     @vfs.FileSystem({ "lib.mbt": "pub fn g() -> Int { 0 }\n" }).write_to(dir)
@@ -154,7 +127,9 @@ async test "remove refuses a file the agent did not create" {
     guard result is Respond(output) else { fail("expected Respond") }
     assert_true(output.is_error)
     assert_true(
-      output.content.contains("not created by the agent this session"),
+      output.content.contains(
+        "not recorded as created by the agent this session",
+      ),
     )
     // The file is untouched.
     assert_true(@fs.exists(path))

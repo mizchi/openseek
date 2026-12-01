@@ -1,6 +1,6 @@
 ///|
 async fn write_skill(path : String, text : String) -> Unit {
-  @fs.write_file(path, text, create_mode=CreateOrTruncate)
+  @fs.write_text(path, text, create_mode=CreateOrTruncate)
 }
 
 ///|
@@ -34,6 +34,10 @@ async test "discovery reads flat files and SKILL.md directories, sorted" {
     // A non-skill directory and a stray file are ignored.
     @fs.mkdir("\{dir}/not-a-skill", recursive=true)
     write_skill("\{dir}/notes.txt", "not markdown")
+    // Disabled entries remain installed, one level below the discovery root.
+    @fs.mkdir("\{dir}/.disabled/hidden", recursive=true)
+    write_skill("\{dir}/.disabled/hidden/SKILL.md", "Disabled directory skill.")
+    write_skill("\{dir}/.disabled/hidden-flat.md", "Disabled flat skill.")
     let skills = @agent_skill.discover_skills(dir)
     assert_eq(skills.length(), 4)
     let prompt = @agent_skill.skills_prompt_section(skills).unwrap()
@@ -45,7 +49,7 @@ async test "discovery reads flat files and SKILL.md directories, sorted" {
       content=(
         $|## Skills
         $|
-        $|Reusable skills are available. When a task matches one, read its file with the read tool BEFORE doing the work, then follow it. Listed skill files are pre-approved reads even when they sit outside the working directory.
+        $|Reusable skills are available. When a task matches one, read its file through mbtx (filename="@builtin/read.mbtx", args=[the file path]) BEFORE doing the work, then follow it. Listed skill files are pre-approved reads even when they sit outside the working directory.
         $|- bare — (no description) (file: \{dir}/bare.md)
         $|- alpha — Alpha steps. (file: \{dir}/alpha/SKILL.md)
         $|- node.js — (no description) (file: \{dir}/node.js/SKILL.md)
@@ -58,19 +62,82 @@ async test "discovery reads flat files and SKILL.md directories, sorted" {
 ///|
 async test "a malformed frontmatter never hides the skill" {
   @vfs.with_tmpdir(prefix="openseek-skills-malformed-", dir => {
-    // Opening --- with no closing fence: keys still parse until EOF.
+    // An unclosed header and invalid YAML both list the skill under its
+    // file stem.
     write_skill(
       "\{dir}/open.md",
       (
         #|---
-        #|name: still-found
-        #|no colon line
+        #|name: not-a-header
+        #|Body without a closing fence.
+      ),
+    )
+    write_skill(
+      "\{dir}/broken.md",
+      (
+        #|---
+        #|name: [unclosed
+        #|---
       ),
     )
     let skills = @agent_skill.discover_skills(dir)
-    assert_eq(skills.length(), 1)
-    assert_eq(skills[0].name(), "still-found")
+    assert_eq(skills.map(skill => skill.name()), ["open", "broken"])
+    assert_eq(skills.map(skill => skill.description()), ["", ""])
   })
+}
+
+///|
+test "frontmatter reads YAML as the registry publishes it" {
+  // Quotes, comments and block scalars are YAML syntax, not part of values;
+  // a nested `name` belongs to its own mapping.
+  assert_eq(
+    @agent_skill.parse_frontmatter(
+      (
+        #|---
+        #|name: "alpha" # the registry name
+        #|description: >-
+        #|  Folded across
+        #|  two lines.
+        #|metadata:
+        #|  name: other
+        #|---
+        #|# body
+      ),
+      "fallback",
+    ),
+    ("alpha", "Folded across two lines."),
+  )
+  assert_eq(
+    @agent_skill.parse_frontmatter(
+      (
+        #|---
+        #|name: 'beta'
+        #|description: |
+        #|  Kept lines
+        #|  become one.
+        #|---
+      ),
+      "fallback",
+    ),
+    ("beta", "Kept lines become one."),
+  )
+  // Non-string values and blank names fall back.
+  assert_eq(
+    @agent_skill.parse_frontmatter(
+      (
+        #|---
+        #|name: ""
+        #|description: 42
+        #|---
+      ),
+      "fallback",
+    ),
+    ("fallback", ""),
+  )
+  assert_eq(
+    @agent_skill.parse_frontmatter("# no frontmatter", "fallback"),
+    ("fallback", ""),
+  )
 }
 
 ///|
@@ -117,33 +184,4 @@ async test "a missing skills directory is an empty library" {
   let skills = @agent_skill.discover_skills("/nonexistent/openseek-skills")
   assert_eq(skills.length(), 0)
   assert_true(@agent_skill.skills_prompt_section(skills) is None)
-}
-
-///|
-async test "the prompt section lists usage, names, and paths" {
-  @vfs.with_tmpdir(prefix="openseek-skills-prompt-", dir => {
-    write_skill(
-      "\{dir}/release.md",
-      (
-        #|---
-        #|name: release
-        #|description: Cut a release of this project.
-        #|---
-        #|1. bump version
-      ),
-    )
-    let skills = @agent_skill.discover_skills(dir)
-    guard @agent_skill.skills_prompt_section(skills) is Some(section) else {
-      fail("expected a section")
-    }
-    inspect(
-      section,
-      content=(
-        $|## Skills
-        $|
-        $|Reusable skills are available. When a task matches one, read its file with the read tool BEFORE doing the work, then follow it. Listed skill files are pre-approved reads even when they sit outside the working directory.
-        $|- release — Cut a release of this project. (file: \{dir}/release.md)
-      ),
-    )
-  })
 }

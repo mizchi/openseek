@@ -2,10 +2,11 @@
 /// The orientation of a selection: whether the active `position` is at the
 /// end (`LTR`) or the start (`RTL`) of the selected range. Mirrors Monaco's
 /// `SelectionDirection`.
+#derive(Eq, Debug)
 pub(all) enum SelectionDirection {
   LTR
   RTL
-} derive(Eq, Debug)
+}
 
 ///|
 /// A selection in the editor: a range that carries an orientation. Mirrors
@@ -18,10 +19,11 @@ pub(all) enum SelectionDirection {
 /// in the controller layer (`viewer/selection.mbt`), not on this type, matching
 /// Monaco's split (clipboard belongs to the editor controller, not the value
 /// type).
+#derive(Eq, Debug)
 struct Selection {
   selection_start : @base_common.Position
   position : @base_common.Position
-} derive(Eq, Debug)
+}
 
 ///|
 /// Builds a selection from its anchor (`selection_start`) and active
@@ -98,8 +100,8 @@ pub fn Selection::is_empty(self : Selection) -> Bool {
 /// the orientation is kept.
 pub fn Selection::set_start_position(
   self : Selection,
-  start_line_number : Int,
-  start_column : Int,
+  start_line_number : Int32,
+  start_column : Int32,
 ) -> Selection {
   let new_start : @base_common.Position = Position(
     start_line_number, start_column,
@@ -116,8 +118,8 @@ pub fn Selection::set_start_position(
 /// the orientation is kept.
 pub fn Selection::set_end_position(
   self : Selection,
-  end_line_number : Int,
-  end_column : Int,
+  end_line_number : Int32,
+  end_column : Int32,
 ) -> Selection {
   let new_end : @base_common.Position = Position(end_line_number, end_column)
   if self.direction() == LTR {

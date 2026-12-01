@@ -1,0 +1,44 @@
+// Generated using `moon info`, DON'T EDIT IT
+package "openseek_desktop/frontend/i18n"
+
+import {
+  "moonbitlang/core/debug",
+}
+
+// Values
+
+// Errors
+
+// Types and methods
+#derive(Eq, @debug.Debug)
+pub(all) enum Locale {
+  English
+  SimplifiedChinese
+  TraditionalChinese
+  Japanese
+  Spanish
+}
+pub fn Locale::equal(Self, Self) -> Bool
+pub fn Locale::not_equal(Self, Self) -> Bool
+pub fn Locale::tag(Self) -> String
+pub fn Locale::to_repr(Self) -> @debug.Repr
+
+#derive(Eq, @debug.Debug)
+pub(all) enum Preference {
+  System
+  English
+  SimplifiedChinese
+  TraditionalChinese
+  Japanese
+  Spanish
+}
+pub fn Preference::equal(Self, Self) -> Bool
+pub fn Preference::not_equal(Self, Self) -> Bool
+pub fn Preference::parse(String) -> Self?
+pub fn Preference::resolve(Self, Array[String]) -> Locale
+pub fn Preference::to_repr(Self) -> @debug.Repr
+pub fn Preference::wire(Self) -> String
+
+// Type aliases
+
+// Traits

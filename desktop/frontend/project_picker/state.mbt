@@ -18,6 +18,7 @@
 /// Opaque outside this package: the shell holds the value but cannot read
 /// into it — every transition goes through `open`, `handle`, `view`, or
 /// `subscriptions`.
+#derive(Eq)
 struct State {
   channel : @interop.ChannelId
   // The last location the host successfully listed. `None` only while the
@@ -32,9 +33,9 @@ struct State {
   // derived locally from `entries`; typing a separator after an exact child
   // commits that directory without waiting for a separate Enter press.
   path_draft : String?
-  path_selection : Int
-  generation : Int
-} derive(Eq)
+  path_selection : Int32
+  generation : Int32
+}
 
 ///|
 pub extend State with Eq::{equal, not_equal}
@@ -42,8 +43,13 @@ pub extend State with Eq::{equal, not_equal}
 ///|
 /// The fence expected by the current host reply. Exposed with the otherwise
 /// opaque state so black-box adapters can drive the state machine directly.
-pub fn State::request_generation(self : State) -> Int {
+pub fn State::request_generation(self : State) -> Int32 {
   self.generation
+}
+
+///|
+pub fn State::channel(self : State) -> @interop.ChannelId {
+  self.channel
 }
 
 ///|
@@ -51,15 +57,17 @@ pub fn State::request_generation(self : State) -> Int {
 /// real host directory — the only thing Confirm can register — or the
 /// Windows-only virtual level above the drive roots. Keeping the host path
 /// here avoids conflating distinct POSIX paths through URI canonicalization.
+#derive(Eq)
 pub(all) enum Location {
   Directory(String)
   DriveList
-} derive(Eq)
+}
 
 ///|
 pub extend Location with Eq::{equal, not_equal}
 
 ///|
+#derive(Eq)
 pub(all) enum Msg {
   // Browse into a directory: a subdirectory row, a breadcrumb ancestor, or
   // a path pasted while the picker is open.
@@ -71,17 +79,17 @@ pub(all) enum Msg {
     channel~ : @interop.ChannelId,
     location~ : Location,
     entries~ : Array[String],
-    generation~ : Int
+    generation~ : Int32,
   )
   // A browse or create failed; the shell pops the message as a toast and the
   // previous listing stays usable.
-  Failed(channel~ : @interop.ChannelId, message~ : String, generation~ : Int)
+  Failed(channel~ : @interop.ChannelId, message~ : String, generation~ : Int32)
   // Edit and submit a path in place of the breadcrumb. Matching rows and
   // separator-committed children come only from the directory listing already
   // held by this state.
   EditPath
   PathChanged(String)
-  MovePathSelection(Int)
+  MovePathSelection(Int32)
   CompletePath
   SubmitPath
   CancelPathEdit
@@ -96,7 +104,7 @@ pub(all) enum Msg {
   // Register the picker's current directory and close it.
   Confirm
   Close
-} derive(Eq)
+}
 
 ///|
 pub extend Msg with Eq::{equal, not_equal}
@@ -113,10 +121,10 @@ pub enum Outcome {
 ///|
 /// One process-wide sequence keeps replies from a closed picker from matching
 /// a later picker opened on the same channel.
-let next_request_generation : Ref[Int] = Ref(0)
+let next_request_generation : Ref[Int32] = Ref(0)
 
 ///|
-fn fresh_request_generation() -> Int {
+fn fresh_request_generation() -> Int32 {
   next_request_generation.val += 1
   next_request_generation.val
 }
@@ -148,7 +156,13 @@ pub fn State::open(
     path_selection: 0,
     generation,
   }
-  (browse(emit, channel, "", generation~), picker)
+  (
+    @cmd.batch([
+      @dialog.show("project-picker-dialog"),
+      browse(emit, channel, "", generation~),
+    ]),
+    picker,
+  )
 }
 
 ///|
@@ -156,6 +170,7 @@ pub fn State::open(
 /// the user registered (the picker has already closed itself) or a
 /// navigation failure the shell should surface as a toast.
 pub fn State::handle(
+  locale~ : @i18n.Locale = English,
   self : State,
   emit : @cmd.Emit[Msg],
   msg : Msg,
@@ -197,9 +212,21 @@ pub fn State::handle(
       // describe an operation the user has already replaced.
       if channel == self.channel && generation == self.generation {
         let message = if self.new_folder is Some(_) {
-          "Cannot create folder: \{message}"
+          match locale {
+            SimplifiedChinese => "无法创建文件夹：\{message}"
+            TraditionalChinese => "無法建立資料夾：\{message}"
+            Japanese => "フォルダーを作成できません：\{message}"
+            English => "Cannot create folder: \{message}"
+            Spanish => "No se pudo crear la carpeta: \{message}"
+          }
         } else {
-          "Cannot open folder: \{message}"
+          match locale {
+            SimplifiedChinese => "无法打开文件夹：\{message}"
+            TraditionalChinese => "無法開啟資料夾：\{message}"
+            Japanese => "フォルダーを開けません：\{message}"
+            English => "Cannot open folder: \{message}"
+            Spanish => "No se pudo abrir la carpeta: \{message}"
+          }
         }
         (
           self.resume_path_edit_after_render(),
@@ -309,7 +336,7 @@ pub fn State::handle(
       )
     }
     CancelPathEdit => (@cmd.none, Some(self), None)
-    Escape => (@cmd.none, None, None)
+    Escape => (@dialog.close("project-picker-dialog"), None, None)
     BeginCreateFolder =>
       if self.location is Some(Directory(_)) &&
         !self.loading &&
@@ -360,7 +387,11 @@ pub fn State::handle(
         !self.loading &&
         self.new_folder is None &&
         self.path_draft is None {
-        (@cmd.none, None, Some(Picked(self.channel, path)))
+        (
+          @dialog.close("project-picker-dialog"),
+          None,
+          Some(Picked(self.channel, path)),
+        )
       } else {
         (@cmd.none, Some(self), None)
       }

@@ -1,10 +1,10 @@
 // Generated using `moon info`, DON'T EDIT IT
-package "bobzhang/openseek/eval/internal/metrics"
+package "moonbitlang/openseek/eval/internal/metrics"
 
 // Values
-pub fn count_lines_containing_all(String, Array[String]) -> Int
+pub fn count_lines_containing_all(String, Array[String]) -> Int32
 
-pub fn count_occurrences(String, String) -> Int
+pub fn count_occurrences(String, String) -> Int32
 
 // Errors
 

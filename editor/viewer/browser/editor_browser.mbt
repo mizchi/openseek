@@ -30,23 +30,25 @@
 ///|
 /// `IMouseTargetMarginData` (editorBrowser.ts:442-449). `offset_x` is
 /// editor-left-relative (`Math.abs(request.relativePos.x)`), not lane-relative.
+#derive(Eq, Debug)
 pub(all) struct MouseTargetMarginData {
   is_after_lines : Bool
   glyph_margin_left : Double
   glyph_margin_width : Double
   line_numbers_width : Double
   offset_x : Double
-} derive(Eq, Debug)
+}
 
 ///|
 /// `IMouseTargetViewZoneData` (editorBrowser.ts:456-462).
+#derive(Eq, Debug)
 pub(all) struct MouseTargetViewZoneData {
   view_zone_id : String
   position_before : @base_common.Position?
   position_after : @base_common.Position?
   position : @base_common.Position
-  after_line_number : Int
-} derive(Eq, Debug)
+  after_line_number : Int32
+}
 
 ///|
 /// `IMouseTargetContentTextData` (editorBrowser.ts:469-475).
@@ -59,19 +61,21 @@ pub(all) struct MouseTargetContentTextData {
 /// `IMouseTargetContentEmptyData` (editorBrowser.ts:482-485).
 /// `horizontal_distance_to_text` is Monaco's optional number: `Some` only when
 /// the hit line is rendered and the pointer sits past its text.
+#derive(Eq, Debug)
 pub(all) struct MouseTargetContentEmptyData {
   is_after_lines : Bool
   horizontal_distance_to_text : Double?
-} derive(Eq, Debug)
+}
 
 ///|
 /// `IMouseTargetOutsideEditor.outsidePosition` (editorBrowser.ts:514).
+#derive(Eq, Debug)
 pub(all) enum OutsidePosition {
   Above
   Below
   Left
   Right
-} derive(Eq, Debug)
+}
 
 ///|
 /// `IMouseTarget` (editorBrowser.ts:520-532): the discriminated union. Margin
@@ -81,62 +85,62 @@ pub(all) enum OutsidePosition {
 pub(all) enum MouseTarget {
   MouseTargetUnknown(
     element~ : @rdom.Element?,
-    mouse_column~ : Int,
+    mouse_column~ : Int32,
     position~ : @base_common.Position?,
-    range~ : @base_common.Range?
+    range~ : @base_common.Range?,
   )
   MouseTargetMargin(
     type_~ : MouseTargetType,
     element~ : @rdom.Element?,
-    mouse_column~ : Int,
+    mouse_column~ : Int32,
     position~ : @base_common.Position,
     range~ : @base_common.Range,
-    detail~ : MouseTargetMarginData
+    detail~ : MouseTargetMarginData,
   )
   MouseTargetViewZone(
     type_~ : MouseTargetType,
     element~ : @rdom.Element?,
-    mouse_column~ : Int,
+    mouse_column~ : Int32,
     position~ : @base_common.Position,
     range~ : @base_common.Range,
-    detail~ : MouseTargetViewZoneData
+    detail~ : MouseTargetViewZoneData,
   )
   MouseTargetContentText(
     element~ : @rdom.Element?,
-    mouse_column~ : Int,
+    mouse_column~ : Int32,
     position~ : @base_common.Position,
     range~ : @base_common.Range,
-    detail~ : MouseTargetContentTextData
+    detail~ : MouseTargetContentTextData,
   )
   MouseTargetContentEmpty(
     element~ : @rdom.Element?,
-    mouse_column~ : Int,
+    mouse_column~ : Int32,
     position~ : @base_common.Position,
     range~ : @base_common.Range,
-    detail~ : MouseTargetContentEmptyData
+    detail~ : MouseTargetContentEmptyData,
   )
   MouseTargetContentWidget(
     element~ : @rdom.Element?,
-    mouse_column~ : Int,
-    detail~ : String
+    mouse_column~ : Int32,
+    detail~ : String,
   )
   MouseTargetScrollbar(
     element~ : @rdom.Element?,
-    mouse_column~ : Int,
+    mouse_column~ : Int32,
     position~ : @base_common.Position,
-    range~ : @base_common.Range
+    range~ : @base_common.Range,
   )
   MouseTargetOverlayWidget(
     element~ : @rdom.Element?,
-    mouse_column~ : Int,
-    detail~ : String
+    mouse_column~ : Int32,
+    detail~ : String,
   )
   MouseTargetOutsideEditor(
-    mouse_column~ : Int,
+    mouse_column~ : Int32,
     position~ : @base_common.Position,
     range~ : @base_common.Range,
     outside_position~ : OutsidePosition,
-    outside_distance~ : Double
+    outside_distance~ : Double,
   )
 }
 
@@ -191,7 +195,7 @@ pub fn MouseTarget::position(self : MouseTarget) -> @base_common.Position? {
 ///|
 /// `IBaseMouseTarget.mouseColumn`: the desired 1-based visual column (e.g.
 /// when the position column got clamped to the text length).
-pub fn MouseTarget::mouse_column(self : MouseTarget) -> Int {
+pub fn MouseTarget::mouse_column(self : MouseTarget) -> Int32 {
   match self {
     MouseTargetUnknown(mouse_column~, ..)
     | MouseTargetMargin(mouse_column~, ..)

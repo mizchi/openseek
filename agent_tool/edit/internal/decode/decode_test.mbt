@@ -17,6 +17,8 @@ test "decode valid edit input" {
       #|  start_line: 1,
       #|  end_line: None,
       #|  revert_on_parse_errors: true,
+      #|  revert_if_error_delta_greater_or_equal: None,
+      #|  revert_if_warning_delta_greater_or_equal: None,
       #|}
     ),
   )
@@ -42,6 +44,8 @@ test "decode replace_all flag" {
       #|  start_line: 1,
       #|  end_line: None,
       #|  revert_on_parse_errors: true,
+      #|  revert_if_error_delta_greater_or_equal: None,
+      #|  revert_if_warning_delta_greater_or_equal: None,
       #|}
     ),
   )
@@ -67,6 +71,8 @@ test "decode line range" {
       #|  start_line: 2,
       #|  end_line: Some(4),
       #|  revert_on_parse_errors: true,
+      #|  revert_if_error_delta_greater_or_equal: None,
+      #|  revert_if_warning_delta_greater_or_equal: None,
       #|}
     ),
   )
@@ -160,7 +166,7 @@ test "decode rejects missing required fields" {
 
 ///|
 test "decode rejects non-object arguments" {
-  assert_decode_error(Json::null(), "object arguments")
+  assert_decode_error(null, "object arguments")
 }
 
 ///|

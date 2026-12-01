@@ -1,25 +1,34 @@
 // Generated using `moon info`, DON'T EDIT IT
-package "bobzhang/openseek/agent_tool/mbtx/internal/decode"
+package "moonbitlang/openseek/agent_tool/mbtx/internal/decode"
 
 import {
   "moonbitlang/core/debug",
+  "moonbitlang/core/json",
 }
 
 // Values
-pub fn decode(Json) -> MbtxInput raise
+pub fn decode(@json.Json) -> MbtxInput raise
 
 // Errors
 
 // Types and methods
+#derive(@debug.Debug)
 pub struct MbtxInput {
-  source : String
+  program : Program
+  args : Array[String]
   description : String?
-  target : String
   cwd : String?
   warning : Bool
   escalated : Bool
-  subrun : Bool
-} derive(@debug.Debug)
+  ptc : Bool?
+}
+
+#derive(@debug.Debug)
+pub enum Program {
+  Source(String)
+  File(String)
+  Save(String, String)
+}
 
 // Type aliases
 

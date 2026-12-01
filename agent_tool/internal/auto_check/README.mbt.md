@@ -11,6 +11,18 @@ MoonBit source:
 3. **What should the model be told?** — `append_summary` and
    `format_parse_gate_errors`.
 
+Compiler processes (`moon` and `moonc`) run directly with literal argument
+arrays. The private collector bounds merged stdout/stderr by Unicode character
+count, closes stdin immediately, and cancels the child on output overflow or
+when the caller's timeout expires.
+
+Standalone `.mbtx` files are checked with `moon check --target wasm` after
+write/edit operations, even outside a MoonBit project. The check resolves the
+script's inline imports and reports type errors without running its entry point.
+Batches check every distinct script as well as each affected project; scripts
+share the existing diagnostic guards. Before writing a script, the parse gate
+uses `moonc syncheck -mbtx-frontmatter true` to check its syntax.
+
 ## Everything here fails open
 
 Each entry point returns `None` (or the content unchanged) when it cannot do its
@@ -77,16 +89,18 @@ async test "the gate parses candidate content that never touches disk" {
 }
 ```
 
-`truncated` marks `errors` a **lower bound**, not a tally. Callers that compare
-error counts before and after a change have to account for that, which is why it
-is on the struct rather than folded into the error list.
+`truncated` marks the site lists a **window**, not the whole: moon hid some
+sites behind its diagnostic limit. The counts stay exact. Callers that compare
+sites before and after a change have to account for that, which is why it is
+on the struct rather than folded into the lists.
 
 ### `gate_paths` — which input kinds to check
 
 `syncheck` recognizes its input by *name*: `.mbt`, `.mbt.md` (where it parses
-only ` ```mbt check ` fences), and an exact `moon.mod` or `moon.pkg`. `gate_paths`
-returns the distinct kinds named by a path and its resolved symlink target, as
-representative paths to hand to `content_parse_errors`.
+only ` ```mbt check ` fences), `.mbtx` (with frontmatter enabled), and an exact
+`moon.mod` or `moon.pkg`. `gate_paths` returns representatives of the distinct
+input kinds named by a path and its resolved symlink target for
+`content_parse_errors`.
 
 Usually that is one entry. It is two only when a symlink **crosses kinds**:
 
@@ -236,8 +250,10 @@ test "the report is capped at five errors" {
 
 ## `count_errors` — the tally behind a revert
 
-After a write lands, `count_errors` runs `moon check --output-json` from the
-containing module and tallies diagnostics by level. JSON Lines is used rather
+After a write lands, `count_errors` runs `moon check --json` (with a
+diagnostic limit) from the containing module and reads the document's
+`summary` counts, which are complete whatever the limit hid from the list, and
+its `messages` for a build plan moon could not make. The document is used rather
 than the human summary so `level == "error"` can be counted exactly instead of
 inferred from warning-heavy prose.
 
@@ -245,17 +261,17 @@ inferred from warning-heavy prose.
 ///|
 async test "a real check tallies errors separately from warnings" {
   @vfs.with_tmpdir(prefix="openseek-auto-check-readme-", dir => {
-    @fs.write_file(
+    @fs.write_text(
       "\{dir}/moon.mod",
       "name = \"tmp/auto_check_readme\"\n",
       create_mode=CreateOrTruncate,
     )
-    @fs.write_file(
+    @fs.write_text(
       "\{dir}/moon.pkg",
       "warnings = \"+unnecessary_annotation\"\n",
       create_mode=CreateOrTruncate,
     )
-    @fs.write_file(
+    @fs.write_text(
       "\{dir}/main.mbt",
       "pub fn bad() -> Int { missing_name }\n",
       create_mode=CreateOrTruncate,
@@ -264,18 +280,26 @@ async test "a real check tallies errors separately from warnings" {
     guard tally is Some(errors) else { fail("check did not run") }
     inspect(errors.error_count >= 1, content="true")
     inspect(errors.truncated, content="false")
-    // `first_errors` renders as `path:loc: message`, the same shape the human
-    // `moon check` output uses, so a reverted batch points straight at the site.
-    inspect(errors.first_errors.length() >= 1, content="true")
+    // Every error site is kept (path, loc, message) so two runs can be
+    // compared by identity and location; `first_errors()` renders the first
+    // few as `path:loc: message`, the same shape the human `moon check` output
+    // uses, so a reverted batch points straight at the site.
+    inspect(errors.errors.length() >= 1, content="true")
+    inspect(
+      errors.errors[0].path is Some(path) && path.has_suffix("main.mbt"),
+      content="true",
+    )
+    inspect(errors.first_errors().length() >= 1, content="true")
   })
 }
 ```
 
-`first_errors` holds at most ten entries while `error_count` stays exact, so a
+`errors` holds every error site while `first_errors()` shows at most ten, so a
 revert report can show the shape of an over-match without dumping a broken
-build. When the capture budget overflows, `truncated` is set and both counts
-become lower bounds — which only ever makes a caller's guard fire more readily,
-never less.
+build, and a caller can still tell "the old errors are gone and the new ones are
+elsewhere" from "new errors appeared where I edited". When moon's diagnostic
+limit hides sites, `truncated` is set: the counts stay exact, the sites are a
+window, and a guard that compares sites refuses rather than guesses.
 
 ## `append_summary` — the human-facing tail
 
@@ -287,17 +311,17 @@ result. This is raw compiler output, deliberately not summarized.
 ///|
 async test "a check summary is appended after the tool's own result line" {
   @vfs.with_tmpdir(prefix="openseek-auto-check-readme-summary-", dir => {
-    @fs.write_file(
+    @fs.write_text(
       "\{dir}/moon.mod",
       "name = \"tmp/auto_check_readme_summary\"\n",
       create_mode=CreateOrTruncate,
     )
-    @fs.write_file(
+    @fs.write_text(
       "\{dir}/moon.pkg",
       "warnings = \"+unnecessary_annotation\"\n",
       create_mode=CreateOrTruncate,
     )
-    @fs.write_file(
+    @fs.write_text(
       "\{dir}/main.mbt",
       "pub fn bad() -> Int { missing_name }\n",
       create_mode=CreateOrTruncate,

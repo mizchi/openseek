@@ -1,15 +1,13 @@
 ///|
 /// Model-visible input supplied while a turn is already in progress.
 ///
-/// Prompt steering is ordinary user redirection. Command steering is contextual
-/// output collected by the controller, such as an explicit TUI `!` shell
-/// command. Notice steering is a system notification pushed by a tool, such as a
-/// background job announcing it has finished. All variants are delivered to the
-/// model as user-role content, but consumers may render/acknowledge them
-/// differently.
+/// Prompt steering is ordinary user redirection — a `!` shell command's output
+/// included, which its client formats and sends like any other message. Notice
+/// steering is a system notification pushed by a tool, such as a background job
+/// announcing it has finished. Both are delivered to the model as user-role
+/// content, but consumers may render/acknowledge them differently.
 pub(all) enum SteerInput {
-  Prompt(String)
-  Command(String)
+  Prompt(@agent_session.Content, submission_id~ : String?)
   Notice(String)
 }
 
@@ -24,7 +22,7 @@ pub(all) enum SteerInput {
 /// Use this for background state that should be visible at agent step
 /// boundaries, such as long-running tool progress snapshots. Do not use it for
 /// mid-turn user steering text; use `queue_steer` for that lossless channel.
-pub(all) extenum AgentEvent {}
+pub extenum AgentEvent
 
 ///|
 /// Per-agent-loop runtime state shared with side-effectful tools.
@@ -49,7 +47,7 @@ struct AgentRuntime {
   /// lossy event bus: a noisy watcher may fill `events` and cause later runtime
   /// updates to be ignored, but user-visible input must never be the casualty.
   steers : @aqueue.Queue[SteerInput]
-  user_input_changed : @async.CondVar
+  user_input_changed : @async.Cond
   mut user_input_pending : Bool
   /// Where a tool's permission question goes, when anything can answer one
   /// (see `approval_channel`). `None` is the fail-closed default, and it is
@@ -59,6 +57,12 @@ struct AgentRuntime {
   /// approval does not acquire a dependency on the protocol, the engine, or
   /// whichever controller happens to be attached.
   approval : ApprovalChannel?
+  /// Where input from OUTSIDE this process arrives, when anything sends
+  /// some (see `pull_external_input`). `None` once the source has failed.
+  mut external_input : (async () -> Array[SteerInput])?
+  /// Why the source failed, until the loop has told the turn
+  /// (see `take_external_input_failure`).
+  mut external_input_failure : String?
 }
 
 ///|
@@ -77,9 +81,13 @@ struct AgentRuntime {
 /// nothing, the tools that would ask do not offer the argument that asks, and
 /// a call that asks anyway is answered `Unavailable` — which is what every
 /// caller with no human attached, and every test that does not care, wants.
+///
+/// `external_input` returns what arrived from outside the process since its
+/// last call — a child's inbox, for instance. See `pull_external_input`.
 pub fn AgentRuntime::AgentRuntime(
-  workspace_root? : String = ".",
+  workspace_root~ : String = ".",
   approval? : ApprovalChannel,
+  external_input? : async () -> Array[SteerInput],
 ) -> AgentRuntime {
   {
     workspace_root,
@@ -88,6 +96,8 @@ pub fn AgentRuntime::AgentRuntime(
     user_input_changed: Cond(),
     user_input_pending: false,
     approval,
+    external_input,
+    external_input_failure: None,
   }
 }
 
@@ -103,13 +113,13 @@ pub fn AgentRuntime::workspace_root(self : AgentRuntime) -> String {
 ///|
 /// Structured-concurrency handle exposed to stateful tools.
 ///
-/// `AgentTaskScope[X]` wraps the `@async.TaskGroup[X]` owned by the enclosing
+/// `AgentTaskScope` wraps the `@async.TaskGroup` owned by the enclosing
 /// agent loop. Tools use it to spawn background tasks that must terminate when
 /// the loop's task group exits. The type parameter `X` is the return type of
 /// that enclosing task group; it is carried through so MoonBit's task-group type
 /// remains precise.
-struct AgentTaskScope[X] {
-  group : @async.TaskGroup[X]
+struct AgentTaskScope {
+  group : @async.TaskGroup
 }
 
 ///|
@@ -118,9 +128,9 @@ struct AgentTaskScope[X] {
 /// This constructor does not create a task group. Call it inside
 /// `@async.with_task_group` and pass the active group. The resulting scope is a
 /// thin capability object: whoever receives it can spawn work in that group.
-pub fn[X] AgentTaskScope::AgentTaskScope(
-  group : @async.TaskGroup[X],
-) -> AgentTaskScope[X] {
+pub fn AgentTaskScope::AgentTaskScope(
+  group : @async.TaskGroup,
+) -> AgentTaskScope {
   { group, }
 }
 
@@ -131,9 +141,7 @@ pub fn[X] AgentTaskScope::AgentTaskScope(
 /// spawned through this group follow the normal `@async.with_task_group`
 /// lifetime and failure rules; `AgentTaskScope` does not add its own
 /// cancellation or error handling.
-pub fn[X] AgentTaskScope::group(
-  self : AgentTaskScope[X],
-) -> @async.TaskGroup[X] {
+pub fn AgentTaskScope::group(self : AgentTaskScope) -> @async.TaskGroup {
   self.group
 }
 
@@ -150,15 +158,55 @@ pub fn[X] AgentTaskScope::group(
 pub fn AgentRuntime::queue_steer(
   self : AgentRuntime,
   input : SteerInput,
-  wake? : Bool = false,
+  wake~ : Bool = false,
 ) -> Unit {
   ignore(self.steers.try_put(input) catch { _ => false })
-  if input is (Prompt(text) | Command(text) | Notice(text)) &&
-    !text.is_blank() &&
-    (wake || !(input is Notice(_))) {
+  if input.has_content() && (wake || !(input is Notice(_))) {
     self.user_input_pending = true
     self.user_input_changed.broadcast()
   }
+}
+
+///|
+/// Move whatever the external source holds into the steering queue.
+///
+/// The agent loop calls this wherever it is about to drain steers, so input
+/// from another process obeys exactly the rules a user's mid-turn input
+/// does: folded in before the next model request, and winning over a
+/// completion the model decided on meanwhile. It is an await at a point where
+/// the loop's session is current, which is why the source is asked here and
+/// not from inside a persistence callback.
+///
+/// A source that fails is dropped, not retried on every step. The failure is
+/// NOT queued as steering input: steering wins over a completion, and a turn
+/// that just finished its work must not be kept running — and so perhaps lose
+/// its result to the step budget — because a side channel broke. It is held
+/// for `take_external_input_failure` instead.
+pub async fn AgentRuntime::pull_external_input(self : AgentRuntime) -> Unit {
+  guard self.external_input is Some(source) else { return }
+  let inputs = source() catch {
+    error => {
+      self.external_input = None
+      self.external_input_failure = Some("\{error}")
+      return
+    }
+  }
+  for input in inputs {
+    self.queue_steer(input)
+  }
+}
+
+///|
+/// Why the external source failed, once: the loop collects it when it is
+/// about to make another model request anyway, and tells the turn then. A
+/// turn that ends first never hears of it, which costs nothing — it has no
+/// further use for the source.
+pub fn AgentRuntime::take_external_input_failure(
+  self : AgentRuntime,
+) -> String? {
+  let failure = self.external_input_failure
+  self.external_input_failure = None
+  failure
 }
 
 ///|
@@ -214,17 +262,21 @@ test "runtime stores an explicit workspace root" {
 ///|
 test "steering input survives an event-bus flood" {
   let runtime = AgentRuntime()
-  runtime.queue_steer(Prompt("turn left"))
+  runtime.queue_steer(Prompt(Content([Text("turn left")]), submission_id=None))
   // Flood the lossy event bus far past its capacity: later runtime updates may
   // be ignored, but the steering queue is a separate lossless channel.
   for index in 0..<(default_agent_event_capacity * 3) {
     runtime.emit_event(RuntimeTestEvent("noise \{index}"))
   }
-  runtime.queue_steer(Prompt("turn right"))
+  runtime.queue_steer(Prompt(Content([Text("turn right")]), submission_id=None))
   let steers = runtime.drain_steers()
   assert_eq(steers.length(), 2)
-  assert_true(steers[0] is Prompt("turn left"))
-  assert_true(steers[1] is Prompt("turn right"))
+  assert_true(
+    steers[0] is Prompt(Content([Text("turn left")]), submission_id=None),
+  )
+  assert_true(
+    steers[1] is Prompt(Content([Text("turn right")]), submission_id=None),
+  )
   assert_eq(runtime.drain_steers().length(), 0)
   assert_eq(runtime.drain_events().length(), default_agent_event_capacity)
 }
@@ -234,5 +286,14 @@ async test "task scope exposes structured task group" {
   @async.with_task_group() <| group => {
     let scope = AgentTaskScope(group)
     scope.group().spawn_bg(no_wait=true) <| () => { () }
+  }
+}
+
+///|
+/// Whether this input contains text or an image worth applying.
+pub fn SteerInput::has_content(self : SteerInput) -> Bool {
+  match self {
+    Prompt(content, ..) => !content.is_text_only() || !content.text().is_blank()
+    Notice(text) => !text.is_blank()
   }
 }

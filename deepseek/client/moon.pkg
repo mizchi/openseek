@@ -1,17 +1,21 @@
 import {
-  "bobzhang/openseek/deepseek",
+  "moonbitlang/openseek/internal/deepseek_user",
+  "moonbitlang/openseek/deepseek",
+  "Yoorkin/multipart",
   "moonbitlang/async",
   "moonbitlang/async/http",
   "moonbitlang/async/io",
   "moonbitlang/async/os_error",
+  "moonbitlang/core/env",
   "moonbitlang/core/json",
   "moonbitlang/core/debug",
 }
 
 import {
   "moonbitlang/async",
+  "moonbitlang/async/fs",
   "moonbitlang/async/socket",
-  "moonbitlang/core/env",
+  "moonbitlang/core/encoding/utf8",
 } for "test"
 
 warnings = "+unnecessary_annotation"

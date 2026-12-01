@@ -10,14 +10,14 @@ struct MoonWorkspaceLanguageProvider {
   /// against the currently served root.
   root : Ref[String]
   moon_command : String
-  run_moon : async (String, String, Array[String]) -> (Int, String)?
+  run_moon : async (String, String, Array[String]) -> (Int32, String)?
 }
 
 ///|
 /// Creates a moon-command language provider over a shared workspace root.
 fn new_moon_workspace_language_provider(
   root : Ref[String],
-  moon_command? : String = "moon",
+  moon_command~ : String = "moon",
 ) -> MoonWorkspaceLanguageProvider {
   new_moon_workspace_language_provider_with_runner(
     root, moon_command, collect_moon_command_output,
@@ -28,7 +28,7 @@ fn new_moon_workspace_language_provider(
 fn new_moon_workspace_language_provider_with_runner(
   root : Ref[String],
   moon_command : String,
-  run_moon : async (String, String, Array[String]) -> (Int, String)?,
+  run_moon : async (String, String, Array[String]) -> (Int32, String)?,
 ) -> MoonWorkspaceLanguageProvider {
   { root, moon_command, run_moon, }
 }
@@ -38,16 +38,12 @@ async fn collect_moon_command_output(
   command : String,
   root : String,
   args : Array[String],
-) -> (Int, String)? {
-  let output = Some(@process.collect_stdout(command, args, cwd=root)) catch {
-    _ => None
+) -> (Int32, String)? {
+  let result = @process.run(command, args, stdout=Collect, cwd=root) catch {
+    _ => return None
   }
-  match output {
-    Some((exit_code, data)) =>
-      Some((exit_code, data.text())) catch {
-        _ => None
-      }
-    None => None
+  Some((result.exit_code, result.stdout_text())) catch {
+    _ => None
   }
 }
 
@@ -65,7 +61,7 @@ async fn MoonWorkspaceLanguageProvider::provide_hover_with_runner(
   self : MoonWorkspaceLanguageProvider,
   model : @model.TextModel,
   position : @base_common.Position,
-  run : async (String, Array[String]) -> (Int, String)?,
+  run : async (String, Array[String]) -> (Int32, String)?,
 ) -> @language.Hover? {
   match @server.resolve_remote_document_uri(model.uri) {
     ParsedRemotePath(path) => {
@@ -198,12 +194,18 @@ fn parse_moon_definition_output_impl(
   let locations : Array[@language.Location] = []
   for item in items {
     if item is { "path": String(path), "range": String(raw_range), .. } {
+      let is_test = match item {
+        { "is_test": True, .. } => Some(true)
+        { "is_test": False, .. } => Some(false)
+        Object(fields) if !fields.contains("is_test") => None
+        _ => continue
+      }
       match
         (
           definition_uri_under_root(root, path),
           parse_moon_definition_range(raw_range),
         ) {
-        (Some(uri), Some(range)) => locations.push({ uri, range, })
+        (Some(uri), Some(range)) => locations.push({ is_test, uri, range, })
         _ => ()
       }
     }
@@ -219,8 +221,8 @@ fn definition_uri_under_root(
   let root = normalize_host_path(root)
   let path = normalize_host_path(raw_path)
   let root_prefix = if root == "/" { "/" } else { "\{root}/" }
-  let relative = if path.has_prefix(root_prefix) {
-    path[root_prefix.length():].to_owned()
+  let relative = if path.strip_prefix(root_prefix) is Some(rest) {
+    rest.to_owned()
   } else if path.has_prefix("/") {
     return None
   } else {
@@ -234,12 +236,8 @@ fn definition_uri_under_root(
 
 ///|
 fn parse_moon_definition_range(raw : String) -> @base_common.Range? {
-  guard raw.find("-") is Some(dash) else { return None }
-  match
-    (
-      parse_positive_position(raw[0:dash]),
-      parse_positive_position(raw[dash + 1:]),
-    ) {
+  guard raw.split_once("-") is Some((start, end_)) else { return None }
+  match (parse_positive_position(start), parse_positive_position(end_)) {
     (Some(start), Some(end)) =>
       if start.is_before_or_equal(end) {
         Some(@base_common.Range::from_positions(start, end))
@@ -252,11 +250,13 @@ fn parse_moon_definition_range(raw : String) -> @base_common.Range? {
 
 ///|
 fn parse_positive_position(raw : StringView) -> @base_common.Position? {
-  guard raw.find(":") is Some(colon) else { return None }
+  guard raw.split_once(":") is Some((line_text, column_text)) else {
+    return None
+  }
   let parsed = Some(
     (
-      @string.parse_int(raw[0:colon], base=10),
-      @string.parse_int(raw[colon + 1:], base=10),
+      @string.parse_int(line_text, radix=10),
+      @string.parse_int(column_text, radix=10),
     ),
   ) catch {
     _ => None

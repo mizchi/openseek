@@ -4,94 +4,29 @@
 // dispatches pre-mapped to this package's `Msg`.
 
 ///|
-/// The folder codicon for the tree-pane toggle, from Microsoft's
-/// vscode-codicons (CC BY 4.0); the path data is unmodified, transcribed
-/// into `@svg` builders (an innerHTML-bearing element cannot be safely
-/// morphed by the positional child diff) — mirrors the main package's icon
-/// set, which is not importable from here.
-fn icon_folder() -> @html.Html {
-  @svg.svg(
-    width=16,
-    height=16,
-    view_box="0 0 16 16",
-    attrs=@svg.Attrs::build().fill("currentColor"),
-    [
-      @svg.path(
-        d="M2 4.5V6H5.58579C5.71839 6 5.84557 5.94732 5.93934 5.85355L7.29289 4.5L5.93934 3.14645C5.84557 3.05268 5.71839 3 5.58579 3H3.5C2.67157 3 2 3.67157 2 4.5ZM1 4.5C1 3.11929 2.11929 2 3.5 2H5.58579C5.98361 2 6.36514 2.15804 6.64645 2.43934L8.20711 4H12.5C13.8807 4 15 5.11929 15 6.5V11.5C15 12.8807 13.8807 14 12.5 14H3.5C2.11929 14 1 12.8807 1 11.5V4.5ZM2 7V11.5C2 12.3284 2.67157 13 3.5 13H12.5C13.3284 13 14 12.3284 14 11.5V6.5C14 5.67157 13.3284 5 12.5 5H8.20711L6.64645 6.56066C6.36514 6.84197 5.98361 7 5.58579 7H2Z",
-      ),
-    ],
-  )
-}
-
-///|
-/// The file codicon used by the breadcrumb picker, from Microsoft's
-/// vscode-codicons (CC BY 4.0).
-fn icon_file() -> @html.Html {
-  @svg.svg(
-    width=16,
-    height=16,
-    view_box="0 0 16 16",
-    attrs=@svg.Attrs::build().fill("currentColor"),
-    [
-      @svg.path(
-        d="M13.85 4.44l-3.28-3.3L10.22 1H2.5l-.5.5v13l.5.5h11l.5-.5V4.8l-.15-.36zM13 14H3V2h6v3.5l.5.5H13v8zm0-9h-3V2.1L12.9 5h.1z",
-      ),
-    ],
-  )
-}
-
-///|
-/// Git Graph chrome uses the same 16×16 Codicon geometry as VS Code's SCM
-/// history view. Keep the paths local to this package, like the existing file
-/// and folder icons, because the app-level icon package is not importable here.
-fn git_graph_codicon(d : String) -> @html.Html {
-  @svg.svg(
-    width=16,
-    height=16,
-    view_box="0 0 16 16",
-    attrs=@svg.Attrs::build().fill("currentColor"),
-    [@svg.path(d~)],
-  )
-}
-
-///|
 fn icon_git_repository() -> @html.Html {
-  git_graph_codicon(
+  @icons.codicon(
     "M12.5 12C12.776 12 13 11.776 13 11.5V3C13 1.895 12.105 1 11 1H5C3.895 1 3 1.895 3 3V13C3 14.105 3.895 15 5 15V15.5C5 15.702 5.122 15.885 5.309 15.962C5.495 16.039 5.711 15.997 5.854 15.854L6.5 15.208L7.146 15.854C7.242 15.95 7.37 16 7.5 16C7.564 16 7.63 15.987 7.691 15.962C7.878 15.885 8 15.702 8 15.5V15H12.5C12.776 15 13 14.776 13 14.5C13 14.224 12.776 14 12.5 14H8V13.5C8 13.224 7.776 13 7.5 13H5.5C5.224 13 5 13.224 5 13.5V14C4.448 14 4 13.552 4 13V12H12.5ZM4 3C4 2.448 4.448 2 5 2H11C11.552 2 12 2.448 12 3V11H4V3Z",
   )
 }
 
 ///|
-fn icon_git_branch() -> @html.Html {
-  git_graph_codicon(
-    "M14 5.5C14 4.121 12.879 3 11.5 3C10.121 3 9 4.121 9 5.5C9 6.682 9.826 7.669 10.93 7.928C10.744 8.546 10.177 9 9.5 9H6.5C5.935 9 5.419 9.195 5 9.512V4.949C6.14 4.717 7 3.707 7 2.5C7 1.121 5.879 0 4.5 0C3.121 0 2 1.121 2 2.5C2 3.708 2.86 4.717 4 4.949V11.05C2.86 11.282 2 12.292 2 13.499C2 14.878 3.121 15.999 4.5 15.999C5.879 15.999 7 14.878 7 13.499C7 12.317 6.174 11.33 5.07 11.071C5.256 10.453 5.823 9.999 6.5 9.999H9.5C10.723 9.999 11.74 9.115 11.954 7.953C13.116 7.738 14 6.723 14 5.5ZM3 2.5C3 1.673 3.673 1 4.5 1C5.327 1 6 1.673 6 2.5C6 3.327 5.327 4 4.5 4C3.673 4 3 3.327 3 2.5ZM6 13.5C6 14.327 5.327 15 4.5 15C3.673 15 3 14.327 3 13.5C3 12.673 3.673 12 4.5 12C5.327 12 6 12.673 6 13.5ZM11.5 7C10.673 7 10 6.327 10 5.5C10 4.673 10.673 4 11.5 4C12.327 4 13 4.673 13 5.5C13 6.327 12.327 7 11.5 7Z",
-  )
-}
-
-///|
 fn icon_git_cloud() -> @html.Html {
-  git_graph_codicon(
+  @icons.codicon(
     "M8 4C6.34315 4 5 5.34315 5 7C5 7.27614 4.77614 7.5 4.5 7.5H4.25C3.00736 7.5 2 8.50736 2 9.75C2 10.9926 3.00736 12 4.25 12H11.75C12.9926 12 14 10.9926 14 9.75C14 8.50736 12.9926 7.5 11.75 7.5H11.5C11.2239 7.5 11 7.27614 11 7C11 5.34315 9.65685 4 8 4ZM4.03004 6.50733C4.27283 4.53062 5.95767 3 8 3C10.0423 3 11.7272 4.53063 11.97 6.50733C13.6623 6.62043 15 8.029 15 9.75C15 11.5449 13.5449 13 11.75 13H4.25C2.45507 13 1 11.5449 1 9.75C1 8.029 2.33769 6.62043 4.03004 6.50733Z",
   )
 }
 
 ///|
-fn icon_git_sync() -> @html.Html {
-  git_graph_codicon(
-    "M14 3.5V6.5C14 6.78 13.78 7 13.5 7H10.5C10.22 7 9.99999 6.78 9.99999 6.5C9.99999 6.22 10.22 6 10.5 6H12.58C11.78 4.17 10.01 3 7.99999 3C5.77999 3 3.79999 4.5 3.18999 6.64C3.12999 6.86 2.92999 7 2.70999 7C2.65999 7 2.61999 7 2.56999 6.98C2.29999 6.9 2.14999 6.63 2.22999 6.36C2.95999 3.79 5.32999 2 7.99999 2C10.05 2 11.91 3.02 13 4.69V3.5C13 3.22 13.22 3 13.5 3C13.78 3 14 3.22 14 3.5ZM13.42 9.02C13.16 8.95 12.88 9.1 12.8 9.37C12.19 11.51 10.22 13.01 7.98999 13.01C5.97999 13.01 4.20999 11.84 3.40999 10.01H5.48999C5.76999 10.01 5.98999 9.79 5.98999 9.51C5.98999 9.23 5.76999 9.01 5.48999 9.01H2.48999C2.20999 9.01 1.98999 9.23 1.98999 9.51V12.51C1.98999 12.79 2.20999 13.01 2.48999 13.01C2.76999 13.01 2.98999 12.79 2.98999 12.51V11.32C4.07999 12.98 5.93999 14.01 7.98999 14.01C10.66 14.01 13.03 12.22 13.76 9.65C13.84 9.38 13.68 9.11 13.41 9.03L13.42 9.02Z",
-  )
-}
-
-///|
 fn icon_git_chevron_right() -> @html.Html {
-  git_graph_codicon(
+  @icons.codicon(
     "M6.14601 3.14579C5.95101 3.34079 5.95101 3.65779 6.14601 3.85279L10.292 7.99879L6.14601 12.1448C5.95101 12.3398 5.95101 12.6568 6.14601 12.8518C6.34101 13.0468 6.65801 13.0468 6.85301 12.8518L11.353 8.35179C11.548 8.15679 11.548 7.83979 11.353 7.64478L6.85301 3.14479C6.65801 2.94979 6.34101 2.95079 6.14601 3.14579Z",
   )
 }
 
 ///|
 fn icon_git_list_tree() -> @html.Html {
-  git_graph_codicon(
+  @icons.codicon(
     "M2 3.5C2 3.22386 2.22386 3 2.5 3H13.5C13.7761 3 14 3.22386 14 3.5C14 3.77614 13.7761 4 13.5 4H6V6H13.5C13.7761 6 14 6.22386 14 6.5C14 6.77614 13.7761 7 13.5 7H6V9H13.5C13.7761 9 14 9.22386 14 9.5C14 9.77614 13.7761 10 13.5 10H6V12H13.5C13.7761 12 14 12.2239 14 12.5C14 12.7761 13.7761 13 13.5 13H5.5C5.22386 13 5 12.7761 5 12.5V4H2.5C2.22386 4 2 3.77614 2 3.5Z",
   )
 }
@@ -112,22 +47,20 @@ const ExplorerPanelId = "explorer-inventory"
 const BreadcrumbPickerId = "breadcrumb-directory-picker"
 
 ///|
-fn breadcrumb_entry_id(index : Int) -> String {
+fn breadcrumb_entry_id(index : Int32) -> String {
   "breadcrumb-entry-\{index}"
 }
 
 ///|
-fn focus_breadcrumb_entry_after_render(index : Int) -> @cmd.Cmd {
+fn focus_breadcrumb_entry_after_render(index : Int32) -> @cmd.Cmd {
   @cmd.custom_cmd(
     _ => {
       if @dom.document()
         .get_element_by_id(breadcrumb_entry_id(index))
         .to_option()
-        is Some(row) {
-        let _ : @js.Value = @js.Value::cast_from(row).apply_with_string(
-          "focus",
-          ([] : Array[@js.Value]),
-        )
+        is Some(row) &&
+        row.to_html_element() is Some(element) {
+        element.focus()
       }
     },
     kind=@cmd.after_render,
@@ -138,11 +71,9 @@ fn focus_breadcrumb_entry_after_render(index : Int) -> @cmd.Cmd {
 fn focus_explorer_tab_after_render(id : String) -> @cmd.Cmd {
   @cmd.custom_cmd(
     _ => {
-      if @dom.document().get_element_by_id(id).to_option() is Some(tab) {
-        let _ : @js.Value = @js.Value::cast_from(tab).apply_with_string(
-          "focus",
-          ([] : Array[@js.Value]),
-        )
+      if @dom.document().get_element_by_id(id).to_option() is Some(tab) &&
+        tab.to_html_element() is Some(element) {
+        element.focus()
       }
     },
     kind=@cmd.after_render,
@@ -225,26 +156,8 @@ fn explorer_tab(
 }
 
 ///|
-fn changed_file_row_id(index : Int) -> String {
+fn changed_file_row_id(index : Int32) -> String {
   "changed-file-row-\{index}"
-}
-
-///|
-fn focus_changed_file_after_render(index : Int) -> @cmd.Cmd {
-  @cmd.custom_cmd(
-    _ => {
-      if @dom.document()
-        .get_element_by_id(changed_file_row_id(index))
-        .to_option()
-        is Some(row) {
-        let _ : @js.Value = @js.Value::cast_from(row).apply_with_string(
-          "focus",
-          ([] : Array[@js.Value]),
-        )
-      }
-    },
-    kind=@cmd.after_render,
-  )
 }
 
 ///|
@@ -266,11 +179,21 @@ fn icon(image : () -> @html.Html) -> @html.Html {
 /// tree must show regardless of the toggle's state — the panel is otherwise
 /// a dead pane.
 pub fn editor_classes(state : State, ctx : Ctx) -> String {
-  let tree_visible = state.tree_open ||
-    (ctx.active_file is None && ctx.active_history_diff is None)
+  let picking = ctx.panel_open &&
+    ctx.active_file is None &&
+    ctx.active_history_diff is None
   let mut classes = "editor"
-  if tree_visible {
+  if active_office_surface(state, ctx) is Some(_) {
+    classes += " office-reading"
+  }
+  if state.tree_open || picking {
     classes += " tree-open"
+  }
+  if state.tree_open {
+    classes += " tree-manual-open"
+  }
+  if picking {
+    classes += " tree-picker"
   }
   if ctx.tree_layout is RightSidebar {
     classes += " tree-right"
@@ -287,7 +210,9 @@ pub fn editor_classes(state : State, ctx : Ctx) -> String {
 /// stable.
 pub fn resize_handle_view() -> @html.Html {
   @html.div(
-    attrs=@html.Attrs::build().id(ResizeHandleId).class("editor-resize-handle"),
+    attrs=@html.Attrs::build()
+      .id(ResizeHandleId)
+      .class("resize-handle editor-resize-handle"),
     ([] : Array[@html.Html]),
   )
 }
@@ -298,17 +223,19 @@ pub fn resize_handle_view() -> @html.Html {
 /// always rooted at the workspace root) as a toggleable pane on
 /// the viewer's right. Always rendered so the viewer's host element
 /// (`viewer-host`, `markdown-viewer-host`, `mbti-diagram-host`,
-/// `package-diagram-host`, `diff-editor-host`, and `semantic-review-host`) stay put
+/// `package-diagram-host`, `diff-editor-host`, `semantic-review-host`, and the
+/// Office surface) stay put
 /// across renders and screen
 /// switches; CSS hides the inactive surface and the tree pane when toggled off,
 /// and collapses the whole panel to zero width when it is closed. The children's
 /// order is structural — rabbita diffs by index, so every part renders
 /// unconditionally.
 pub fn body_view(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
-  semantic_review? : @html.Html = @html.nothing,
+  semantic_review~ : @html.Html = @html.nothing,
 ) -> @html.Html {
   // The stable elements the code Viewer, MarkdownViewer, and switchable Line
   // DiffEditor attach their imperative DOM into. Semantic review owns keyed
@@ -331,33 +258,56 @@ pub fn body_view(
       None => false
     }
   }
+  let office_document = active_office_surface(state, ctx)
+  let image = if !use_diff_surface {
+    ctx.active_file.bind(path => {
+      match state.docs.get(path) {
+        Some({ name, state: TabImage(url~, ..), .. }) => Some((name, url))
+        _ => None
+      }
+    })
+  } else {
+    None
+  }
+  let use_image_surface = image is Some(_)
+  let use_office_surface = !use_diff_surface && office_document is Some(_)
   let use_markdown_surface = !use_diff_surface &&
+    !use_image_surface &&
+    !use_office_surface &&
     (match ctx.active_file {
       Some(path) =>
         uses_markdown_presentation(
-          state.docs.get(path).map(doc => doc.name).unwrap_or(path.0),
+          state.docs.get(path).map(doc => doc.name).unwrap_or(path.path),
         )
       None => false
     })
   let use_mbti_surface = !use_diff_surface &&
+    !use_image_surface &&
     !use_markdown_surface &&
+    !use_office_surface &&
     uses_mbti_diagram_surface(state, ctx)
   let use_package_surface = !use_diff_surface &&
+    !use_image_surface &&
     !use_markdown_surface &&
     !use_mbti_surface &&
+    !use_office_surface &&
     uses_package_diagram_surface(state, ctx)
   let use_semantic_surface = use_diff_surface &&
     state.review_diff_mode != ReviewDiffLine &&
     (match ctx.active_history_diff {
       Some(diff) => supports_moon_diff(diff.path.0)
       None =>
-        ctx.active_file.map(path => supports_moon_diff(path.0)).unwrap_or(false)
+        ctx.active_file
+        .map(path => supports_moon_diff(path.path))
+        .unwrap_or(false)
     })
   let viewer_host = @html.div(
     attrs=@html.Attrs::build()
       .id(ViewerHostId)
       .class(
         if use_diff_surface ||
+          use_image_surface ||
+          use_office_surface ||
           use_markdown_surface ||
           use_mbti_surface ||
           use_package_surface {
@@ -369,8 +319,47 @@ pub fn body_view(
       .data_set("theme", if ctx.dark_mode { "dark" } else { "light" }),
     ([] : Array[@html.Html]),
   )
+  let office_surface = @office_viewer.render_surface(
+    match office_document {
+      Some(config) => config
+      None => empty_office_surface_config(state)
+    },
+  )
+  let presentation = office_document is Some({ kind: Some(PowerPoint), .. })
+  let invert_pdf = office_document is Some({ kind: Some(Pdf), .. }) &&
+    state.pdf_invert_dark
+  let office_surface = @html.div(
+    class=if presentation {
+      "office-surface-layout office-presentation-layout"
+    } else if invert_pdf {
+      "office-surface-layout office-pdf-invert"
+    } else {
+      "office-surface-layout"
+    },
+    [
+      @html.nav(
+        class="office-slide-rail",
+        hidden=!presentation,
+        attrs=@html.Attrs::build().aria_label(ui(locale, OfficePages)),
+        [@office_viewer.render_page_thumbnails(OfficeSlideListId)],
+      ),
+      office_surface,
+      office_notes_drawer_view(locale~, dispatch, state, ctx),
+    ],
+  )
+  let image_surface = @html.div(
+    class=if use_image_surface {
+      "viewer-host file-image-preview"
+    } else {
+      "viewer-host file-image-preview moonbit-viewer-surface-hidden"
+    },
+    match image {
+      Some((name, url)) => [@html.img(src=url, alt=name)]
+      None => []
+    },
+  )
   let markdown_viewer_host = @html.div(
-    attrs=@html.Attrs::build()
+    attrs=@action_menu.content_attrs("file-markdown")
       .id(MarkdownViewerHostId)
       .class(
         if use_markdown_surface {
@@ -437,22 +426,79 @@ pub fn body_view(
           return @cmd.none
         }
         sync_semantic_review_scroll_left(element.get_scroll_left())
+        track_semantic_review_scroll(element)
         @cmd.none
       }),
     semantic_review,
   )
   @html.div(class="editor-body", [
-    @html.div(class="viewer-stack", [
-      viewer_host,
-      markdown_viewer_host,
-      mbti_diagram_host,
-      package_diagram_host,
-      diff_editor_host,
-      semantic_review_host,
-      viewer_notice(state, ctx),
-    ]),
-    tree_pane(dispatch, state, ctx),
+    @html.div(
+      class="viewer-stack",
+      attrs=@action_menu.content_attrs("file-preview")
+        .on_keydown(event => {
+          if event
+            .to_keyboard_event()
+            .map(key => key.key() == "Escape")
+            .unwrap_or(false) &&
+            state.pending_excel_selection(ctx) is Some(preview) {
+            // Clearing the selection spends this Escape; it closes no layer.
+            event.prevent_default()
+            dispatch(ExcelSelectionCleared(preview))
+          } else {
+            @cmd.none
+          }
+        })
+        .on_click(event => {
+          if event
+            .target()
+            .to_element()
+            .bind(element => element.closest("[data-excel-sheet-tab]"))
+            is Some(_) &&
+            state.pending_excel_selection(ctx) is Some(preview) {
+            dispatch(ExcelSelectionCleared(preview))
+          } else {
+            @cmd.none
+          }
+        }),
+      [
+        office_pages_view(locale~, dispatch, state, ctx),
+        viewer_host,
+        office_surface,
+        image_surface,
+        pdf_password_dialog(locale~, dispatch, state, ctx),
+        markdown_viewer_host,
+        mbti_diagram_host,
+        package_diagram_host,
+        diff_editor_host,
+        semantic_review_host,
+        viewer_notice(locale~, dispatch, state, ctx),
+        github_review_line_layer(locale~, dispatch, state, ctx),
+        office_selection_preview_view(state, ctx),
+        pdf_capture_feedback_view(state, ctx),
+      ],
+    ),
+    tree_pane(locale~, dispatch, state, ctx),
   ])
+}
+
+///|
+/// An Office tab owns the same stable surface as the standalone viewer. Keep
+/// history, diffs, Markdown, and code tabs on their existing surfaces; an
+/// Office document is selected after its package renders into `TabOffice`;
+/// `TabPdf` owns the asynchronous PDF surface and its loading/error notice.
+fn active_office_surface(
+  state : State,
+  ctx : Ctx,
+) -> @office_viewer.SurfaceConfig? {
+  guard ctx.active_history_diff is None && ctx.active_file is Some(path) else {
+    return None
+  }
+  match state.docs.get(path) {
+    Some({ state: TabOffice(document~, ..), .. }) =>
+      Some(office_surface_config(state, path, document))
+    Some({ state: TabPdf(..), .. }) => Some(pdf_surface_config(state, path))
+    _ => None
+  }
 }
 
 ///|
@@ -460,9 +506,14 @@ pub fn body_view(
 /// show — a deleted, unavailable, binary, or oversized file. Plain panel
 /// chrome laid over the (cleared) viewer, so a notice never renders as a
 /// highlighted source document. Always in the DOM; blank and hidden otherwise.
-fn viewer_notice(state : State, ctx : Ctx) -> @html.Html {
+fn viewer_notice(
+  locale~ : @i18n.Locale = English,
+  dispatch : @cmd.Emit[Msg],
+  state : State,
+  ctx : Ctx,
+) -> @html.Html {
   if ctx.active_history_diff is Some(diff) {
-    let text = history_diff_notice(state, diff)
+    let text = history_diff_notice(locale~, state, diff)
     return @html.div(
       class=if text.is_empty() {
         "viewer-notice hidden"
@@ -481,42 +532,79 @@ fn viewer_notice(state : State, ctx : Ctx) -> @html.Html {
     Some(path) =>
       match state.docs.get(path) {
         Some(doc) if state.shows_delayed_diff_loading(doc) =>
-          "Loading diff for \{doc.name}…"
+          dynamic_text(locale, DLoadingDiff(doc.name.to_string()))
+        Some(doc) if doc.diff_is_pending() => ""
         Some(doc) =>
           match doc.state {
             TabDeleted =>
               match doc.review {
                 Some({ baseline: ReviewLoading, .. }) =>
-                  "Loading the review baseline for \{doc.name}…"
+                  dynamic_text(locale, DLoadingBaseline(doc.name.to_string()))
                 Some({ baseline: ReviewContent(_), .. }) => ""
                 Some({ baseline: ReviewMissing, .. }) =>
-                  "\{doc.name} was deleted and has no review baseline to preview."
+                  dynamic_text(
+                    locale,
+                    DDeletedWithoutBaseline(doc.name.to_string()),
+                  )
                 Some({ baseline: ReviewBinary, .. }) =>
-                  "The review baseline for \{doc.name} is binary and cannot be previewed."
+                  dynamic_text(locale, DBinaryBaseline(doc.name.to_string()))
                 Some({ baseline: ReviewOversized, .. }) =>
-                  "The review baseline for \{doc.name} is too large to preview."
+                  dynamic_text(locale, DLargeBaseline(doc.name.to_string()))
                 Some({ baseline: ReviewFailed(message), .. }) =>
-                  "Could not load the review baseline for \{doc.name}: \{message}."
-                None => "\{doc.name} was deleted on disk."
+                  dynamic_text(
+                    locale,
+                    DBaselineFailed(doc.name.to_string(), message.to_string()),
+                  )
+                None =>
+                  dynamic_text(locale, DDeletedOnDisk(doc.name.to_string()))
               }
-            TabBinary => "\{doc.name} is a binary file and cannot be previewed."
-            TabOversized => "\{doc.name} is too large to preview."
+            TabBinary => dynamic_text(locale, DBinaryFile(doc.name.to_string()))
+            TabOversized =>
+              dynamic_text(locale, DLargeFile(doc.name.to_string()))
             TabReadFailed(message) =>
               if doc.review is Some({ baseline: ReviewContent(_), .. }) {
                 ""
               } else {
-                "Could not read \{doc.name}: \{message}."
+                dynamic_text(
+                  locale,
+                  DReadFailed(doc.name.to_string(), message.text(locale)),
+                )
               }
             TabUnavailable(message) => message
-            TabLoading | TabLoaded(..) => ""
+            TabPdf(document~, ..) =>
+              match document.status {
+                PdfLoading => ui(locale, PdfLoading)
+                PdfFailed(message) => message
+                PdfReady | PdfPasswordRequired(_) => ""
+              }
+            TabLoading => ui(locale, LoadingFile)
+            TabLoaded(..) | TabOffice(..) | TabImage(..) => ""
           }
         None => ""
       }
     None => ""
   }
+  let content = [@html.span(text)]
+  let preview = state.large_preview_file(ctx)
+  if preview is Some((path, _)) {
+    content.push(
+      @html.button(
+        type_="button",
+        class="button secondary small",
+        on_click=dispatch(
+          PreviewLargeFile(owner=ctx.owner, epoch=state.request_epoch, path~),
+        ),
+        ui(locale, PreviewAnyway),
+      ),
+    )
+  }
   @html.div(
     class=if !text.is_empty() {
-      "viewer-notice"
+      if preview is Some(_) {
+        "viewer-notice has-action"
+      } else {
+        "viewer-notice"
+      }
     } else if diff_pending {
       // Preserve the last complete diff for a fast replacement without
       // letting clicks or selection reach that now-stale comparison. If the
@@ -525,26 +613,35 @@ fn viewer_notice(state : State, ctx : Ctx) -> @html.Html {
     } else {
       "viewer-notice hidden"
     },
-    text,
+    content,
   )
 }
 
 ///|
-fn history_diff_notice(state : State, diff : @dock.GitHistoryDiff) -> String {
+fn history_diff_notice(
+  locale~ : @i18n.Locale = English,
+  state : State,
+  diff : @dock.GitHistoryDiff,
+) -> String {
   guard state.history_docs.get(history_diff_key(diff)) is Some(doc) else {
-    return "Loading historical diff for \{basename(diff.path)}…"
+    return dynamic_text(
+      locale,
+      DLoadingHistoryDiff(basename(diff.path).to_string()),
+    )
   }
   match (doc.original, doc.modified) {
     (HistoryBlobLoading, _) | (_, HistoryBlobLoading) =>
-      "Loading historical diff for \{basename(diff.path)}…"
+      dynamic_text(locale, DLoadingHistoryDiff(basename(diff.path).to_string()))
     (HistoryBlobError(message), _) | (_, HistoryBlobError(message)) =>
-      "Could not load historical diff for \{basename(diff.path)}: \{message}."
+      dynamic_text(
+        locale,
+        DHistoryDiffFailed(basename(diff.path).to_string(), message.to_string()),
+      )
     (HistoryBlobBinary, _) | (_, HistoryBlobBinary) =>
-      "\{basename(diff.path)} is binary at this revision and cannot be previewed."
+      dynamic_text(locale, DBinaryHistoryFile(basename(diff.path).to_string()))
     (HistoryBlobOversized, _) | (_, HistoryBlobOversized) =>
-      "\{basename(diff.path)} is too large at this revision to preview."
-    (HistoryBlobMissing, HistoryBlobMissing) =>
-      "No file content exists on either side of this commit."
+      dynamic_text(locale, DLargeHistoryFile(basename(diff.path).to_string()))
+    (HistoryBlobMissing, HistoryBlobMissing) => ui(locale, NoCommitContent)
     _ => ""
   }
 }
@@ -553,95 +650,139 @@ fn history_diff_notice(state : State, diff : @dock.GitHistoryDiff) -> String {
 /// The toggleable file-tree panel, docked flat under the viewer like an Emacs
 /// bottom window. Request-local listing failures remain beside the inventory;
 /// watcher failures use the root app's transient toast rail instead.
-fn tree_pane(dispatch : @cmd.Emit[Msg], state : State, ctx : Ctx) -> @html.Html {
+fn tree_pane(
+  locale~ : @i18n.Locale = English,
+  dispatch : @cmd.Emit[Msg],
+  state : State,
+  ctx : Ctx,
+) -> @html.Html {
   let visible_error = if state.explorer_mode is ExplorerSearch {
     None
   } else {
-    state.error
-  }
-  let inventory = if ctx.placement is None {
-    [@html.div(class="file-panel-empty", "Waiting for workspace placement…")]
-  } else if ctx.placement is Some(@interop.MissingWorktree(..)) {
-    [@html.div(class="file-panel-empty", "Worktree checkout is missing.")]
-  } else if ctx.owner.session.is_empty() {
-    [@html.div(class="file-panel-empty", "No conversation selected.")]
-  } else {
-    match state.explorer_mode {
-      ExplorerFiles => file_inventory(dispatch, state, ctx)
-      ExplorerChanges => [review_git_layout(dispatch, state, ctx)]
-      ExplorerSearch =>
-        [
-          state.search.explorer_view(
-            ctx.search_input(),
-            dispatch.map(msg => Search(msg)),
-            (path, range) => dispatch(SearchMatchSelected(path~, range~)),
-          ),
-        ]
+    let errors = []
+    if state.error is Some(message) {
+      errors.push(message.text(locale))
+    }
+    for _, message in state.directory_errors {
+      errors.push(message.text(locale))
+    }
+    errors.sort()
+    if errors.is_empty() {
+      None
+    } else {
+      Some(errors.join("\n"))
     }
   }
-  @html.div(class="file-tree-pane", [
-    // The grab strip on the panel's top seam for drag-to-resize; wired
-    // imperatively like the editor's left-edge handle (see tree_resize.mbt).
-    @html.div(
-      attrs=@html.Attrs::build()
-        .id(TreeResizeHandleId)
-        .class("tree-resize-handle"),
-      ([] : Array[@html.Html]),
-    ),
-    @html.div(
-      class="explorer-tabs",
-      attrs=@html.Attrs::build().role("tablist").aria_label("Explorer views"),
-      [
-        explorer_tab(
-          dispatch,
-          state.explorer_mode,
-          ExplorerFiles,
-          "Workspace files",
-          [@html.span("Files")],
-        ),
-        explorer_tab(
-          dispatch,
-          state.explorer_mode,
-          ExplorerChanges,
-          "Changed files (click again to refresh)",
-          [@html.span("Changes"), change_count(state.changes)],
-        ),
-        explorer_tab(
-          dispatch,
-          state.explorer_mode,
-          ExplorerSearch,
-          "Search across the workspace",
-          [@html.span("Search")],
-        ),
-      ],
-    ),
-    @html.div(
-      class=if state.explorer_mode is ExplorerSearch {
-        "file-tree search-inventory"
-      } else if state.explorer_mode is ExplorerChanges {
-        "file-tree review-git-tree"
-      } else {
-        "file-tree"
-      },
-      attrs=@html.Attrs::build()
-        .id(ExplorerPanelId)
-        .role("tabpanel")
-        .aria_labelledby(explorer_tab_id(state.explorer_mode)),
-      inventory,
-    ),
-    // Rendered even while empty so the row's slot in the pane is stable.
-    @html.div(
-      class=if visible_error is Some(_) {
-        "file-panel-error"
-      } else {
-        "file-panel-error empty"
-      },
-      match visible_error {
-        Some(message) => message
-        None => ""
-      },
-    ),
-  ])
+  let inventory = if !ctx.checkout_ready() && ctx.placement is None {
+    [@html.div(class="file-panel-empty", ui(locale, WaitingPlacement))]
+  } else if ctx.placement is Some(@interop.MissingWorktree(..)) {
+    [@html.div(class="file-panel-empty", ui(locale, MissingCheckout))]
+  } else if ctx.owner.session().is_empty() {
+    [@html.div(class="file-panel-empty", ui(locale, NoConversation))]
+  } else {
+    match state.explorer_mode {
+      ExplorerFiles => file_inventory(locale~, dispatch, state, ctx)
+      ExplorerChanges => [review_git_layout(locale~, dispatch, state, ctx)]
+      ExplorerSearch =>
+        match ctx.search_input() {
+          Some(input) =>
+            [
+              state.search.explorer_view(
+                locale~,
+                input,
+                dispatch.map(msg => Search(msg)),
+                (path, range) => dispatch(SearchMatchSelected(path~, range~)),
+              ),
+            ]
+          None => []
+        }
+    }
+  }
+  @html.div(
+    class="file-tree-pane",
+    attrs=@action_menu.content_attrs("file-tree"),
+    [
+      // The grab strip on the panel's top seam for drag-to-resize; wired
+      // imperatively like the editor's left-edge handle (see tree_resize.mbt).
+      @html.div(
+        attrs=@html.Attrs::build()
+          .id(TreeResizeHandleId)
+          .class("resize-handle tree-resize-handle"),
+        ([] : Array[@html.Html]),
+      ),
+      @html.div(
+        class="explorer-tabs",
+        attrs=@html.Attrs::build()
+          .role("tablist")
+          .aria_label(ui(locale, ExplorerViews)),
+        [
+          explorer_tab(
+            dispatch,
+            state.explorer_mode,
+            ExplorerFiles,
+            ui(locale, WorkspaceFiles),
+            [
+              @icons.icon(@icons.icon_folder),
+              @html.span(class="visually-hidden", ui(locale, FilesLabel)),
+            ],
+          ),
+          if ctx.root() is Some(_) {
+            explorer_tab(
+              dispatch,
+              state.explorer_mode,
+              ExplorerChanges,
+              ui(locale, ChangedFilesHint),
+              // Keep the name and count in the accessibility tree, as before.
+              [
+                @icons.icon(@icons.icon_diff_multiple),
+                @html.span(class="visually-hidden", ui(locale, ChangesLabel)),
+                change_count(state.changes),
+              ],
+            )
+          } else {
+            @html.nothing
+          },
+          if ctx.search_input() is Some(_) {
+            explorer_tab(
+              dispatch,
+              state.explorer_mode,
+              ExplorerSearch,
+              ui(locale, SearchWorkspace),
+              [
+                @icons.icon(@icons.icon_search),
+                @html.span(class="visually-hidden", ui(locale, SearchLabel)),
+              ],
+            )
+          } else {
+            @html.nothing
+          },
+        ],
+      ),
+      @html.div(
+        class=if state.explorer_mode is ExplorerSearch {
+          "file-tree search-inventory"
+        } else if state.explorer_mode is ExplorerChanges {
+          "file-tree review-git-tree"
+        } else {
+          "file-tree workspace-file-list"
+        },
+        attrs=@html.Attrs::build()
+          .id(ExplorerPanelId)
+          .role("tabpanel")
+          .aria_labelledby(explorer_tab_id(state.explorer_mode)),
+        inventory,
+      ),
+      // Rendered even while empty so the row's slot in the pane is stable.
+      @html.div(
+        class=if visible_error is Some(_) {
+          "file-panel-error"
+        } else {
+          "file-panel-error empty"
+        },
+        visible_error.unwrap_or(""),
+      ),
+    ],
+  )
 }
 
 ///|
@@ -654,7 +795,8 @@ fn change_count(changes : ChangeList) -> @html.Html {
 }
 
 ///|
-fn review_git_layout(
+fn review_git_sections(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
@@ -685,30 +827,33 @@ fn review_git_layout(
               .aria_expanded((!state.changes_collapsed).to_string())
               .aria_controls("review-changes-body"),
             [
-              @html.span(class="review-section-chevron", "›"),
-              @html.span(class="review-section-title", "Changes"),
+              @html.span(
+                class="review-section-chevron",
+                icon_git_chevron_right(),
+              ),
+              @html.span(class="review-section-title", ui(locale, ChangesLabel)),
               change_count(state.changes),
             ],
           ),
           @html.div(
             class="review-section-body",
             attrs=@html.Attrs::build().id("review-changes-body"),
-            change_inventory(dispatch, state, ctx),
+            change_inventory_rows(locale~, dispatch, state, ctx),
           ),
         ],
       ),
       @html.div(
         class=if split_hidden {
-          "review-split-handle hidden"
+          "resize-handle review-split-handle hidden"
         } else {
-          "review-split-handle"
+          "resize-handle review-split-handle"
         },
-        title="Resize Changes and Git Graph",
+        title=ui(locale, ResizeGraph),
         attrs=@html.Attrs::build()
           .id(GitGraphResizeHandleId)
           .role("separator")
           .tabindex(0)
-          .aria_label("Resize Changes and Git Graph")
+          .aria_label(ui(locale, ResizeGraph))
           .aria_orientation("horizontal")
           .on_keydown(event => {
             match event.key() {
@@ -744,14 +889,14 @@ fn review_git_layout(
                 @html.span(class="git-graph-chevron", icon_git_chevron_right()),
                 @html.span(
                   class="review-section-title git-graph-title",
-                  "Graph",
+                  ui(locale, GraphLabel),
                 ),
               ],
             ),
             @html.div(class="git-graph-toolbar", [
               @html.span(
                 class="git-graph-context git-graph-repository",
-                title=git_graph_repository_label(ctx),
+                title=git_graph_repository_label(locale~, ctx),
                 [
                   @html.span(
                     class="git-graph-context-icon",
@@ -759,27 +904,30 @@ fn review_git_layout(
                   ),
                   @html.span(
                     class="git-graph-context-label",
-                    git_graph_repository_label(ctx),
+                    git_graph_repository_label(locale~, ctx),
                   ),
                 ],
               ),
               @html.span(
                 class="git-graph-context git-graph-branch",
-                title=git_graph_branch_label(state),
+                title=git_graph_branch_label(locale~, state),
                 [
-                  @html.span(class="git-graph-context-icon", icon_git_branch()),
+                  @html.span(
+                    class="git-graph-context-icon",
+                    @icons.icon_git_branch(),
+                  ),
                   @html.span(
                     class="git-graph-context-label",
-                    git_graph_branch_label(state),
+                    git_graph_branch_label(locale~, state),
                   ),
                 ],
               ),
               @html.button(
                 class="git-graph-refresh",
-                title="Refresh Git Graph",
+                title=ui(locale, RefreshGraph),
                 on_click=dispatch(GitHistoryRefreshRequested),
-                attrs=@html.Attrs::build().aria_label("Refresh Git Graph"),
-                @html.span(class="git-graph-refresh-icon", icon_git_sync()),
+                attrs=@html.Attrs::build().aria_label(ui(locale, RefreshGraph)),
+                @html.span(class="git-graph-refresh-icon", @icons.icon_sync()),
               ),
             ]),
           ]),
@@ -797,7 +945,7 @@ fn review_git_layout(
                 }
                 dispatch(GitHistoryLoadMoreRequested)
               }),
-            git_graph_inventory(dispatch, state, ctx),
+            git_graph_inventory(locale~, dispatch, state, ctx),
           ),
         ],
       ),
@@ -806,39 +954,43 @@ fn review_git_layout(
 }
 
 ///|
-fn git_graph_repository_label(ctx : Ctx) -> String {
+fn git_graph_repository_label(
+  locale~ : @i18n.Locale = English,
+  ctx : Ctx,
+) -> String {
   ctx
   .workspace()
   .map(resource => @resource.label(resource))
-  .unwrap_or("Repository")
+  .unwrap_or(ui(locale, RepositoryLabel))
 }
 
 ///|
-fn git_graph_branch_label(state : State) -> String {
+fn git_graph_branch_label(
+  locale~ : @i18n.Locale = English,
+  state : State,
+) -> String {
   match state.git_graph {
     GitGraphReady(snapshot~, ..) =>
       snapshot.branch.unwrap_or(
-        snapshot.head.map(short_commit).unwrap_or("No commits"),
+        snapshot.head.map(short_commit).unwrap_or(ui(locale, NoCommits)),
       )
     _ => ""
   }
 }
 
 ///|
-fn git_commit_row_id(index : Int) -> String {
+fn git_commit_row_id(index : Int32) -> String {
   "git-commit-row-\{index}"
 }
 
 ///|
-fn focus_git_commit_after_render(index : Int) -> @cmd.Cmd {
+fn focus_git_commit_after_render(index : Int32) -> @cmd.Cmd {
   @cmd.custom_cmd(
     _ => {
       if @dom.document().get_element_by_id(git_commit_row_id(index)).to_option()
-        is Some(row) {
-        let _ : @js.Value = @js.Value::cast_from(row).apply_with_string(
-          "focus",
-          ([] : Array[@js.Value]),
-        )
+        is Some(row) &&
+        row.to_html_element() is Some(element) {
+        element.focus()
       }
     },
     kind=@cmd.after_render,
@@ -847,31 +999,27 @@ fn focus_git_commit_after_render(index : Int) -> @cmd.Cmd {
 
 ///|
 fn git_graph_inventory(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
 ) -> Array[@html.Html] {
   match state.git_graph {
     GitGraphIdle | GitGraphLoading =>
-      [@html.div(class="file-panel-empty", "Loading Git history…")]
+      [@html.div(class="file-panel-empty", ui(locale, LoadingHistory))]
     GitGraphFailed(message) =>
       [
         @html.div(class="git-graph-message", [
-          @html.span("Could not load Git history: \{message}."),
+          @html.span(dynamic_text(locale, DHistoryFailed(message.to_string()))),
           @html.button(
             class="git-graph-retry",
             on_click=dispatch(GitHistoryRefreshRequested),
-            "Retry",
+            ui(locale, RetryLabel),
           ),
         ]),
       ]
     GitGraphReady(repository=false, ..) =>
-      [
-        @html.div(
-          class="file-panel-empty",
-          "Git is unavailable or this workspace is not a Git repository.",
-        ),
-      ]
+      [@html.div(class="file-panel-empty", ui(locale, GitUnavailable))]
     GitGraphReady(
       snapshot~,
       commits~,
@@ -881,15 +1029,14 @@ fn git_graph_inventory(
       ..
     ) => {
       if commits.is_empty() {
-        return [
-          @html.div(class="file-panel-empty", "This branch has no commits."),
-        ]
+        return [@html.div(class="file-panel-empty", ui(locale, EmptyBranch))]
       }
       let layouts = graph_rows(commits, snapshot)
       let children : Array[@html.Html] = []
       for index, commit in commits {
         children.push(
           git_commit_row(
+            locale~,
             dispatch,
             state,
             ctx,
@@ -904,7 +1051,7 @@ fn git_graph_inventory(
         children.push(
           @html.div(
             class="git-graph-load-error",
-            "Could not load more: \{message}",
+            dynamic_text(locale, DLoadMoreFailed(message.to_string())),
           ),
         )
       }
@@ -920,9 +1067,9 @@ fn git_graph_inventory(
               @html.span(
                 class="git-graph-load-more-label",
                 if loading_more {
-                  "Loading…"
+                  ui(locale, LoadingLabel)
                 } else {
-                  "Load more"
+                  ui(locale, LoadMore)
                 },
               ),
             ],
@@ -934,7 +1081,7 @@ fn git_graph_inventory(
           class="git-graph-list",
           attrs=@html.Attrs::build()
             .role("tree")
-            .aria_label("Git commit history"),
+            .aria_label(ui(locale, CommitHistory)),
           children,
         ),
       ]
@@ -943,17 +1090,17 @@ fn git_graph_inventory(
 }
 
 ///|
-fn graph_color_class(color : Int) -> String {
+fn graph_color_class(color : Int32) -> String {
   "git-graph-color-\{color}"
 }
 
 ///|
-fn graph_lane_x(lane : Int) -> Int {
+fn graph_lane_x(lane : Int32) -> Int32 {
   11 * (lane + 1)
 }
 
 ///|
-fn graph_row_index(row : GraphRow, id : String) -> Int {
+fn graph_row_index(row : GraphRow, id : String) -> Int32 {
   match find_graph_lane(row.input_swimlanes, id) {
     Some(index) => index
     None => row.input_swimlanes.length()
@@ -961,16 +1108,14 @@ fn graph_row_index(row : GraphRow, id : String) -> Int {
 }
 
 ///|
-fn graph_row_width(row : GraphRow) -> Int {
+fn graph_row_width(row : GraphRow) -> Int32 {
   11 *
   (row.input_swimlanes.length().max(row.output_swimlanes.length()).max(1) + 1)
 }
 
 ///|
-fn find_last_graph_lane(lanes : Array[GraphLane], id : String) -> Int? {
-  let mut index = lanes.length()
-  while index > 0 {
-    index -= 1
+fn find_last_graph_lane(lanes : Array[GraphLane], id : String) -> Int32? {
+  for index in lanes.length()>..0 {
     if lanes[index].id == id {
       return Some(index)
     }
@@ -979,7 +1124,7 @@ fn find_last_graph_lane(lanes : Array[GraphLane], id : String) -> Int? {
 }
 
 ///|
-fn graph_circle_color(row : GraphRow, circle_index : Int) -> Int {
+fn graph_circle_color(row : GraphRow, circle_index : Int32) -> Int32 {
   if circle_index < row.output_swimlanes.length() {
     row.output_swimlanes[circle_index].color
   } else if circle_index < row.input_swimlanes.length() {
@@ -992,30 +1137,34 @@ fn graph_circle_color(row : GraphRow, circle_index : Int) -> Int {
 ///|
 fn git_graph_placeholder(
   columns : Array[GraphLane],
-  highlight_index : Int?,
+  highlight_index : Int32?,
 ) -> @html.Html {
   let graph_width = 11 * (columns.length() + 1)
-  let paths : Array[@svg.Svg] = []
-  for lane, column in columns {
-    let x = graph_lane_x(lane)
-    let highlight_class = if highlight_index == Some(lane) {
-      " git-graph-edge-highlight"
-    } else {
-      ""
-    }
-    let path_class = "git-graph-edge " +
-      graph_color_class(column.color) +
-      highlight_class
-    paths.push(
+  let paths : Array[@svg.Svg] = [
+    for lane, column in columns => {
+      let x = graph_lane_x(lane)
+      let highlight_class = if highlight_index is Some(highlight) &&
+        highlight == lane {
+        " git-graph-edge-highlight"
+      } else {
+        ""
+      }
+      let path_class = "git-graph-edge \{graph_color_class(column.color)}\{highlight_class}"
       @svg.path(
         class=path_class,
         d="M\{x} 0 V22",
         attrs=@svg.Attrs::build()
-          .stroke_width(if highlight_index == Some(lane) { "3" } else { "1" })
+          .stroke_width(
+            if highlight_index is Some(highlight) && highlight == lane {
+              "3"
+            } else {
+              "1"
+            },
+          )
           .stroke_linecap("round"),
-      ),
-    )
-  }
+      )
+    }
+  ]
   @html.span(
     class="git-history-graph-placeholder",
     attrs=@html.Attrs::build().aria_hidden("true"),
@@ -1047,7 +1196,7 @@ fn git_graph_cell(
       if index != circle_index {
         children.push(
           @svg.path(
-            class="git-graph-edge " + graph_color_class(node.color),
+            class="git-graph-edge \{graph_color_class(node.color)}",
             d="M \{graph_lane_x(index)} 0 A 11 11 0 0 1 \{11 * index} 11 H \{circle_x}",
             attrs=@svg.Attrs::build().stroke_linecap("round"),
           ),
@@ -1066,7 +1215,7 @@ fn git_graph_cell(
       }
       children.push(
         @svg.path(
-          class="git-graph-edge " + graph_color_class(node.color),
+          class="git-graph-edge \{graph_color_class(node.color)}",
           d~,
           attrs=@svg.Attrs::build().stroke_linecap("round"),
         ),
@@ -1097,8 +1246,7 @@ fn git_graph_cell(
   if input_index is Some(index) {
     children.push(
       @svg.path(
-        class="git-graph-edge " +
-          graph_color_class(row.input_swimlanes[index].color),
+        class="git-graph-edge \{graph_color_class(row.input_swimlanes[index].color)}",
         d="M \{circle_x} 0 V 11",
         attrs=@svg.Attrs::build().stroke_linecap("round"),
       ),
@@ -1107,7 +1255,7 @@ fn git_graph_cell(
   if !commit.parent_ids.is_empty() {
     children.push(
       @svg.path(
-        class="git-graph-edge " + graph_color_class(circle_color),
+        class="git-graph-edge \{graph_color_class(circle_color)}",
         d="M \{circle_x} 11 V 22",
         attrs=@svg.Attrs::build().stroke_linecap("round"),
       ),
@@ -1118,7 +1266,7 @@ fn git_graph_cell(
   if head {
     children.push(
       @svg.circle(
-        class="git-graph-node git-graph-node-head-outer " + node_color,
+        class="git-graph-node git-graph-node-head-outer \{node_color}",
         cx=circle_x,
         cy=11,
         r=7,
@@ -1126,7 +1274,7 @@ fn git_graph_cell(
     )
     children.push(
       @svg.circle(
-        class="git-graph-node git-graph-node-head-inner " + node_color,
+        class="git-graph-node git-graph-node-head-inner \{node_color}",
         cx=circle_x,
         cy=11,
         r=2,
@@ -1136,7 +1284,7 @@ fn git_graph_cell(
   } else if commit.parent_ids.length() > 1 {
     children.push(
       @svg.circle(
-        class="git-graph-node git-graph-node-merge-outer " + node_color,
+        class="git-graph-node git-graph-node-merge-outer \{node_color}",
         cx=circle_x,
         cy=11,
         r=6,
@@ -1144,7 +1292,7 @@ fn git_graph_cell(
     )
     children.push(
       @svg.circle(
-        class="git-graph-node git-graph-node-merge-inner " + node_color,
+        class="git-graph-node git-graph-node-merge-inner \{node_color}",
         cx=circle_x,
         cy=11,
         r=3,
@@ -1153,7 +1301,7 @@ fn git_graph_cell(
   } else {
     children.push(
       @svg.circle(
-        class="git-graph-node git-graph-node-commit " + node_color,
+        class="git-graph-node git-graph-node-commit \{node_color}",
         cx=circle_x,
         cy=11,
         r=5,
@@ -1196,7 +1344,7 @@ fn git_commit_refs(
         if ["upstream", "base"].contains(ref_.kind) {
           icon_git_cloud()
         } else {
-          icon_git_branch()
+          @icons.icon_git_branch()
         },
       ),
     ]
@@ -1205,7 +1353,7 @@ fn git_commit_refs(
     }
     refs.push(
       @html.span(
-        class="git-ref git-ref-" + ref_.kind,
+        class="git-ref git-ref-\{ref_.kind}",
         title="\{ref_.kind}: \{ref_.name}",
         contents,
       ),
@@ -1216,19 +1364,21 @@ fn git_commit_refs(
 
 ///|
 fn git_commit_row(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
   commit : @protocol.GitHistoryCommit,
   layout : GraphRow,
-  index : Int,
-  total : Int,
+  index : Int32,
+  total : Int32,
 ) -> @html.Html {
-  let expanded = state.git_graph_selected == Some(commit.id)
+  let expanded = state.git_graph_selected is Some(selected) &&
+    selected == commit.id
   let refs : Array[@html.Html] = []
   let mut head = false
   if state.git_graph is GitGraphReady(snapshot~, ..) {
-    head = snapshot.head == Some(commit.id)
+    head = snapshot.head is Some(selected) && selected == commit.id
     refs.push_iter(git_commit_refs(snapshot, commit.id).iter())
   }
   let mut row_class = "git-commit-row"
@@ -1295,7 +1445,9 @@ fn git_commit_row(
     ),
   ]
   if expanded {
-    children.push(git_commit_files(dispatch, state, ctx, commit, layout))
+    children.push(
+      git_commit_files(locale~, dispatch, state, ctx, commit, layout),
+    )
   }
   @html.div(class="git-commit-entry", children)
 }
@@ -1314,6 +1466,7 @@ fn historical_status_label(status : String) -> String {
 
 ///|
 fn git_commit_files(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
@@ -1327,7 +1480,7 @@ fn git_commit_files(
       [
         @html.div(class="git-commit-files-message", [
           git_graph_placeholder(columns, highlight_index),
-          @html.span("Loading changed files…"),
+          @html.span(ui(locale, LoadingChangedFiles)),
         ]),
       ]
     GitCommitFilesFailed(commit=id, message~) if id == commit.id =>
@@ -1335,11 +1488,11 @@ fn git_commit_files(
         @html.div(class="git-commit-files-message error", [
           git_graph_placeholder(columns, highlight_index),
           @html.span(class="git-commit-files-message-content", [
-            @html.span("Could not load this commit: \{message}."),
+            @html.span(dynamic_text(locale, DCommitFailed(message.to_string()))),
             @html.button(
               class="git-history-retry",
               on_click=dispatch(GitCommitChangesRetry(commit.id)),
-              "Retry",
+              ui(locale, RetryLabel),
             ),
           ]),
         ]),
@@ -1349,66 +1502,84 @@ fn git_commit_files(
         [
           @html.div(class="git-commit-files-message", [
             git_graph_placeholder(columns, highlight_index),
-            @html.span("No changes in this workspace."),
+            @html.span(ui(locale, NoWorkspaceChanges)),
           ]),
         ]
       } else {
-        files.map(file => {
-          let selectable = file.kind == "file" &&
-            !(["renamed", "copied"].contains(file.status) &&
-            file.original_path is None)
-          let diff : @dock.GitHistoryDiff = {
-            commit: commit.id,
-            parent,
-            path: @pathx.Relative(file.path),
-            original_path: file.original_path.map(path => @pathx.Relative(path)),
-            status: file.status,
-            kind: file.kind,
-          }
-          let selected = ctx.active_history_diff == Some(diff)
-          let contents : Array[@html.Html] = [
-            git_graph_placeholder(columns, highlight_index),
-            @html.span(class="git-history-file-path", file.path),
-            @html.span(
-              class="git-history-file-status status-" + file.status,
-              historical_status_label(file.status),
+        let visible = filtered_history_changes(state, files)
+        if visible.is_empty() {
+          [
+            @html.div(
+              class="git-commit-files-message",
+              ui(locale, NoFilterMatches),
             ),
           ]
-          if selectable {
-            @html.button(
-              class=if selected {
-                "git-history-file selected"
-              } else {
-                "git-history-file"
-              },
-              title="Open historical diff for \{file.path}",
-              on_click=dispatch(HistoricalFileSelected(diff)),
-              attrs=@html.Attrs::build()
-                .role("treeitem")
-                .aria_current(if selected { "page" } else { "false" }),
-              contents,
-            )
-          } else {
-            @html.div(
-              class="git-history-file unavailable",
-              title=if file.kind == "submodule" {
-                "Git submodule cannot be shown as a text diff"
-              } else if file.kind == "symlink" {
-                "Git symlink cannot be shown as a text diff"
-              } else {
-                "Original path is outside this workspace"
-              },
-              attrs=@html.Attrs::build().role("treeitem").aria_disabled("true"),
-              contents,
-            )
-          }
-        })
+        } else {
+          visible.map(file => {
+            let selectable = file.kind == "file" &&
+              !(["renamed", "copied"].contains(file.status) &&
+              file.original_path is None)
+            let diff : @dock.GitHistoryDiff = {
+              commit: commit.id,
+              parent,
+              path: @pathx.Relative(file.path),
+              original_path: file.original_path.map(path => {
+                @pathx.Relative(path)
+              }),
+              status: file.status,
+              kind: file.kind,
+            }
+            let selected = ctx.active_history_diff is Some(active_diff) &&
+              active_diff == diff
+            let contents : Array[@html.Html] = [
+              git_graph_placeholder(columns, highlight_index),
+              @html.span(class="git-history-file-path", file.path),
+              @html.span(
+                class="git-history-file-status status-\{file.status}",
+                historical_status_label(file.status),
+              ),
+            ]
+            if selectable {
+              @html.button(
+                class=if selected {
+                  "git-history-file selected"
+                } else {
+                  "git-history-file"
+                },
+                title=dynamic_text(
+                  locale,
+                  DOpenHistoryDiff(file.path.to_string()),
+                ),
+                on_click=dispatch(HistoricalFileSelected(diff)),
+                attrs=@html.Attrs::build()
+                  .role("treeitem")
+                  .aria_current(if selected { "page" } else { "false" }),
+                contents,
+              )
+            } else {
+              @html.div(
+                class="git-history-file unavailable",
+                title=if file.kind == "submodule" {
+                  ui(locale, SubmoduleDiff)
+                } else if file.kind == "symlink" {
+                  ui(locale, SymlinkDiff)
+                } else {
+                  ui(locale, PathOutsideWorkspace)
+                },
+                attrs=@html.Attrs::build()
+                  .role("treeitem")
+                  .aria_disabled("true"),
+                contents,
+              )
+            }
+          })
+        }
       }
     _ =>
       [
         @html.div(class="git-commit-files-message", [
           git_graph_placeholder(columns, highlight_index),
-          @html.span("Loading changed files…"),
+          @html.span(ui(locale, LoadingChangedFiles)),
         ]),
       ]
   }
@@ -1421,66 +1592,104 @@ fn git_commit_files(
 
 ///|
 fn file_inventory(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
 ) -> Array[@html.Html] {
   let entries = visible_entries(state)
-  if !state.children.contains("") {
-    [@html.div(class="file-panel-empty", "Loading…")]
+  let focus = tree_focus_target(state)
+  let children = if !state.children.contains("") {
+    [@html.div(class="file-panel-empty", ui(locale, LoadingLabel))]
   } else if entries.is_empty() {
-    // The workspace exists once the conversation runs; until then (or if the
-    // agent has written nothing) it is simply empty.
-    [@html.div(class="file-panel-empty", "This workspace is empty.")]
+    [@html.div(class="file-panel-empty", ui(locale, EmptyWorkspace))]
   } else {
-    entries.map(pair => tree_row(dispatch, state, ctx, pair.0, pair.1))
+    entries.map(pair => tree_row(dispatch, state, ctx, pair.0, pair.1, focus))
   }
+  [
+    @html.div(
+      attrs=@html.Attrs::build()
+        .id("workspace-file-tree")
+        .role("tree")
+        .aria_label(ui(locale, WorkspaceFiles))
+        .tabindex(if entries.is_empty() { 0 } else { -1 }),
+      children,
+    ),
+  ]
 }
 
 ///|
-fn change_inventory(
+fn change_inventory_rows(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
 ) -> Array[@html.Html] {
   match state.changes {
     ChangeListIdle | ChangeListLoading(_) =>
-      [@html.div(class="file-panel-empty", "Loading changes…")]
+      [@html.div(class="file-panel-empty", ui(locale, LoadingChanges))]
     ChangeListFailed(message) =>
       [
         @html.div(
           class="file-panel-empty",
-          "Could not load changed files: \{message}. Click Changes to retry.",
+          dynamic_text(locale, DChangesFailed(message.to_string())),
         ),
       ]
     ChangeListReady(repository=false, ..) =>
-      [
-        @html.div(
-          class="file-panel-empty",
-          "Git is unavailable or this workspace is not a Git repository.",
-        ),
-      ]
+      [@html.div(class="file-panel-empty", ui(locale, GitUnavailable))]
     ChangeListReady(files~, ..) =>
       if files.is_empty() {
-        [@html.div(class="file-panel-empty", "No changed files.")]
+        [@html.div(class="file-panel-empty", ui(locale, NoChangedFiles))]
       } else {
         let reviewable = files.filter(change => change.selectable())
-        let reviewed = reviewable
-          .filter(change => state.reviewed_changes.contains(change))
-          .length()
+        let reviewed = reviewable.count_if(change => {
+          state.is_change_reviewed(change)
+        })
         let rows = [
           @html.div(
             class="review-progress-summary",
             if reviewable.is_empty() {
-              "No reviewable text files"
+              ui(locale, NoReviewableFiles)
             } else {
-              "\{reviewed} of \{reviewable.length()} reviewable files reviewed"
+              dynamic_text(
+                locale,
+                DReviewedFiles(reviewed, reviewable.length()),
+              )
             },
           ),
         ]
-        for index, change in files {
-          rows.push(changed_file_row(dispatch, state, ctx, change, index))
+        let visible = filtered_changes(state)
+        if visible.is_empty() {
+          rows.push(
+            @html.div(class="file-panel-empty", ui(locale, NoFilterMatches)),
+          )
         }
+        let tree_rows = change_tree_rows(state)
+        let focus = change_tree_focus_target(state, tree_rows)
+        rows.push(
+          @html.div(
+            class="change-tree",
+            attrs=@html.Attrs::build()
+              .id("review-file-tree")
+              .role("tree")
+              .aria_label(ui(locale, ChangedFiles))
+              .tabindex(if tree_rows.is_empty() { 0 } else { -1 }),
+            [
+              for index, row in tree_rows => {
+                change_tree_row(
+                  locale~,
+                  dispatch,
+                  state,
+                  ctx,
+                  tree_rows,
+                  row,
+                  index,
+                  focus,
+                )
+              }
+            ],
+          ),
+        )
         rows
       }
   }
@@ -1505,125 +1714,222 @@ fn ChangedFile::kind_class(self : ChangedFile) -> String {
 }
 
 ///|
-fn changed_file_row(
+fn change_tree_row(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
-  change : ChangedFile,
-  index : Int,
+  rows : Array[ChangeTreeRow],
+  row : ChangeTreeRow,
+  index : Int32,
+  focus : ChangeTreeItem?,
 ) -> @html.Html {
-  let selected = change.is_selected(state, ctx)
-  let reviewed = state.reviewed_changes.contains(change)
-  let mut class = if selected { "change-row selected" } else { "change-row" }
-  if reviewed {
+  let item = row.node.item
+  let selected = item is ChangeFile(change) && change.is_selected(state, ctx)
+  let reviewable = row.node.changes.any(change => change.selectable())
+  let progress = change_tree_review_state(state, row.node.changes)
+  let mut class = match item {
+    ChangeDirectory(_) => "tree-row change-directory"
+    ChangeFile(change) => "tree-row change-row \{change.kind_class()}"
+  }
+  if selected {
+    class += " selected"
+  }
+  if progress is ReviewComplete {
     class += " reviewed"
   }
-  if !change.selectable() {
+  if !reviewable {
     class += " disabled"
   }
-  let children = [
-    @html.span(class="change-path", change.path.0),
-    @html.span(
-      class="change-status " + change.kind_class(),
-      change.status_label(),
-    ),
-    @html.span(
-      class=if change.selectable() {
-        "change-action"
-      } else {
-        "change-action unavailable"
-      },
-      if change.selectable() {
-        if reviewed {
-          "✓ Reviewed"
-        } else {
-          "View diff"
-        }
-      } else {
-        "Unavailable"
-      },
-    ),
-  ]
-  if change.selectable() {
-    // A native button supplies keyboard activation (Enter/Space) and focus
-    // semantics without duplicating the tab strip's custom key handling.
-    @html.button(
-      class~,
-      title="Open diff — " + change.status_title(),
-      on_click=dispatch(ChangedFileSelected(change)),
-      attrs=@html.Attrs::build()
-        .id(changed_file_row_id(index))
-        .data_set("path", change.path.0)
-        .aria_label("View diff: " + change.status_title())
-        .aria_current(if selected { "page" } else { "false" })
-        .on_keydown(event => {
-          let destination = match event.key() {
-            "ArrowUp" => review_neighbor(state, change, -1)
-            "ArrowDown" => review_neighbor(state, change, 1)
-            "Home" => review_edge(state, change, first=true)
-            "End" => review_edge(state, change, first=false)
-            _ => None
-          }
-          match destination {
-            Some(destination) => {
-              event.prevent_default()
-              @cmd.batch([
-                dispatch(ChangedFileSelected(destination)),
-                match change_row_index(state, destination) {
-                  Some(index) => focus_changed_file_after_render(index)
-                  None => @cmd.none
-                },
-              ])
-            }
-            None => @cmd.none
-          }
-        }),
-      children,
-    )
-  } else {
-    @html.div(
-      class~,
-      title=change.unselectable_title(),
-      attrs=@html.Attrs::build()
-        .id(changed_file_row_id(index))
-        .data_set("path", change.path.0)
-        .role("button")
-        .aria_disabled("true")
-        .tabindex(0)
-        .aria_label(change.unselectable_title())
-        .aria_current(if selected { "page" } else { "false" }),
-      children,
-    )
+  let label = match item {
+    ChangeDirectory(path) => path.0
+    ChangeFile(change) => ui(locale, ViewDiffPrefix) + change.status_title()
   }
+  let title = match item {
+    ChangeDirectory(path) => path.0
+    ChangeFile(change) if change.selectable() =>
+      ui(locale, OpenDiffPrefix) + change.status_title()
+    ChangeFile(change) => change.unselectable_title(locale~)
+  }
+  let attrs = @html.Attrs::build()
+    .role("treeitem")
+    .aria_label(label)
+    .aria_level((row.depth + 1).to_string())
+    .aria_posinset((row.position + 1).to_string())
+    .aria_setsize(row.siblings.to_string())
+    .aria_selected(selected.to_string())
+    .aria_current(if selected { "page" } else { "false" })
+    .data_set("path", item.path().0)
+    .tabindex(if focus == Some(item) { 0 } else { -1 })
+    .on_focus(_ => dispatch(ChangeTreeFocused(item)))
+    .on_keydown(event => {
+      if event.alt_key() || event.ctrl_key() || event.meta_key() {
+        return @cmd.none
+      }
+      if [
+          "ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End", "Enter",
+          " ",
+        ].contains(event.key()) {
+        event.prevent_default()
+        event.stop_propagation()
+        change_tree_key(dispatch, state, rows, index, event.key())
+      } else {
+        @cmd.none
+      }
+    })
+  let attrs = match change_tree_row_id(state, item) {
+    Some(id) => attrs.id(id)
+    None => attrs
+  }
+  let attrs = match item {
+    ChangeDirectory(_) => attrs.aria_expanded(row.expanded.to_string())
+    ChangeFile(_) => attrs.aria_disabled((!reviewable).to_string())
+  }
+  @html.div(
+    class~,
+    title~,
+    style=["--tree-depth: \{row.depth}"],
+    attrs~,
+    on_click=@cmd.batch([
+      focus_change_tree_after_render(state, Some(item)),
+      match item {
+        ChangeDirectory(path) =>
+          dispatch(ChangeDirectoryExpanded(path, !row.expanded))
+        ChangeFile(change) if change.selectable() =>
+          dispatch(ChangedFileSelected(change))
+        _ => @cmd.none
+      },
+    ]),
+    [
+      @html.span(
+        class=if row.expanded {
+          "tree-twistie expanded"
+        } else {
+          "tree-twistie"
+        },
+        attrs=@html.Attrs::build().aria_hidden("true"),
+        if item is ChangeDirectory(_) {
+          @icons.icon_chevron_down()
+        } else {
+          @html.nothing
+        },
+      ),
+      @html.button(
+        class="change-review-checkbox",
+        type_="button",
+        disabled=!reviewable,
+        title=if progress is ReviewComplete {
+          ui(locale, MarkUnreviewed)
+        } else {
+          ui(locale, MarkReviewed)
+        },
+        attrs=@html.Attrs::build()
+          .role("checkbox")
+          .tabindex(-1)
+          .aria_label(ui(locale, ReviewedPrefix) + item.path().0)
+          .aria_checked(
+            match progress {
+              ReviewComplete => "true"
+              ReviewInProgress => "mixed"
+              ReviewUnviewed => "false"
+            },
+          )
+          .on_click(event => {
+            event.stop_propagation()
+            @cmd.batch([
+              dispatch(ChangeTreeReviewToggled(item)),
+              focus_change_tree_after_render(state, Some(item)),
+            ])
+          })
+          .on_keydown(event => {
+            event.stop_propagation()
+            @cmd.none
+          }),
+        match progress {
+          ReviewComplete => @icons.icon_check()
+          ReviewInProgress => @html.span(class="change-review-partial", "")
+          ReviewUnviewed => @html.nothing
+        },
+      ),
+      if item is ChangeFile(_) {
+        @html.span(
+          class="change-file-icon",
+          attrs=@html.Attrs::build().aria_hidden("true"),
+          @svg.svg(width=16, height=16, view_box="0 0 16 16", [
+            @svg.path(
+              d="M3 3.5h10M3 6.5h7M3 9.5h10M3 12.5h7",
+              attrs=@svg.Attrs::build().stroke("currentColor").fill("none"),
+            ),
+          ]),
+        )
+      } else {
+        @html.nothing
+      },
+      @html.span(class="change-path", row.node.label),
+      match item {
+        ChangeFile(change) => {
+          let count = state.github_review.comment_count(change.path.0)
+          if count > 0 {
+            @html.span(
+              class="github-review-file-count",
+              title=ui(locale, UnresolvedGithubConversations),
+              [@icons.icon_comment(), @html.text(count.to_string())],
+            )
+          } else {
+            @html.nothing
+          }
+        }
+        _ => @html.nothing
+      },
+      match item {
+        ChangeFile(change) =>
+          @html.span(
+            class="change-status \{change.kind_class()}",
+            change.status_label(),
+          )
+        ChangeDirectory(_) => @html.nothing
+      },
+      @html.span(
+        class="tree-indent-guides",
+        attrs=@html.Attrs::build().aria_hidden("true"),
+        @html.nothing,
+      ),
+    ],
+  )
 }
 
 ///|
 fn reviewable_changes(state : State) -> Array[ChangedFile] {
-  match state.changes {
-    ChangeListReady(files~, ..) => files.filter(change => change.selectable())
-    _ => []
-  }
+  filtered_changes(state).filter(change => change.selectable())
 }
 
 ///|
-fn change_row_index(state : State, selected : ChangedFile) -> Int? {
-  guard state.changes is ChangeListReady(files~, ..) else { return None }
-  files.search_by(change => change == selected)
+fn change_row_index(state : State, selected : ChangedFile) -> Int32? {
+  filtered_changes(state).search_by(change => change == selected)
 }
 
 ///|
-/// Adjacent reviewable row for list-keyboard navigation. Exact row equality
+/// Adjacent unreviewed row for change navigation. Exact row equality
 /// keeps staged-delete plus same-path untracked pairs independently ordered.
 fn review_neighbor(
   state : State,
   selected : ChangedFile,
-  delta : Int,
+  delta : Int32,
 ) -> ChangedFile? {
   let changes = reviewable_changes(state)
-  guard changes.search_by(change => change == selected) is Some(index) else {
+  guard delta != 0 &&
+    changes.search_by(change => change == selected) is Some(index) else {
     return None
   }
-  changes.get(index + delta)
+  let mut next = index + delta
+  while next >= 0 && next < changes.length() {
+    let change = changes[next]
+    if !state.is_change_reviewed(change) {
+      return Some(change)
+    }
+    next += if delta < 0 { -1 } else { 1 }
+  }
+  None
 }
 
 ///|
@@ -1633,25 +1939,39 @@ fn review_edge(
   first~ : Bool,
 ) -> ChangedFile? {
   let changes = reviewable_changes(state)
-  guard !changes.is_empty() else { return None }
-  let edge = changes[if first { 0 } else { changes.length() - 1 }]
-  if edge == selected {
-    None
-  } else {
-    Some(edge)
+  for distance in 0..<changes.length() {
+    let edge = changes[if first {
+        distance
+      } else {
+        changes.length() - 1 - distance
+      }]
+    if !state.is_change_reviewed(edge) {
+      return if edge == selected { None } else { Some(edge) }
+    }
   }
+  None
 }
 
 ///|
-fn active_review_position(state : State, ctx : Ctx) -> (ChangedFile, Int, Int)? {
-  guard ctx.active_file is Some(path) &&
+fn active_review_change(state : State, ctx : Ctx) -> ChangedFile? {
+  guard ctx.active_history_diff is None &&
+    ctx.active_file is Some(path) &&
     state.docs.get(path) is Some({ review: Some(review), .. }) else {
     return None
   }
+  Some(review.selected)
+}
+
+///|
+fn active_review_position(
+  state : State,
+  ctx : Ctx,
+) -> (ChangedFile, Int32, Int32)? {
+  guard active_review_change(state, ctx) is Some(selected) else { return None }
   let changes = reviewable_changes(state)
   changes
-  .search_by(change => change == review.selected)
-  .map(index => (review.selected, index, changes.length()))
+  .search_by(change => change == selected)
+  .map(index => (selected, index, changes.length()))
 }
 
 ///|
@@ -1664,8 +1984,11 @@ fn ChangedFile::is_selected(
   state : State,
   ctx : Ctx,
 ) -> Bool {
-  guard ctx.active_file == Some(self.path) else { return false }
-  match state.docs.get(self.path) {
+  guard ctx.active_file is Some(active) &&
+    ctx.relative(active) == Some(self.path) else {
+    return false
+  }
+  match ctx.resource(self.path).bind(file => state.docs.get(file)) {
     Some({ review: Some(review), .. }) => review.selected == self
     _ => true
   }
@@ -1687,10 +2010,10 @@ fn path_segments(path : @pathx.Relative) -> Array[String] {
 /// `segments_prefix(["cef", "runtime.mbt"], 1)` → `"cef"`. The inverse of
 /// `path_segments`, used to recover an ancestor directory's path for a
 /// breadcrumb click.
-fn segments_prefix(segments : Array[String], count : Int) -> @pathx.Relative {
+fn segments_prefix(segments : Array[String], count : Int32) -> @pathx.Relative {
   let mut path = @pathx.Relative::root()
-  for index in 0..<count {
-    path = child_path(path, segments[index])
+  for segment in segments[:count] {
+    path = child_path(path, segment)
   }
   path
 }
@@ -1699,6 +2022,7 @@ fn segments_prefix(segments : Array[String], count : Int) -> @pathx.Relative {
 /// A breadcrumb segment that opens `path`'s immediate children in the
 /// anchored picker below the breadcrumb.
 fn crumb_link(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   label : String,
   path : @pathx.Relative,
@@ -1707,7 +2031,7 @@ fn crumb_link(
   @html.button(
     type_="button",
     class="crumb crumb-directory",
-    title="Show files in \{label}",
+    title=dynamic_text(locale, DShowFiles(label.to_string())),
     on_click=dispatch(RevealDirectory(path)),
     attrs=@html.Attrs::build()
       .aria_controls(BreadcrumbPickerId)
@@ -1725,19 +2049,281 @@ fn crumb_link(
 }
 
 ///|
-/// The breadcrumb under the tab bar: the active file's path as
-/// `dir › dir › file` (the file segment emphasized) behind a leading
-/// "Workspace" crumb. Every crumb but the last opens a VS Code-style picker
-/// of that directory's immediate children, without moving or hiding the
-/// source viewer behind it.
-/// Reviews add a second, wrapping command row so the path, file navigation,
-/// and completion action never compete with comparison settings. With no file
-/// open the whole breadcrumb hides; it stays in the DOM so the editor's child
-/// order, and thus the viewer host, is never re-keyed.
-pub fn breadcrumb_view(
+/// Embedded Office controls stay beside the document breadcrumb so they do
+/// not cover the page or sheet. They operate on the shared surface config;
+/// the reducer applies the visual change after Rabbita has rendered the new
+/// input values.
+fn office_viewer_toolbar(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
+) -> @html.Html {
+  guard active_office_surface(state, ctx) is Some(config) else {
+    return @html.nothing
+  }
+  let pdf = active_pdf_document(state, ctx) is Some(_)
+  let minimum = if pdf { 25 } else { 10 }
+  let maximum = if pdf { 400 } else { 200 }
+  let zoom_out = if config.zoom <= minimum {
+    @cmd.none
+  } else {
+    dispatch(OfficeZoomChanged((config.zoom - 10).to_string()))
+  }
+  let zoom_in = if config.zoom >= maximum {
+    @cmd.none
+  } else {
+    dispatch(OfficeZoomChanged((config.zoom + 10).to_string()))
+  }
+  let fit_active = ctx.active_file
+    .map(path => {
+      office_zoom_preference(state, path, config.kind.unwrap_or(Word)).fit_width
+    })
+    .unwrap_or(false)
+  let slide_count = if config.kind == Some(PowerPoint) &&
+    ctx.active_file is Some(path) {
+    match state.docs.get(path) {
+      Some({ state: TabOffice(document~, ..), .. }) => document.item_count
+      _ => 0
+    }
+  } else {
+    0
+  }
+  @html.div(
+    class="office-viewer-toolbar",
+    attrs=@html.Attrs::build()
+      .role("group")
+      .aria_label(ui(locale, OfficeControls)),
+    [
+      if config.kind == Some(Word) || pdf {
+        @html.button(
+          type_="button",
+          class=if state.office_pages_open {
+            "office-viewer-control active"
+          } else {
+            "office-viewer-control"
+          },
+          title=ui(locale, OfficePages),
+          disabled=pdf &&
+            active_pdf_document(state, ctx)
+            .map(value => value.1.status != PdfReady)
+            .unwrap_or(true),
+          attrs=@html.Attrs::build()
+            .aria_label(ui(locale, OfficePages))
+            .aria_pressed(state.office_pages_open.to_string()),
+          on_click=dispatch(OfficePagesToggled),
+          @icons.icon(@icons.icon_layout_sidebar_left),
+        )
+      } else {
+        @html.nothing
+      },
+      ..if config.kind == Some(PowerPoint) && slide_count > 1 {
+        let current_slide = ctx.active_file
+          .bind(path => state.office_slides.get(path))
+          .unwrap_or(1)
+          .clamp(min=1, max=slide_count)
+        [
+          @html.button(
+            type_="button",
+            class="office-viewer-control",
+            disabled=current_slide <= 1,
+            title=ui(locale, OfficePreviousSlide),
+            attrs=@html.Attrs::build().aria_label(
+              ui(locale, OfficePreviousSlide),
+            ),
+            on_click=dispatch(
+              OfficeSlideChanged((current_slide - 1).to_string()),
+            ),
+            "‹",
+          ),
+          @html.input(
+            input_type=Number,
+            class="office-slide-input",
+            min=1,
+            value=current_slide.to_string(),
+            on_change=dispatch.map(value => OfficeSlideChanged(value)),
+            attrs=@html.Attrs::build()
+              .aria_label(ui(locale, OfficeSlideNumber))
+              .attribute("max", slide_count.to_string()),
+          ),
+          @html.span(class="office-slide-total", "/ \{slide_count}"),
+          @html.button(
+            type_="button",
+            class="office-viewer-control",
+            disabled=current_slide >= slide_count,
+            title=ui(locale, OfficeNextSlide),
+            attrs=@html.Attrs::build().aria_label(ui(locale, OfficeNextSlide)),
+            on_click=dispatch(
+              OfficeSlideChanged((current_slide + 1).to_string()),
+            ),
+            "›",
+          ),
+        ]
+      } else {
+        []
+      },
+      @html.button(
+        type_="button",
+        class="office-viewer-control",
+        title=ui(locale, OfficeRegion),
+        disabled=!ctx.feedback_enabled ||
+          state.office_region_request is Some(_) ||
+          state.pending_region_feedback(ctx) is Some(_) ||
+          state.has_pinned_office_selection(ctx),
+        on_click=dispatch(OfficeRegionRequested),
+        attrs=@html.Attrs::build().aria_label(ui(locale, OfficeRegion)),
+        @icons.icon(@icons.icon_region_capture),
+      ),
+      excel_copy_controls(locale~, dispatch, state, ctx),
+      @html.label(
+        class=if state.office_query.is_empty() {
+          "office-viewer-find"
+        } else {
+          "office-viewer-find has-query"
+        },
+        title=ui(locale, OfficeFind),
+        [
+          @icons.icon(@icons.icon_search),
+          @html.input(
+            class="field-surface",
+            input_type=@html.InputType::Search,
+            value=state.office_query,
+            placeholder=ui(locale, OfficeFind),
+            on_input=dispatch.map(value => OfficeSearchChanged(value)),
+            attrs=@html.Attrs::build()
+              .aria_label(ui(locale, OfficeFind))
+              .data_set("focus-owner", "")
+              .on_keydown(event => {
+                if event.key() == "Enter" && !event.is_composing() {
+                  event.prevent_default()
+                  if pdf {
+                    dispatch(PdfFind(event.shift_key()))
+                  } else {
+                    dispatch(OfficeFind(event.shift_key()))
+                  }
+                } else {
+                  @cmd.none
+                }
+              }),
+          ),
+        ],
+      ),
+      ..if !pdf && !state.office_query.trim().is_empty() {
+        let (current, total) = state.office_search_match.unwrap_or((0, 0))
+        let no_matches = total <= 0
+        [
+          @html.span(class="office-search-count", "\{current} / \{total}"),
+          @html.button(
+            type_="button",
+            class="office-viewer-control",
+            disabled=no_matches,
+            title=ui(locale, PdfPreviousMatch),
+            attrs=@html.Attrs::build().aria_label(ui(locale, PdfPreviousMatch)),
+            on_click=dispatch(OfficeFind(true)),
+            "‹",
+          ),
+          @html.button(
+            type_="button",
+            class="office-viewer-control",
+            disabled=no_matches,
+            title=ui(locale, PdfNextMatch),
+            attrs=@html.Attrs::build().aria_label(ui(locale, PdfNextMatch)),
+            on_click=dispatch(OfficeFind(false)),
+            "›",
+          ),
+        ]
+      } else {
+        []
+      },
+      @html.button(
+        type_="button",
+        class="office-viewer-control",
+        title=ui(locale, OfficeZoomOut),
+        disabled=config.zoom <= minimum,
+        on_click=zoom_out,
+        attrs=@html.Attrs::build().aria_label(ui(locale, OfficeZoomOut)),
+        "−",
+      ),
+      @html.button(
+        type_="button",
+        class="office-viewer-control office-viewer-zoom-value",
+        title=ui(locale, OfficeZoomReset),
+        disabled=config.zoom == 100 && !fit_active,
+        on_click=dispatch(OfficeZoomChanged("100")),
+        attrs=@html.Attrs::build().aria_label(ui(locale, OfficeZoomReset)),
+        "\{config.zoom}%",
+      ),
+      @html.button(
+        type_="button",
+        class="office-viewer-control",
+        title=ui(locale, OfficeZoomIn),
+        disabled=config.zoom >= maximum,
+        on_click=zoom_in,
+        attrs=@html.Attrs::build().aria_label(ui(locale, OfficeZoomIn)),
+        "+",
+      ),
+      if pdf {
+        @html.nothing
+      } else {
+        @html.button(
+          type_="button",
+          class=if ctx.active_file is Some(path) &&
+            office_zoom_preference(state, path, config.kind.unwrap_or(Word)).fit_width {
+            "office-viewer-control active"
+          } else {
+            "office-viewer-control"
+          },
+          title=ui(locale, PdfFitWidth),
+          attrs=@html.Attrs::build().aria_label(ui(locale, PdfFitWidth)),
+          on_click=dispatch(OfficeFitWidth),
+          "↔",
+        )
+      },
+      if pdf || config.kind == Some(PowerPoint) {
+        @html.nothing
+      } else {
+        @html.button(
+          type_="button",
+          class=if state.office_prefer_system_fonts {
+            "office-viewer-control active"
+          } else {
+            "office-viewer-control"
+          },
+          title=if state.office_prefer_system_fonts {
+            ui(locale, OfficeBundledFonts)
+          } else {
+            ui(locale, OfficeInstalledFonts)
+          },
+          on_click=dispatch(OfficeSystemFontsToggled),
+          attrs=@html.Attrs::build()
+            .aria_label(ui(locale, OfficeFontSource))
+            .aria_pressed(state.office_prefer_system_fonts.to_string()),
+          "Aa",
+        )
+      },
+    ],
+  )
+}
+
+///|
+/// The breadcrumb under the tab bar: the active file's path as
+/// `dir › dir › file` (the file segment emphasized) behind a leading
+/// ui(locale, WorkspaceLabel) crumb. Every crumb but the last opens a VS Code-style picker
+/// of that directory's immediate children, without moving or hiding the
+/// source viewer behind it.
+/// Reviews add a second, horizontally scrolling command row so the path,
+/// file navigation, and completion action never compete with comparison settings.
+/// With no file open the whole breadcrumb hides; it stays in the DOM so the
+/// editor's child order, and thus the viewer host, is never re-keyed.
+pub fn breadcrumb_view(
+  desktop~ : Bool = false,
+  locale~ : @i18n.Locale = English,
+  dispatch : @cmd.Emit[Msg],
+  state : State,
+  ctx : Ctx,
+  reveal~ : (String, @cmd.Cmd)? = None,
+  share~ : @cmd.Cmd? = None,
+  preview~ : @cmd.Cmd? = None,
 ) -> @html.Html {
   if ctx.active_history_diff is Some(diff) {
     return @html.div(
@@ -1755,18 +2341,18 @@ pub fn breadcrumb_view(
           @html.button(
             class="panel-toggle",
             title=if state.tree_open {
-              "Hide file tree"
+              ui(locale, HideFileTree)
             } else {
-              "Show file tree"
+              ui(locale, ShowFileTree)
             },
             on_click=dispatch(ToggleTree),
-            icon(icon_folder),
+            icon(@icons.icon_folder),
           ),
         ]),
         @html.div(class="review-command-row", [
-          review_diff_mode_toolbar(dispatch, state, ctx),
+          review_diff_mode_toolbar(locale~, dispatch, state, ctx),
           @html.span(
-            class=if moon_diff_available(state, ctx) {
+            class=if moon_diff_controls_visible(state, ctx) {
               "review-control-divider"
             } else {
               "review-control-divider hidden"
@@ -1774,92 +2360,182 @@ pub fn breadcrumb_view(
             attrs=@html.Attrs::build().aria_hidden("true"),
             "",
           ),
-          review_diff_layout_toggle(dispatch, state, ctx),
-          review_comments_control(dispatch, state, ctx),
-          review_tests_control(dispatch, state, ctx),
-          review_diff_navigation(dispatch, state, ctx),
+          review_diff_layout_toggle(locale~, dispatch, state, ctx),
+          review_comments_control(locale~, dispatch, state, ctx),
+          review_tests_control(locale~, dispatch, state, ctx),
+          review_diff_navigation(locale~, dispatch, state, ctx),
         ]),
       ],
     )
   }
   let crumbs : Array[@html.Html] = []
   match ctx.active_file {
-    Some(path) => {
-      crumbs.push(
-        crumb_link(
-          dispatch,
-          "Workspace",
-          @pathx.Relative::root(),
-          state.highlighted == Some(@pathx.Relative::root()),
-        ),
-      )
-      let segments = path_segments(path)
-      for index, segment in segments {
-        crumbs.push(@html.span(class="crumb-sep", "›"))
-        if index == segments.length() - 1 {
-          crumbs.push(@html.span(class="crumb crumb-file", segment))
-        } else {
-          crumbs.push(
-            crumb_link(
-              dispatch,
-              segment,
-              segments_prefix(segments, index + 1),
-              state.highlighted == Some(segments_prefix(segments, index + 1)),
-            ),
-          )
+    Some(file) =>
+      if ctx.relative(file) is Some(path) {
+        crumbs.push(
+          crumb_link(
+            locale~,
+            dispatch,
+            ui(locale, WorkspaceLabel),
+            @pathx.Relative::root(),
+            state.highlighted is Some(highlight) &&
+            highlight == @pathx.Relative::root(),
+          ),
+        )
+        let segments = path_segments(path)
+        for index, segment in segments {
+          crumbs.push(@html.span(class="crumb-sep", "›"))
+          if index == segments.length() - 1 {
+            crumbs.push(@html.span(class="crumb crumb-file", segment))
+          } else {
+            crumbs.push(
+              crumb_link(
+                locale~,
+                dispatch,
+                segment,
+                segments_prefix(segments, index + 1),
+                state.highlighted is Some(highlight) &&
+                highlight == segments_prefix(segments, index + 1),
+              ),
+            )
+          }
         }
+      } else {
+        crumbs.push(@html.span(class="crumb crumb-file", file.path))
       }
-    }
-    None => crumbs.push(@html.span(class="crumb crumb-file", "Workspace"))
+    None =>
+      crumbs.push(
+        @html.span(class="crumb crumb-file", ui(locale, WorkspaceLabel)),
+      )
   }
-  let review = full_diff_available(state, ctx)
-  let path_row : Array[@html.Html] = [
-    @html.div(class="crumb-path", crumbs),
-    review_navigation(dispatch, state, ctx),
-  ]
-  if review {
-    path_row.push(review_progress(dispatch, state, ctx))
-  } else {
-    path_row.push(review_badge(dispatch, state, ctx))
-    path_row.push(review_progress(dispatch, state, ctx))
+  let review = review_toolbar_visible(state, ctx)
+  let path_row : Array[@html.Html] = [@html.div(class="crumb-path", crumbs)]
+  path_row.push(
+    @html.span(
+      if preview is Some(command) &&
+        ctx.active_file is Some(path) &&
+        is_html_file(path.path) {
+        let label = ui(locale, PreviewHtml)
+        @html.button(
+          type_="button",
+          class="file-reveal-button",
+          title=label,
+          attrs=@html.Attrs::build().aria_label(label),
+          on_click=command,
+          [@icons.icon_eye(), @html.text(label)],
+        )
+      } else {
+        @html.nothing
+      },
+    ),
+  )
+  if !review {
+    path_row.push(review_diff_navigation(locale~, dispatch, state, ctx))
+  }
+  if !full_diff_available(state, ctx) {
+    path_row.push(review_badge(locale~, dispatch, state, ctx))
+  }
+  path_row.push(review_progress(locale~, dispatch, state, ctx))
+  let pdf = active_pdf_document(state, ctx) is Some(_)
+  if !pdf && active_office_surface(state, ctx) is Some(_) {
+    path_row.push(office_viewer_toolbar(locale~, dispatch, state, ctx))
   }
   if mbti_view_available(state, ctx) {
-    path_row.push(mbti_view_toolbar(dispatch, state, ctx))
+    path_row.push(mbti_view_toolbar(locale~, dispatch, state, ctx))
   }
   if moon_mod_view_available(state, ctx) {
-    path_row.push(moon_mod_view_toolbar(dispatch, state, ctx))
+    path_row.push(moon_mod_view_toolbar(locale~, dispatch, state, ctx))
+  }
+  // Keep a fixed slot so opening the first file cannot reuse the tree toggle
+  // DOM node as a share button while a pointer action is in flight.
+  path_row.push(
+    @html.span(
+      if share is Some(command) &&
+        ctx.active_file is Some(_) &&
+        ctx.root() is Some(_) {
+        let label = ui(locale, ShareFile)
+        @html.button(
+          type_="button",
+          class="file-reveal-button",
+          title=label,
+          attrs=@html.Attrs::build().aria_label(label),
+          on_click=command,
+          [@icons.icon_link_external(), @html.text(label)],
+        )
+      } else {
+        @html.nothing
+      },
+    ),
+  )
+  if ctx.owner is @interop.Cloud(..) && ctx.active_file is Some(path) {
+    path_row.push(download_button(locale~, dispatch, state, path, desktop~))
+  } else if reveal is Some((label, command)) {
+    path_row.push(
+      @html.button(
+        type_="button",
+        class="file-reveal-button",
+        title=label,
+        on_click=command,
+        attrs=@html.Attrs::build().aria_label(label),
+        [icon(@icons.icon_folder_opened), @html.text(label)],
+      ),
+    )
   }
   path_row.push(
     @html.button(
       class="panel-toggle",
-      title=if state.tree_open { "Hide file tree" } else { "Show file tree" },
+      title=if state.tree_open {
+        ui(locale, HideFileTree)
+      } else {
+        ui(locale, ShowFileTree)
+      },
       on_click=dispatch(ToggleTree),
-      icon(icon_folder),
+      icon(@icons.icon_folder),
     ),
   )
+  if pdf && !review {
+    let children : Array[@html.Html] = [
+      @html.div(class="viewer-breadcrumb-row", path_row),
+      @html.div(class="pdf-command-row", [
+        office_viewer_toolbar(locale~, dispatch, state, ctx),
+        pdf_viewer_toolbar(locale~, dispatch, state, ctx),
+      ]),
+    ]
+    if state.highlighted is Some(directory) {
+      children.push(breadcrumb_picker(locale~, dispatch, state, ctx, directory))
+    }
+    return @html.div(class="viewer-breadcrumb review-toolbar", children)
+  }
   if review {
     let children : Array[@html.Html] = [
       @html.div(class="viewer-breadcrumb-row", path_row),
       @html.div(class="review-command-row", [
-        review_mode_toolbar(dispatch, state, ctx),
+        review_mode_toolbar(locale~, dispatch, state, ctx),
         @html.span(
           class="review-control-divider",
           attrs=@html.Attrs::build().aria_hidden("true"),
           "",
         ),
-        review_diff_layout_toggle(dispatch, state, ctx),
-        review_comments_control(dispatch, state, ctx),
-        review_tests_control(dispatch, state, ctx),
-        review_diff_navigation(dispatch, state, ctx),
+        review_diff_layout_toggle(locale~, dispatch, state, ctx),
+        review_comments_control(locale~, dispatch, state, ctx),
+        review_tests_control(locale~, dispatch, state, ctx),
+        @github_review.toolbar(
+          locale~,
+          state.github_review,
+          dispatch.map(msg => GithubReview(msg)),
+          current=ctx.github,
+        ),
+        review_navigation_controls(locale~, dispatch, state, ctx),
       ]),
+      github_review_status(locale~, dispatch, state, ctx),
     ]
     if state.highlighted is Some(directory) {
-      children.push(breadcrumb_picker(dispatch, state, ctx, directory))
+      children.push(breadcrumb_picker(locale~, dispatch, state, ctx, directory))
     }
     @html.div(class="viewer-breadcrumb review-toolbar", children)
   } else {
     if state.highlighted is Some(directory) {
-      path_row.push(breadcrumb_picker(dispatch, state, ctx, directory))
+      path_row.push(breadcrumb_picker(locale~, dispatch, state, ctx, directory))
     }
     @html.div(
       class=if ctx.active_file is None {
@@ -1918,6 +2594,7 @@ fn mbti_view_button(
 
 ///|
 fn mbti_view_toolbar(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
@@ -1926,10 +2603,25 @@ fn mbti_view_toolbar(
   let selected = state.mbti_view_mode(path)
   @html.div(
     class="review-mode-toolbar mbti-view-toolbar",
-    attrs=@html.Attrs::build().role("group").aria_label("MBTI view"),
+    attrs=@html.Attrs::build()
+      .role("group")
+      .aria_label(
+        match locale {
+          SimplifiedChinese => "MBTI 视图"
+          TraditionalChinese => "MBTI 檢視"
+          Japanese => "MBTI ビュー"
+          English => "MBTI view"
+          Spanish => "Vista MBTI"
+        },
+      ),
     [
-      mbti_view_button(dispatch, selected, MbtiDiagram, "Diagram"),
-      mbti_view_button(dispatch, selected, MbtiSource, "Source"),
+      mbti_view_button(
+        dispatch,
+        selected,
+        MbtiDiagram,
+        ui(locale, DiagramLabel),
+      ),
+      mbti_view_button(dispatch, selected, MbtiSource, ui(locale, SourceLabel)),
     ],
   )
 }
@@ -1939,7 +2631,10 @@ fn mbti_view_toolbar(
 /// exact basename is `moon.mod`. Reviews and historical comparisons retain
 /// their source/diff surfaces even if their path names a module manifest.
 fn moon_mod_view_available(state : State, ctx : Ctx) -> Bool {
-  guard ctx.active_history_diff is None && ctx.active_file is Some(path) else {
+  guard ctx.checkout_ready() &&
+    ctx.active_history_diff is None &&
+    ctx.active_file is Some(path) &&
+    ctx.relative(path) is Some(_) else {
     return false
   }
   state.docs.get(path) is Some({ name, state: TabLoaded(..), review: None, .. }) &&
@@ -1979,6 +2674,7 @@ fn moon_mod_view_button(
 
 ///|
 fn moon_mod_view_toolbar(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
@@ -1987,17 +2683,64 @@ fn moon_mod_view_toolbar(
   let selected = state.moon_mod_view_mode(path)
   @html.div(
     class="review-mode-toolbar moon-mod-view-toolbar",
-    attrs=@html.Attrs::build().role("group").aria_label("Moon module view"),
+    attrs=@html.Attrs::build()
+      .role("group")
+      .aria_label(ui(locale, MoonModuleView)),
     [
       moon_mod_view_button(
         dispatch,
         selected,
         MoonModDependencies,
-        "Dependency graph",
+        ui(locale, DependencyGraph),
       ),
-      moon_mod_view_button(dispatch, selected, MoonModSource, "Source"),
+      moon_mod_view_button(
+        dispatch,
+        selected,
+        MoonModSource,
+        ui(locale, SourceLabel),
+      ),
     ],
   )
+}
+
+///|
+/// Toolbar placement belongs to the review context, not to asynchronously
+/// loaded diff inputs. Keep the same rows and controls while either side loads.
+fn review_toolbar_visible(state : State, ctx : Ctx) -> Bool {
+  ctx.active_history_diff is Some(_) ||
+  (
+    ctx.active_file is Some(path) &&
+    state.docs.get(path) is Some({ review: Some(_), .. })
+  )
+}
+
+///|
+fn moon_diff_controls_visible(state : State, ctx : Ctx) -> Bool {
+  if ctx.active_history_diff is Some(diff) {
+    supports_moon_diff(diff.path.0)
+  } else {
+    review_toolbar_visible(state, ctx) &&
+    ctx.active_file is Some(path) &&
+    supports_moon_diff(path.path)
+  }
+}
+
+///|
+fn review_controls_pending(state : State, ctx : Ctx) -> Bool {
+  state.review_navigation_display is Some(_) &&
+  ctx.active_history_diff is None &&
+  ctx.active_file is Some(path) &&
+  state.docs.get(path) is Some(doc) &&
+  doc.diff_is_pending()
+}
+
+///|
+/// Whether both sides of the active history comparison have loaded.
+fn history_diff_loaded(state : State, ctx : Ctx) -> Bool {
+  ctx.active_history_diff is Some(diff) &&
+  state.history_docs.get(history_diff_key(diff)) is Some(history) &&
+  history.original.text() is Some(_) &&
+  history.modified.text() is Some(_)
 }
 
 ///|
@@ -2006,10 +2749,7 @@ fn full_diff_available(state : State, ctx : Ctx) -> Bool {
     state.docs.get(path) is Some(doc) &&
     doc.review is Some(_) &&
     doc.diff_content() is Some(_)
-  let history_available = ctx.active_history_diff is Some(diff) &&
-    state.history_docs.get(history_diff_key(diff)) is Some(history) &&
-    history.original.text() is Some(_) &&
-    history.modified.text() is Some(_)
+  let history_available = history_diff_loaded(state, ctx)
   review_available || history_available
 }
 
@@ -2019,25 +2759,20 @@ fn full_diff_ready(state : State, ctx : Ctx) -> Bool {
     state.docs.get(path) is Some(doc) &&
     doc.review is Some({ view_mode: ReviewDiff, .. }) &&
     doc.diff_content() is Some(_)
-  let history_ready = ctx.active_history_diff is Some(diff) &&
-    state.history_docs.get(history_diff_key(diff)) is Some(history) &&
-    history.original.text() is Some(_) &&
-    history.modified.text() is Some(_)
+  let history_ready = history_diff_loaded(state, ctx)
   review_ready || history_ready
 }
 
 ///|
 fn moon_diff_available(state : State, ctx : Ctx) -> Bool {
   let review_available = ctx.active_file is Some(path) &&
-    supports_moon_diff(path.0) &&
+    supports_moon_diff(path.path) &&
     state.docs.get(path) is Some(doc) &&
     doc.review is Some(_) &&
     doc.diff_content() is Some(_)
   let history_available = ctx.active_history_diff is Some(diff) &&
     supports_moon_diff(diff.path.0) &&
-    state.history_docs.get(history_diff_key(diff)) is Some(history) &&
-    history.original.text() is Some(_) &&
-    history.modified.text() is Some(_)
+    history_diff_loaded(state, ctx)
   review_available || history_available
 }
 
@@ -2060,6 +2795,13 @@ fn line_diff_ready(state : State, ctx : Ctx) -> Bool {
 /// already nonempty change documents, so their aggregate navigation is ready
 /// once at least one semantic item exists.
 fn review_diff_navigation_enabled(state : State, ctx : Ctx) -> Bool {
+  guard ctx.active_history_diff is Some(_) ||
+    reviewable_changes(state).any(change => !state.is_change_reviewed(change)) else {
+    return false
+  }
+  if active_review_position(state, ctx) is Some((_, _, total)) && total > 1 {
+    return true
+  }
   if line_diff_ready(state, ctx) {
     state.review_diff_navigation_available
   } else {
@@ -2069,11 +2811,14 @@ fn review_diff_navigation_enabled(state : State, ctx : Ctx) -> Bool {
 }
 
 ///|
-fn ReviewDiffMode::label(self : ReviewDiffMode) -> String {
+fn ReviewDiffMode::label(
+  locale~ : @i18n.Locale = English,
+  self : ReviewDiffMode,
+) -> String {
   match self {
-    ReviewDiffLine => "Line"
-    ReviewDiffToken => "Token"
-    ReviewDiffTree => "Tree"
+    ReviewDiffLine => ui(locale, LineLabel)
+    ReviewDiffToken => ui(locale, TokenLabel)
+    ReviewDiffTree => ui(locale, TreeLabel)
   }
 }
 
@@ -2088,9 +2833,11 @@ fn ReviewDiffMode::attribute(self : ReviewDiffMode) -> String {
 
 ///|
 fn review_diff_mode_button(
+  locale~ : @i18n.Locale = English,
   mode : ReviewDiffMode,
   active : Bool,
   on_click : @cmd.Cmd,
+  enabled~ : Bool,
 ) -> @html.Html {
   @html.button(
     type_="button",
@@ -2099,30 +2846,47 @@ fn review_diff_mode_button(
     } else {
       "review-mode-button"
     },
-    title="Use " + mode.label() + " diff",
+    title=match locale {
+      SimplifiedChinese => "使用\{mode.label(locale~)}差异"
+      TraditionalChinese => "使用\{mode.label(locale~)}差異"
+      Japanese => "使用\{mode.label(locale~)}差分"
+      English => "Use \{mode.label(locale~)} diff"
+      Spanish => "Usar diferencias de \{mode.label(locale~)}"
+    },
+    disabled=!enabled,
     on_click~,
     attrs=@html.Attrs::build()
       .data_set("diff-mode", mode.attribute())
-      .aria_label(mode.label() + " diff")
+      .aria_label(
+        mode.label(locale~) +
+        (match locale {
+          SimplifiedChinese => "差异"
+          TraditionalChinese => "差異"
+          Japanese => "差分"
+          English => " diff"
+          Spanish => " diferencias"
+        }),
+      )
       .aria_pressed(active.to_string()),
-    mode.label(),
+    mode.label(locale~),
   )
 }
 
 ///|
 fn review_mode_toolbar(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
 ) -> @html.Html {
   guard ctx.active_file is Some(path) &&
     state.docs.get(path) is Some(doc) &&
-    doc.review is Some(review) &&
-    doc.diff_content() is Some(_) else {
+    doc.review is Some(review) else {
     return @html.span(class="review-mode-toolbar hidden", "")
   }
   let diff = review.view_mode == ReviewDiff
-  let moon = supports_moon_diff(path.0)
+  let enabled = doc.diff_content() is Some(_)
+  let moon = supports_moon_diff(path.path)
   let children : Array[@html.Html] = [
     @html.button(
       type_="button",
@@ -2131,13 +2895,14 @@ fn review_mode_toolbar(
       } else {
         "review-mode-button active"
       },
-      title="Show file",
+      title=ui(locale, ShowFile),
+      disabled=!enabled,
       on_click=if diff { dispatch(ToggleReviewDiff) } else { @cmd.none },
       attrs=@html.Attrs::build()
         .data_set("review-mode", "file")
-        .aria_label("File view")
+        .aria_label(ui(locale, FileView))
         .aria_pressed((!diff).to_string()),
-      "File",
+      ui(locale, FileLabel),
     ),
     @html.span(
       class="review-mode-divider",
@@ -2145,6 +2910,8 @@ fn review_mode_toolbar(
       "",
     ),
     review_diff_mode_button(
+      locale~,
+      enabled~,
       ReviewDiffLine,
       diff && (!moon || state.review_diff_mode == ReviewDiffLine),
       if moon {
@@ -2159,6 +2926,8 @@ fn review_mode_toolbar(
   if moon {
     children.push(
       review_diff_mode_button(
+        locale~,
+        enabled~,
         ReviewDiffToken,
         diff && state.review_diff_mode == ReviewDiffToken,
         dispatch(ReviewDiffModeSelected(ReviewDiffToken)),
@@ -2166,6 +2935,8 @@ fn review_mode_toolbar(
     )
     children.push(
       review_diff_mode_button(
+        locale~,
+        enabled~,
         ReviewDiffTree,
         diff && state.review_diff_mode == ReviewDiffTree,
         dispatch(ReviewDiffModeSelected(ReviewDiffTree)),
@@ -2173,8 +2944,14 @@ fn review_mode_toolbar(
     )
   }
   @html.div(
-    class="review-mode-toolbar",
-    attrs=@html.Attrs::build().role("toolbar").aria_label("Review mode"),
+    class=if review_controls_pending(state, ctx) {
+      "review-mode-toolbar pending"
+    } else {
+      "review-mode-toolbar"
+    },
+    attrs=@html.Attrs::build()
+      .role("toolbar")
+      .aria_label(ui(locale, ReviewMode)),
     children,
   )
 }
@@ -2183,30 +2960,37 @@ fn review_mode_toolbar(
 /// Historical comparisons have no File surface, but retain the same explicit
 /// MoonBit comparison algorithms as changed-file reviews.
 fn review_diff_mode_toolbar(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
 ) -> @html.Html {
-  guard moon_diff_ready(state, ctx) else {
+  guard moon_diff_controls_visible(state, ctx) else {
     return @html.span(class="review-mode-toolbar hidden", "")
   }
   @html.div(
     class="review-mode-toolbar review-history-mode-toolbar",
     attrs=@html.Attrs::build()
       .role("toolbar")
-      .aria_label("Comparison algorithm"),
+      .aria_label(ui(locale, ComparisonAlgorithm)),
     [
       review_diff_mode_button(
+        locale~,
+        enabled=moon_diff_ready(state, ctx),
         ReviewDiffLine,
         state.review_diff_mode == ReviewDiffLine,
         dispatch(ReviewDiffModeSelected(ReviewDiffLine)),
       ),
       review_diff_mode_button(
+        locale~,
+        enabled=moon_diff_ready(state, ctx),
         ReviewDiffToken,
         state.review_diff_mode == ReviewDiffToken,
         dispatch(ReviewDiffModeSelected(ReviewDiffToken)),
       ),
       review_diff_mode_button(
+        locale~,
+        enabled=moon_diff_ready(state, ctx),
         ReviewDiffTree,
         state.review_diff_mode == ReviewDiffTree,
         dispatch(ReviewDiffModeSelected(ReviewDiffTree)),
@@ -2217,129 +3001,273 @@ fn review_diff_mode_toolbar(
 
 ///|
 fn review_comments_control(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
 ) -> @html.Html {
-  guard moon_diff_available(state, ctx) else {
+  guard moon_diff_controls_visible(state, ctx) else {
     return @html.span(class="review-comments-control hidden", "")
   }
   let enabled = full_diff_ready(state, ctx) &&
     state.review_diff_mode != ReviewDiffLine
+  let pending = review_controls_pending(state, ctx) &&
+    state.review_diff_mode != ReviewDiffLine
   @html.button(
     type_="button",
-    class=if enabled && state.review_diff_ignore_comments {
-      "review-comments-control active"
-    } else {
-      "review-comments-control"
-    },
+    class="review-comments-control" +
+      (if (enabled || pending) && state.review_diff_ignore_comments {
+        " active"
+      } else {
+        ""
+      }) +
+      (if pending { " pending" } else { "" }),
     title=if !full_diff_ready(state, ctx) {
-      "Available in diff view"
+      ui(locale, AvailableDiff)
     } else if state.review_diff_mode == ReviewDiffLine {
-      "Available in Token and Tree diff"
+      ui(locale, AvailableTokenTree)
     } else if state.review_diff_ignore_comments {
-      "Include comments in the comparison"
+      ui(locale, IncludeComments)
     } else {
-      "Ignore comment-only changes"
+      ui(locale, IgnoreCommentChanges)
     },
     disabled=!enabled,
     on_click=dispatch(ToggleReviewDiffIgnoreComments),
     attrs=@html.Attrs::build()
-      .aria_label("Ignore comments")
-      .aria_pressed((enabled && state.review_diff_ignore_comments).to_string()),
+      .aria_label(ui(locale, IgnoreComments))
+      .aria_pressed(
+        ((enabled || pending) && state.review_diff_ignore_comments).to_string(),
+      ),
     if state.review_diff_ignore_comments {
-      "Comments: ignored"
+      ui(locale, CommentsIgnored)
     } else {
-      "Comments: included"
+      ui(locale, CommentsIncluded)
     },
   )
 }
 
 ///|
 fn review_tests_control(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
 ) -> @html.Html {
-  guard moon_diff_available(state, ctx) else {
+  guard moon_diff_controls_visible(state, ctx) else {
     return @html.span(class="review-tests-control hidden", "")
   }
   let enabled = full_diff_ready(state, ctx) &&
     state.review_diff_mode != ReviewDiffLine
+  let pending = review_controls_pending(state, ctx) &&
+    state.review_diff_mode != ReviewDiffLine
   @html.button(
     type_="button",
-    class=if enabled && state.review_diff_ignore_tests {
-      "review-tests-control active"
-    } else {
-      "review-tests-control"
-    },
+    class="review-tests-control" +
+      (if (enabled || pending) && state.review_diff_ignore_tests {
+        " active"
+      } else {
+        ""
+      }) +
+      (if pending { " pending" } else { "" }),
     title=if !full_diff_ready(state, ctx) {
-      "Available in diff view"
+      ui(locale, AvailableDiff)
     } else if state.review_diff_mode == ReviewDiffLine {
-      "Available in Token and Tree diff"
+      ui(locale, AvailableTokenTree)
     } else if state.review_diff_ignore_tests {
-      "Include tests in the comparison"
+      ui(locale, IncludeTests)
     } else {
-      "Ignore MoonBit test blocks"
+      ui(locale, IgnoreTestBlocks)
     },
     disabled=!enabled,
     on_click=dispatch(ToggleReviewDiffIgnoreTests),
     attrs=@html.Attrs::build()
-      .aria_label("Ignore tests")
-      .aria_pressed((enabled && state.review_diff_ignore_tests).to_string()),
+      .aria_label(ui(locale, IgnoreTests))
+      .aria_pressed(
+        ((enabled || pending) && state.review_diff_ignore_tests).to_string(),
+      ),
     if state.review_diff_ignore_tests {
-      "Tests: ignored"
+      ui(locale, TestsIgnored)
     } else {
-      "Tests: included"
+      ui(locale, TestsIncluded)
     },
   )
 }
 
 ///|
-/// Previous/next controls for walking the DiffEditor's computed change groups.
-/// They share the same command path as Shift+F7/F7, including wrapping at the
-/// ends; the buttons therefore stay enabled at the first and last change.
-fn review_diff_navigation(
+/// Retain the last complete navigation while a replacement is preparing.
+fn review_navigation_controls(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
 ) -> @html.Html {
-  guard full_diff_available(state, ctx) else {
+  guard state.review_navigation_display is Some(display) else {
+    return @html.nothing
+  }
+  let pending = !review_navigation_complete(state, ctx)
+  @html.div(
+    class="review-navigation-controls",
+    attrs=@html.Attrs::build()
+      .id("review-navigation-controls")
+      .aria_busy(pending.to_string())
+      .inert(pending),
+    [
+      review_navigation_view(locale~, dispatch, display),
+      match display.hunk_toggle {
+        Some((hunk_state, disabled)) =>
+          review_hunk_toggle_button(locale~, dispatch, hunk_state, disabled)
+        None => @html.nothing
+      },
+    ],
+  )
+}
+
+///|
+/// One navigation group walks changes, then files, and wraps the review queue.
+fn review_diff_navigation(
+  locale~ : @i18n.Locale = English,
+  dispatch : @cmd.Emit[Msg],
+  state : State,
+  ctx : Ctx,
+) -> @html.Html {
+  let display = current_review_navigation_display(state, ctx)
+  guard full_diff_available(state, ctx) || display.file_position is Some(_) else {
     return @html.span(class="review-diff-navigation hidden", "")
   }
-  let enabled = full_diff_ready(state, ctx) &&
-    review_diff_navigation_enabled(state, ctx)
+  review_navigation_view(locale~, dispatch, display)
+}
+
+///|
+fn review_navigation_view(
+  locale~ : @i18n.Locale = English,
+  dispatch : @cmd.Emit[Msg],
+  display : ReviewNavigationDisplay,
+) -> @html.Html {
+  let file_position = display.file_position
+  let position = display.position
+  let enabled = display.enabled
+  let controls : Array[@html.Html] = []
+  if file_position is Some((index, total)) {
+    controls.push(
+      @html.span(
+        class="review-nav-position",
+        dynamic_text(
+          locale,
+          DFilePosition((index + 1).to_string(), total.to_string()),
+        ),
+      ),
+    )
+  }
+  if position is Some(position) {
+    controls.push(
+      @html.span(
+        class="review-hunk-position",
+        attrs=@html.Attrs::build()
+          .aria_label(
+            dynamic_text(
+              locale,
+              DHunkPosition(
+                position.current.to_string(),
+                position.total.to_string(),
+              ),
+            ),
+          )
+          .aria_live("polite"),
+        dynamic_text(
+          locale,
+          DChangePosition(
+            position.current.to_string(),
+            position.total.to_string(),
+          ),
+        ),
+      ),
+    )
+  }
+  controls.push(
+    @html.button(
+      type_="button",
+      class="review-nav-button",
+      title=ui(locale, PreviousChangeShortcut),
+      disabled=!enabled,
+      on_click=dispatch(RevealPreviousReviewDiffChange),
+      attrs=@html.Attrs::build()
+        .data_set("action", "previous-diff-change")
+        .aria_label(ui(locale, PreviousChange))
+        .aria_keyshortcuts("p Shift+F7"),
+      @icons.icon(@icons.icon_arrow_up),
+    ),
+  )
+  controls.push(
+    @html.button(
+      type_="button",
+      class="review-nav-button",
+      title=ui(locale, NextChangeShortcut),
+      disabled=!enabled,
+      on_click=dispatch(RevealNextReviewDiffChange),
+      attrs=@html.Attrs::build()
+        .data_set("action", "next-diff-change")
+        .aria_label(ui(locale, NextChange))
+        .aria_keyshortcuts("n F7"),
+      @icons.icon(@icons.icon_arrow_down),
+    ),
+  )
   @html.div(
     class="review-diff-navigation",
     attrs=@html.Attrs::build()
+      .id("review-change-navigation")
       .role("group")
-      .aria_label("Diff change navigation"),
-    [
-      @html.button(
-        type_="button",
-        class="review-nav-button",
-        title="Previous change (Shift+F7)",
-        disabled=!enabled,
-        on_click=dispatch(RevealPreviousReviewDiffChange),
-        attrs=@html.Attrs::build()
-          .data_set("action", "previous-diff-change")
-          .aria_label("Previous change")
-          .aria_keyshortcuts("Shift+F7"),
-        @icons.icon(@icons.icon_arrow_up),
+      .aria_label(ui(locale, DiffNavigation)),
+    controls,
+  )
+}
+
+///|
+fn review_hunk_toggle_button(
+  locale~ : @i18n.Locale = English,
+  dispatch : @cmd.Emit[Msg],
+  hunk_state : ReviewHunkState,
+  disabled : Bool,
+) -> @html.Html {
+  let viewed = hunk_state is ReviewHunkViewed
+  @html.button(
+    type_="button",
+    class=if viewed {
+      "review-badge review-progress reviewed"
+    } else {
+      "review-badge review-progress"
+    },
+    title=if disabled {
+      ui(locale, FileReviewed)
+    } else if viewed {
+      ui(locale, MarkHunkUnviewedShortcut)
+    } else {
+      ui(locale, MarkHunkViewedShortcut)
+    },
+    disabled~,
+    on_click=dispatch(ToggleActiveReviewHunk),
+    attrs=@html.Attrs::build()
+      .aria_label(
+        if disabled {
+          ui(locale, HunkViewed)
+        } else if viewed {
+          ui(locale, UnmarkHunkViewed)
+        } else {
+          ui(locale, MarkHunkViewedLabel)
+        },
+      )
+      .aria_keyshortcuts("m")
+      .aria_pressed(
+        match hunk_state {
+          ReviewHunkUnviewed => "false"
+          ReviewHunkPartial => "mixed"
+          ReviewHunkViewed => "true"
+        },
       ),
-      @html.button(
-        type_="button",
-        class="review-nav-button",
-        title="Next change (F7)",
-        disabled=!enabled,
-        on_click=dispatch(RevealNextReviewDiffChange),
-        attrs=@html.Attrs::build()
-          .data_set("action", "next-diff-change")
-          .aria_label("Next change")
-          .aria_keyshortcuts("F7"),
-        @icons.icon(@icons.icon_arrow_down),
-      ),
-    ],
+    match hunk_state {
+      ReviewHunkUnviewed => ui(locale, MarkViewed)
+      ReviewHunkPartial => "◐ Mark viewed"
+      ReviewHunkViewed => "✓ Viewed"
+    },
   )
 }
 
@@ -2348,31 +3276,36 @@ fn review_diff_navigation(
 /// this explicit pair changes either presentation. File mode preserves the
 /// preference but disables both choices until the next review reveal.
 fn review_diff_layout_toggle(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
 ) -> @html.Html {
-  guard full_diff_available(state, ctx) else {
+  guard review_toolbar_visible(state, ctx) else {
     return @html.span(class="review-layout-control hidden", "")
   }
   let ready = full_diff_ready(state, ctx)
+  let pending = review_controls_pending(state, ctx)
+  let shown_ready = ready || pending
   let inline = state.review_diff_layout == ReviewInline
   @html.div(
-    class=if ready {
+    class=if pending {
+      "review-layout-control pending"
+    } else if ready {
       "review-layout-control"
     } else {
       "review-layout-control disabled"
     },
-    attrs=@html.Attrs::build().role("group").aria_label("Diff layout"),
+    attrs=@html.Attrs::build().role("group").aria_label(ui(locale, DiffLayout)),
     [
       @html.button(
         type_="button",
-        class=if ready && !inline {
+        class=if shown_ready && !inline {
           "review-layout-button active"
         } else {
           "review-layout-button"
         },
-        title="Use side-by-side diff layout",
+        title=ui(locale, SideBySideHint),
         disabled=!ready,
         on_click=if ready && inline {
           dispatch(ToggleReviewDiffLayout)
@@ -2381,18 +3314,18 @@ fn review_diff_layout_toggle(
         },
         attrs=@html.Attrs::build()
           .data_set("layout", "side-by-side")
-          .aria_label("Split diff layout")
-          .aria_pressed((ready && !inline).to_string()),
-        "Split",
+          .aria_label(ui(locale, SplitDiffLayout))
+          .aria_pressed((shown_ready && !inline).to_string()),
+        ui(locale, SplitLabel),
       ),
       @html.button(
         type_="button",
-        class=if ready && inline {
+        class=if shown_ready && inline {
           "review-layout-button active"
         } else {
           "review-layout-button"
         },
-        title="Use unified diff layout",
+        title=ui(locale, UnifiedDiffHint),
         disabled=!ready,
         on_click=if ready && !inline {
           dispatch(ToggleReviewDiffLayout)
@@ -2401,9 +3334,9 @@ fn review_diff_layout_toggle(
         },
         attrs=@html.Attrs::build()
           .data_set("layout", "inline")
-          .aria_label("Unified diff layout")
-          .aria_pressed((ready && inline).to_string()),
-        "Unified",
+          .aria_label(ui(locale, UnifiedDiffLayout))
+          .aria_pressed((shown_ready && inline).to_string()),
+        ui(locale, UnifiedLabel),
       ),
     ],
   )
@@ -2414,24 +3347,24 @@ fn review_diff_layout_toggle(
 /// explorer's cache and filesystem messages, but not its expanded/collapsed
 /// presentation, so it can stay compact over the source viewer.
 fn breadcrumb_picker(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
   directory : @pathx.Relative,
 ) -> @html.Html {
   let label = if directory.is_root() {
-    "Workspace"
+    ui(locale, WorkspaceLabel)
   } else {
     basename(directory)
   }
   let listed = state.children.get(directory)
   let rows : Array[@html.Html] = match listed {
     Some(entries) if entries.is_empty() =>
-      [@html.div(class="breadcrumb-picker-empty", "This folder is empty.")]
-    Some(entries) => {
-      let rows : Array[@html.Html] = []
-      for index, entry in entries {
-        rows.push(
+      [@html.div(class="breadcrumb-picker-empty", ui(locale, EmptyFolder))]
+    Some(entries) =>
+      [
+        for index, entry in entries => {
           breadcrumb_picker_row(
             dispatch,
             ctx,
@@ -2439,20 +3372,19 @@ fn breadcrumb_picker(
             entry,
             index,
             entries.length(),
-          ),
-        )
-      }
-      rows
-    }
+          )
+        }
+      ]
     None if state.loading.contains(directory) =>
-      [@html.div(class="breadcrumb-picker-empty", "Loading…")]
+      [@html.div(class="breadcrumb-picker-empty", ui(locale, LoadingLabel))]
     None =>
       [
         @html.div(
           class="breadcrumb-picker-empty breadcrumb-picker-failed",
-          match state.error {
-            Some(message) => "Could not load this folder: \{message}"
-            None => "Could not load this folder."
+          match state.directory_errors.get(directory) {
+            Some(message) =>
+              dynamic_text(locale, DFolderFailed(message.text(locale)))
+            None => ui(locale, CannotLoadFolder)
           },
         ),
       ]
@@ -2466,7 +3398,7 @@ fn breadcrumb_picker(
     attrs=@html.Attrs::build().id(BreadcrumbPickerId),
     [
       @html.div(class="breadcrumb-picker-heading", [
-        @html.span(class="breadcrumb-picker-heading-icon", icon_folder()),
+        @html.span(class="breadcrumb-picker-heading-icon", @icons.icon_folder()),
         @html.span(class="breadcrumb-picker-title", label),
         @html.span(class="breadcrumb-picker-count", count),
         @html.span(
@@ -2475,12 +3407,14 @@ fn breadcrumb_picker(
           } else {
             "breadcrumb-picker-loading hidden"
           },
-          "Refreshing…",
+          ui(locale, RefreshingLabel),
         ),
       ]),
       @html.div(
         class="breadcrumb-picker-list",
-        attrs=@html.Attrs::build().role("menu").aria_label("Files in \{label}"),
+        attrs=@html.Attrs::build()
+          .role("menu")
+          .aria_label(dynamic_text(locale, DFilesIn(label.to_string()))),
         rows,
       ),
     ],
@@ -2493,10 +3427,12 @@ fn breadcrumb_picker_row(
   ctx : Ctx,
   directory : @pathx.Relative,
   entry : FileEntry,
-  index : Int,
-  total : Int,
+  index : Int32,
+  total : Int32,
 ) -> @html.Html {
-  let selected = !entry.is_dir && ctx.active_file == Some(entry.path)
+  let selected = !entry.is_dir &&
+    ctx.active_file is Some(active) &&
+    ctx.relative(active) == Some(entry.path)
   @html.button(
     type_="button",
     class=if selected {
@@ -2545,18 +3481,11 @@ fn breadcrumb_picker_row(
         }
       }),
     [
-      @html.span(
-        class=if entry.is_dir {
-          "breadcrumb-picker-icon folder"
-        } else {
-          "breadcrumb-picker-icon file"
-        },
-        if entry.is_dir {
-          icon_folder()
-        } else {
-          icon_file()
-        },
-      ),
+      if entry.is_dir {
+        @html.span(class="breadcrumb-picker-icon folder", @icons.icon_folder())
+      } else {
+        workspace_file_icon(entry.name, class="breadcrumb-picker-icon")
+      },
       @html.span(class="breadcrumb-picker-name", entry.name),
       @html.span(
         class=if entry.is_dir {
@@ -2571,63 +3500,11 @@ fn breadcrumb_picker_row(
 }
 
 ///|
-/// Previous/next controls for walking the reviewable Changes queue without
-/// returning to the tree between files. Native buttons remain keyboard
-/// reachable; changed rows additionally support ArrowUp/Down and Home/End.
-fn review_navigation(
-  dispatch : @cmd.Emit[Msg],
-  state : State,
-  ctx : Ctx,
-) -> @html.Html {
-  guard active_review_position(state, ctx) is Some((selected, index, total)) else {
-    return @html.span(class="review-navigation hidden", "")
-  }
-  let previous = review_neighbor(state, selected, -1)
-  let next = review_neighbor(state, selected, 1)
-  @html.div(
-    class="review-navigation",
-    attrs=@html.Attrs::build()
-      .role("group")
-      .aria_label("Changed file navigation"),
-    [
-      @html.button(
-        type_="button",
-        class="review-nav-button",
-        title="Previous changed file",
-        disabled=previous is None,
-        on_click=match previous {
-          Some(previous) => dispatch(ChangedFileSelected(previous))
-          None => @cmd.none
-        },
-        attrs=@html.Attrs::build().aria_label("Previous changed file"),
-        "‹",
-      ),
-      @html.span(
-        class="review-nav-position",
-        attrs=@html.Attrs::build().aria_live("polite"),
-        "\{index + 1} of \{total}",
-      ),
-      @html.button(
-        type_="button",
-        class="review-nav-button",
-        title="Next changed file",
-        disabled=next is None,
-        on_click=match next {
-          Some(next) => dispatch(ChangedFileSelected(next))
-          None => @cmd.none
-        },
-        attrs=@html.Attrs::build().aria_label("Next changed file"),
-        "›",
-      ),
-    ],
-  )
-}
-
-///|
 /// Progress control for the exact Changes row attached to the active review.
 /// Keeping it beside the diff-mode badge makes completion explicit without
 /// turning an ordinary file open into review state.
 fn review_progress(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
@@ -2638,35 +3515,50 @@ fn review_progress(
     files.contains(review.selected) else {
     return @html.span(class="review-badge hidden", "")
   }
-  let reviewed = state.reviewed_changes.contains(review.selected)
+  let progress = state.changed_file_review_state(review.selected)
+  let reviewed = progress is ReviewComplete
   @html.button(
     type_="button",
-    class=if reviewed {
-      "review-badge review-progress reviewed"
-    } else {
-      "review-badge review-progress"
+    class=match progress {
+      ReviewComplete => "review-badge review-progress reviewed"
+      ReviewInProgress => "review-badge review-progress"
+      ReviewUnviewed => "review-badge review-progress"
     },
     title=if reviewed {
-      "Return this changed file to the review queue"
+      ui(locale, ReturnReviewQueue)
     } else {
-      "Mark this changed file as reviewed"
+      ui(locale, MarkChangedReviewed)
     },
     on_click=dispatch(ToggleReviewProgress),
     attrs=@html.Attrs::build()
-      .aria_label("Mark file reviewed")
-      .aria_pressed(reviewed.to_string()),
-    if reviewed {
-      "✓ Reviewed"
-    } else {
-      "Mark reviewed"
+      .aria_label(
+        if reviewed {
+          ui(locale, MarkFileUnreviewed)
+        } else {
+          ui(locale, MarkFileReviewed)
+        },
+      )
+      .aria_pressed(
+        match progress {
+          ReviewComplete => "true"
+          ReviewInProgress => "mixed"
+          ReviewUnviewed => "false"
+        },
+      ),
+    match progress {
+      ReviewComplete => "✓ Reviewed"
+      ReviewInProgress => "◐ In progress"
+      ReviewUnviewed => ui(locale, MarkReviewed)
     },
   )
 }
 
 ///|
 /// Compact review control beside the active path. Textual reviews toggle the
-/// full diff; loading and unavailable reviews retain a non-interactive status.
+/// full diff; unavailable reviews retain a non-interactive status. Loading uses
+/// the delayed overlay so it cannot change the breadcrumb layout.
 fn review_badge(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
@@ -2678,99 +3570,107 @@ fn review_badge(
           match doc.review {
             Some({ view_mode: ReviewDiff, .. }) =>
               (
-                "View file", "Return to the source preview and quick-diff gutter",
-                true, true,
+                ui(locale, ViewFile),
+                ui(locale, ReturnSourcePreview),
+                true,
+                true,
               )
             Some({ view_mode: ReviewSource, .. }) =>
-              (
-                "View full diff", "Open the full diff against the review baseline",
-                true, false,
-              )
-            None => ("", "", false, false)
+              (ui(locale, ViewFullDiff), ui(locale, FullDiffHint), true, false)
+            None => return @html.nothing
           }
         Some(
           {
             state: TabDeleted,
             review: Some({ baseline: ReviewContent(_), .. }),
             ..
-          }
+          },
         ) =>
           (
-            "Deleted · baseline", "Deleted in the working tree; showing the review baseline",
-            false, false,
+            ui(locale, DeletedBaseline),
+            ui(locale, DeletedBaselineHint),
+            false,
+            false,
           )
         Some(
           {
             state: TabReadFailed(_),
             review: Some({ baseline: ReviewContent(_), .. }),
             ..
-          }
+          },
         ) =>
           (
-            "Working unavailable · baseline", "The working-tree file could not be read; showing the review baseline",
-            false, false,
+            ui(locale, WorkingUnavailable),
+            ui(locale, WorkingUnavailableHint),
+            false,
+            false,
           )
         Some({ state: TabBinary, review: Some(_), .. })
         | Some({ state: TabOversized, review: Some(_), .. })
         | Some({ state: TabReadFailed(_), review: Some(_), .. }) =>
           (
-            "Diff unavailable", "The working-tree file cannot be previewed as text",
-            false, false,
-          )
-        Some({ review: Some({ baseline: ReviewLoading, .. }), .. }) =>
-          (
-            "Loading diff…", "Loading the review baseline for comparison", false,
+            ui(locale, DiffUnavailable),
+            ui(locale, NotTextPreview),
+            false,
             false,
           )
+        // Loading is presented only by the delayed, non-layout overlay.
+        Some({ review: Some({ baseline: ReviewLoading, .. }), .. }) =>
+          return @html.nothing
         Some(
           {
             state: TabDeleted,
             review: Some({ baseline: ReviewMissing, .. }),
             ..
-          }
+          },
         ) =>
-          (
-            "Deleted · no baseline", "No review baseline is available to preview",
-            false, false,
-          )
+          (ui(locale, DeletedNoBaseline), ui(locale, NoBaseline), false, false)
         Some({ name, review: Some({ baseline: ReviewContent(_), .. }), .. }) if name.has_suffix(
             ".md",
           ) =>
           (
-            "Rendered · no gutter", "Rendered Markdown does not expose source diff decorations",
-            false, false,
+            ui(locale, RenderedNoGutter),
+            ui(locale, MarkdownGutterHint),
+            false,
+            false,
           )
         Some({ name, review: Some({ baseline: ReviewMissing, .. }), .. }) if name.has_suffix(
             ".md",
           ) =>
           (
-            "Rendered · no gutter", "New Markdown has no review baseline; its rendered preview does not expose diff decorations",
-            false, false,
+            ui(locale, RenderedNoGutter),
+            ui(locale, NewMarkdownHint),
+            false,
+            false,
           )
         Some({ review: Some({ baseline: ReviewContent(_), .. }), .. }) =>
           (
-            "Diff vs baseline", "Quick diff against the review baseline", false,
+            ui(locale, DiffBaseline),
+            ui(locale, QuickDiffBaseline),
+            false,
             false,
           )
         Some({ review: Some({ baseline: ReviewMissing, .. }), .. }) =>
-          (
-            "New · no baseline", "New file compared with an empty review baseline",
-            false, false,
-          )
+          (ui(locale, NewNoBaseline), ui(locale, NewBaselineHint), false, false)
         Some({ review: Some({ baseline: ReviewBinary, .. }), .. }) =>
-          ("Diff unavailable", "The review baseline is binary", false, false)
+          (
+            ui(locale, DiffUnavailable),
+            ui(locale, BinaryBaseline),
+            false,
+            false,
+          )
         Some({ review: Some({ baseline: ReviewOversized, .. }), .. }) =>
-          ("Diff unavailable", "The review baseline is too large", false, false)
+          (ui(locale, DiffUnavailable), ui(locale, LargeBaseline), false, false)
         Some({ review: Some({ baseline: ReviewFailed(message), .. }), .. }) =>
           (
-            "Diff unavailable",
-            "Could not load review baseline: " + message,
+            ui(locale, DiffUnavailable),
+            ui(locale, BaselineFailedPrefix) + message,
             false,
             false,
           )
-        _ => ("", "", false, false)
+        _ => return @html.nothing
       }
-    None => ("", "", false, false)
+    None => return @html.nothing
   }
   if action {
     @html.button(
@@ -2779,13 +3679,13 @@ fn review_badge(
       title~,
       on_click=dispatch(ToggleReviewDiff),
       attrs=@html.Attrs::build()
-        .aria_label("Full diff")
+        .aria_label(ui(locale, FullDiff))
         .aria_pressed(pressed.to_string()),
       text,
     )
   } else {
     @html.span(
-      class=if text.is_empty() { "review-badge hidden" } else { "review-badge" },
+      class="review-badge",
       title~,
       attrs=@html.Attrs::build().role("status").aria_live("polite"),
       text,
@@ -2794,43 +3694,298 @@ fn review_badge(
 }
 
 ///|
-/// One visible hierarchical tree row. `depth` supplies a local CSS variable;
-/// the stylesheet owns the padding property.
+/// A single leading slot holds the disclosure arrow or the file glyph.
 fn tree_row(
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
   entry : FileEntry,
-  depth : Int,
+  depth : Int32,
+  focus : @pathx.Relative?,
 ) -> @html.Html {
-  let indent_style = "--tree-indent: \{8 + depth * 14}px"
-  if entry.is_dir {
-    let chevron = if state.expanded.contains(entry.path) {
-      "▾"
+  let indent_style = "--tree-depth: \{depth}"
+  let expanded = state.expanded.contains(entry.path)
+  let children = [
+    if entry.is_dir {
+      @html.span(
+        class="tree-twistie",
+        attrs=@html.Attrs::build().aria_hidden("true"),
+        @icons.icon_chevron_down(),
+      )
     } else {
-      "▸"
-    }
-    @html.div(
-      class="tree-row tree-dir",
-      style=[indent_style],
-      on_click=dispatch(DirToggle(entry.path)),
-      attrs=@html.Attrs::build().data_set("path", entry.path.0),
-      [
-        @html.span(class="tree-chevron", chevron),
-        @html.span(class="tree-name", entry.name),
-      ],
+      workspace_file_icon(entry.name, class="tree-entry-icon")
+    },
+    @html.span(class="tree-name", entry.name),
+    // Decorative guides never intercept clicks or change the label's slot.
+    @html.span(
+      class="tree-indent-guides",
+      attrs=@html.Attrs::build().aria_hidden("true"),
+      @html.nothing,
+    ),
+  ]
+  let siblings = state.children
+    .get(FileChange::parent(entry.path))
+    .unwrap_or([])
+  let position = siblings.search_by(item => item.path == entry.path)
+  let selected = ctx.active_file is Some(active) &&
+    ctx.relative(active) == Some(entry.path)
+  let attrs = @html.Attrs::build()
+    .id("workspace-tree-\{entry.path.0}")
+    .role("treeitem")
+    .aria_label(entry.name)
+    .aria_level((depth + 1).to_string())
+    .aria_setsize(siblings.length().to_string())
+    .aria_selected(selected.to_string())
+    .data_set("path", entry.path.0)
+    .data_set("context-file", entry.path.0)
+    .tabindex(if focus == Some(entry.path) { 0 } else { -1 })
+    .on_focus(_ => dispatch(TreeFocused(entry.path)))
+    .on_keydown(event => {
+      if event.alt_key() || event.ctrl_key() || event.meta_key() {
+        return @cmd.none
+      }
+      let action = tree_key_action(state, entry, event.key())
+      if action is Some(_) {
+        event.prevent_default()
+      }
+      match action {
+        Some(TreeMove(path)) => focus_tree_after_render(Some(path))
+        Some(TreeToggle) => dispatch(DirToggle(entry.path))
+        Some(TreeOpen) =>
+          dispatch(FileSelected(path=entry.path, name=entry.name))
+        Some(TreeStay) | None => @cmd.none
+      }
+    })
+  let attrs = if position is Some(position) {
+    attrs.aria_posinset((position + 1).to_string())
+  } else {
+    attrs
+  }
+  let attrs = if entry.is_dir {
+    attrs.aria_expanded(expanded.to_string())
+  } else if ctx.root() is Some(root) {
+    attrs.data_set(
+      "context-workspace-file",
+      @resource.join_relative(root, entry.path).to_string(),
     )
   } else {
-    @html.div(
-      class=if ctx.active_file == Some(entry.path) {
-        "tree-row tree-file selected"
-      } else {
-        "tree-row tree-file"
-      },
-      style=[indent_style],
-      on_click=dispatch(FileSelected(path=entry.path, name=entry.name)),
-      attrs=@html.Attrs::build().data_set("path", entry.path.0),
-      [@html.span(class="tree-name", entry.name)],
-    )
+    attrs
   }
+  @html.div(
+    class=if entry.is_dir {
+      "tree-row tree-dir"
+    } else if selected {
+      "tree-row tree-file selected"
+    } else {
+      "tree-row tree-file"
+    },
+    style=[indent_style],
+    attrs~,
+    on_click=@cmd.batch([
+      focus_tree_after_render(Some(entry.path)),
+      if entry.is_dir {
+        dispatch(DirToggle(entry.path))
+      } else {
+        dispatch(FileSelected(path=entry.path, name=entry.name))
+      },
+    ]),
+    children,
+  )
+}
+
+///|
+fn workspace_file_icon(name : String, class~ : String) -> @html.Html {
+  let hidden = @html.Attrs::build().aria_hidden("true")
+  let lower = name.to_lower()
+  let icon = match lower {
+    _ if lower.has_suffix(".mbt") =>
+      return @html.span(
+        class=class + " moonbit-file",
+        attrs=hidden,
+        @html.nothing,
+      )
+    "moon.mod" | "moon.mod.json" => @icons.icon_extensions()
+    "moon.pkg" | "moon.pkg.json" => @icons.icon_package()
+    _ if lower.has_suffix(".md") || lower.has_suffix(".markdown") =>
+      @html.span(class="codicon codicon-markdown", "")
+    _ =>
+      @icons.codicon(
+        @workspace_file_ref.file_icon_path(@workspace_file_ref.file_kind(name)),
+      )
+  }
+  @html.span(class~, attrs=hidden, [icon])
+}
+
+///|
+fn review_filter_controls(
+  locale~ : @i18n.Locale = English,
+  dispatch : @cmd.Emit[Msg],
+  state : State,
+) -> @html.Html {
+  @html.div(class="review-filter-controls", [
+    @html.div(
+      class="review-filter-scope",
+      attrs=@html.Attrs::build().id("review-filter-scope"),
+      match state.git_graph_selected {
+        Some(commit) => ui(locale, FilteringCommit) + short_commit(commit)
+        None => ui(locale, FilteringWorkingTree)
+      },
+    ),
+    @html.div(class="review-path-filter", [
+      @html.input(
+        class="field-surface",
+        input_type=@html.InputType::Text,
+        value=state.change_path_filter,
+        placeholder=ui(locale, FilterFilesPath),
+        on_input=dispatch.map(value => ChangePathFilterChanged(value)),
+        attrs=@html.Attrs::build()
+          .id("review-path-filter-input")
+          .data_set("focus-owner", "")
+          .aria_describedby("review-filter-scope")
+          .aria_label(ui(locale, FilterChangedPath))
+          .on_keydown(event => {
+            if event.key() == "Escape" && !state.change_path_filter.is_empty() {
+              event.prevent_default()
+              event.stop_propagation()
+              dispatch(ChangePathFilterChanged(""))
+            } else {
+              @cmd.none
+            }
+          }),
+      ),
+      change_extension_filter(locale~, dispatch, state),
+      @html.button(
+        class="button secondary small",
+        disabled=state.change_path_filter.is_empty() &&
+          state.change_extensions is None,
+        on_click=@cmd.batch([
+          dispatch(ChangeFiltersCleared),
+          focus_change_filter_after_render(),
+        ]),
+        attrs=@html.Attrs::build().aria_label(ui(locale, ClearFilters)),
+        ui(locale, ClearLabel),
+      ),
+    ]),
+    match review_filter_inventory(state) {
+      Some(files) if !state.change_path_filter.is_empty() ||
+        state.change_extensions is Some(_) => {
+        let filter = state.review_file_filter()
+        let count = files.count_if(file => {
+          filter.matches(file.path, file.original)
+        })
+        @html.div(
+          class="review-filter-count",
+          attrs=@html.Attrs::build().role("status"),
+          dynamic_text(
+            locale,
+            DShowingFiles(count.to_string(), files.length().to_string()),
+          ),
+        )
+      }
+      _ => @html.nothing
+    },
+  ])
+}
+
+///|
+fn focus_change_filter_after_render() -> @cmd.Cmd {
+  @cmd.custom_cmd(
+    _ => {
+      if @dom.document()
+        .get_element_by_id("review-path-filter-input")
+        .to_option()
+        is Some(input) &&
+        input.to_html_element() is Some(element) {
+        element.focus()
+      }
+    },
+    kind=@cmd.after_render,
+  )
+}
+
+///|
+fn change_extension_filter(
+  locale~ : @i18n.Locale = English,
+  dispatch : @cmd.Emit[Msg],
+  state : State,
+) -> @html.Html {
+  let options = change_extension_options(state)
+  let label = match state.change_extensions {
+    None => ui(locale, FileTypes)
+    Some(selected) if selected.is_empty() => ui(locale, NoFileTypes)
+    Some(selected) =>
+      selected.map(value => extension_label(locale~, value)).join(", ")
+  }
+  @html.div(class="review-type-filter", [
+    @html.button(
+      class="button secondary small review-type-trigger",
+      disabled=review_filter_inventory(state) is None,
+      title=label,
+      attrs=@html.Attrs::build()
+        .id("review-file-types-trigger")
+        .aria_label(
+          ui(locale, FilterExtensionPrefix) +
+          (if state.change_extensions is None {
+            ui(locale, AllFileTypes)
+          } else {
+            label
+          }),
+        )
+        .aria_describedby("review-filter-scope")
+        .aria_haspopup("dialog")
+        .aria_controls("review-file-types")
+        .attribute("popovertarget", "review-file-types"),
+      [
+        @html.span(class="review-type-label", label),
+        @icons.icon(@icons.icon_chevron_down),
+      ],
+    ),
+    @html.div(
+      class="review-type-options",
+      attrs=@html.Attrs::build()
+        .id("review-file-types")
+        .popover("auto")
+        .role("dialog")
+        .aria_label(ui(locale, FileTypes)),
+      [
+        @html.div(class="review-type-heading", ui(locale, FileTypes)),
+        ..options.map(option => {
+          @html.label(class="review-type-option", [
+            @html.input(
+              input_type=@html.InputType::Checkbox,
+              checked=state.change_extensions is None ||
+                (
+                  state.change_extensions is Some(selected) &&
+                  selected.contains(option.0)
+                ),
+              on_change=dispatch.map(_ => ChangeExtensionToggled(option.0)),
+              attrs=@html.Attrs::build().aria_label(
+                extension_label(locale~, option.0),
+              ),
+            ),
+            @html.span(extension_label(locale~, option.0)),
+            @html.span(class="review-type-count", option.1.to_string()),
+          ])
+        }),
+        if options.is_empty() {
+          @html.div(ui(locale, NoChangedTypes))
+        } else {
+          @html.nothing
+        },
+      ],
+    ),
+  ])
+}
+
+///|
+fn review_git_layout(
+  locale~ : @i18n.Locale = English,
+  dispatch : @cmd.Emit[Msg],
+  state : State,
+  ctx : Ctx,
+) -> @html.Html {
+  @html.div(class="review-filter-layout", [
+    review_filter_controls(locale~, dispatch, state),
+    review_git_sections(locale~, dispatch, state, ctx),
+  ])
 }

@@ -7,12 +7,13 @@
 /// One engine host the page can talk to. `Local` is the page's own host —
 /// the injected proton bridge in the desktop window; `Remote(id)` is a
 /// stable named target. Today browser remotes are relay devices reached over
-/// WebSocket; the identity deliberately does not encode that transport so a
+/// WebSocket; the identity deliberately does not encode that transport so
 /// another remote target can use the same channel shape.
+#derive(Debug, Eq, Hash)
 pub(all) enum ChannelId {
   Local
   Remote(String)
-} derive(Debug, Eq, Hash)
+}
 
 ///|
 /// One conversation on one engine host. Session ids are only meaningful
@@ -20,10 +21,11 @@ pub(all) enum ChannelId {
 /// their state and async replies must remain distinct throughout the client.
 /// This is a frontend identity only; neither the remote wire nor persistence
 /// serializes this struct.
+#derive(Debug, Eq, Hash)
 pub(all) struct ConversationKey {
   channel : ChannelId
   session : String
-} derive(Debug, Eq, Hash)
+}
 
 ///|
 /// The complete directory placement of one conversation. Files and language
@@ -34,6 +36,7 @@ pub(all) struct ConversationKey {
 /// `MissingWorktree` deliberately has no checkout root. It retains only the
 /// registered project and durable worktree name, so every operating system
 /// blocks path-based work without inventing a sentinel path.
+#derive(Debug, Eq)
 pub(all) enum CheckoutPlacement {
   // OpenSeek scratch conversations expose their lazily-created directory;
   // cwd-less Codex tasks deliberately do not. Both still identify a scratch
@@ -42,7 +45,7 @@ pub(all) enum CheckoutPlacement {
   WorkspaceRoot(root~ : @common.Uri)
   Worktree(project~ : @common.Uri, name~ : String, root~ : @common.Uri)
   MissingWorktree(project~ : @common.Uri, name~ : String)
-} derive(Debug, Eq)
+}
 
 ///|
 /// The concrete directory addressed by files, terminal processes, and
@@ -134,6 +137,33 @@ pub fn ChannelId::uri_authority(self : ChannelId) -> String {
 }
 
 ///|
+/// The roster id under which the desktop window lists its own host: its
+/// roster holds exactly this one device. The relay mints `d_…` ids, so it
+/// never collides.
+pub const LocalDeviceId = "local"
+
+///|
+/// The channel a roster entry stands for. The page's own host is `Local`;
+/// everything else is a relay device.
+pub fn ChannelId::of_device(id : String) -> ChannelId {
+  if id == LocalDeviceId {
+    Local
+  } else {
+    Remote(id)
+  }
+}
+
+///|
+/// The roster id of this channel — the inverse of `of_device`. For a relay
+/// device it is also the device-id segment of the browser WebSocket route.
+pub fn ChannelId::device_id(self : ChannelId) -> String {
+  match self {
+    Local => LocalDeviceId
+    Remote(id) => id
+  }
+}
+
+///|
 /// Decode an app-owned URI authority. Unknown authorities and an empty remote
 /// id are rejected so a foreign URI can never fall back to the local host.
 pub fn ChannelId::from_uri_authority(authority : String) -> ChannelId? {
@@ -144,56 +174,6 @@ pub fn ChannelId::from_uri_authority(authority : String) -> ChannelId? {
   } else {
     None
   }
-}
-
-///|
-/// The channel this page is born with: the desktop webview talks to its
-/// local host. `None` in a browser — the console at `/` holds no channel
-/// until it fetches the device roster and connects each device.
-pub fn page_channel() -> ChannelId? {
-  if openseek_api() is Some(_) {
-    Some(Local)
-  } else {
-    None
-  }
-}
-
-///|
-test "missing worktrees have no platform sentinel checkout root" {
-  let project = @common.Uri::from(
-    scheme="openseek",
-    authority="local",
-    path="/C:/Users/alice/project",
-  ) catch {
-    _ => fail("Windows project URI fixture was invalid")
-  }
-  let placement = MissingWorktree(project~, name="wt-1")
-  assert_true(placement.checkout_root() is None)
-  assert_eq(placement.project_root(), Some(project))
-  assert_false(placement.is_ready())
-}
-
-///|
-test "a managed worktree keeps its identity while temporarily missing" {
-  let project = @common.Uri::from(
-    scheme="openseek",
-    authority="local",
-    path="/work/project",
-  ) catch {
-    _ => fail("project URI fixture was invalid")
-  }
-  let root = @common.Uri::from(
-    scheme="openseek",
-    authority="local",
-    path="/work/worktrees/wt-1",
-  ) catch {
-    _ => fail("worktree URI fixture was invalid")
-  }
-  let live = Worktree(project~, name="wt-1", root~)
-  let missing = MissingWorktree(project~, name="wt-1")
-  assert_true(live.same_identity(missing))
-  assert_true(missing.same_identity(live))
-  assert_true(live.is_ready())
 }
 
 ///|

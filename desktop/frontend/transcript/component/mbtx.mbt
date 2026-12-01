@@ -4,7 +4,8 @@
 // shows the recorded JSON: the program arrives as one long line with every
 // newline spelled `\n`, so the one field a reader came for is the one field
 // they cannot read. The card below lifts `source` out as verbatim program text
-// and states the call's remaining arguments as chips above it.
+// and states the call's remaining arguments as chips above it. Saved-script
+// calls display the filename as plain text in their own Filename view.
 //
 // Nothing is hidden by that: the payload as the model actually sent it stays a
 // click away in the neighboring Original JSON tab. So the card is free to show
@@ -16,10 +17,19 @@
 // tool `is_error` means the run failed, not that the arguments were refused.
 
 ///|
+priv enum MbtxProgram {
+  Source(String)
+  Filename(String)
+  Save(String, String)
+}
+
+///|
 /// A recorded `mbtx` call, decoded for display.
 priv struct MbtxCall {
-  /// The `.mbtx` program, exactly as the model sent it.
-  source : String
+  program : MbtxProgram
+  // The `args` array as written, already validated as strings, for the card
+  // to print verbatim.
+  args : Json?
   /// The call's other scalar arguments, as `key: value` chip text.
   chips : Array[String]
 }
@@ -27,7 +37,7 @@ priv struct MbtxCall {
 ///|
 /// Decode recorded `mbtx` arguments, or `None` when they are not a call
 /// this card can show: past the shared payload bound, not JSON, not an object,
-/// or carrying no program to display.
+/// or carrying no unambiguous program to display.
 ///
 /// Deliberately more permissive than the tool's own decoder — it does not
 /// re-check the target name, or that `warning` is `on`/`off`. Whether the call
@@ -36,10 +46,13 @@ priv struct MbtxCall {
 /// An argument with an unexpected value therefore still shows, as its own
 /// chip, which is what a reader looking at a rejected call needs to see.
 fn decode_mbtx_call(arguments : String) -> MbtxCall? {
-  guard card_fields(arguments) is Some(fields) &&
-    fields.get("source") is Some(String(source)) &&
-    !source.is_blank() else {
-    return None
+  guard card_fields(arguments) is Some(fields) else { return None }
+  let program = match (fields.get("source"), fields.get("filename")) {
+    (Some(String(source)), None) if !source.is_blank() => Source(source)
+    (None, Some(String(filename))) if !filename.is_blank() => Filename(filename)
+    (Some(String(source)), Some(String(filename))) if !source.is_blank() &&
+      !filename.is_blank() => Save(source, filename)
+    _ => return None
   }
   let chips = scalar_chips(
     fields,
@@ -47,9 +60,14 @@ fn decode_mbtx_call(arguments : String) -> MbtxCall? {
     // removed `run_in_background` last so transcripts recorded by older
     // versions remain readable; new calls never emit it.
     known=["target", "cwd", "escalated", "warning", "run_in_background"],
-    dramatized=["source"],
+    dramatized=["source", "filename", "args"],
   )
-  Some({ source, chips, })
+  let args = match fields.get("args") {
+    Some(Array(values) as args) if values.all(value => value is String(_)) =>
+      Some(args)
+    _ => None
+  }
+  Some({ program, args, chips, })
 }
 
 ///|
@@ -64,51 +82,52 @@ fn decode_mbtx_call(arguments : String) -> MbtxCall? {
 /// after its skip marker. Cost stays bounded without it — `card_fields`
 /// refuses payloads past the shared card ceiling, and the numbered renderer
 /// clamps a degenerate line count itself, keeping true numbers on the tail.
-fn mbtx_card(arguments : String) -> @html.Html? {
+fn mbtx_card(
+  locale~ : @i18n.Locale = English,
+  arguments : String,
+) -> (String, @html.Html)? {
   guard decode_mbtx_call(arguments) is Some(call) else { return None }
+  let (label, content) = match call.program {
+    Save(source, filename) =>
+      (
+        ui(locale, SaveRun),
+        @html.div([
+          @html.pre(class="tool-card-original-json", filename),
+          @html.pre(class="moonbit-source", [
+            @syntax_html.moonbit_numbered_source(source),
+          ]),
+        ]),
+      )
+    Source(source) =>
+      (
+        ui(locale, SourceLabel),
+        @html.pre(class="moonbit-source", [
+          @syntax_html.moonbit_numbered_source(source),
+        ]),
+      )
+    Filename(filename) =>
+      (
+        ui(locale, FilenameLabel),
+        @html.pre(class="tool-card-original-json", filename),
+      )
+  }
+  let args = match call.args {
+    Some(args) =>
+      @html.pre(class="tool-card-original-json", args.stringify(indent=2))
+    None => @html.nothing
+  }
   Some(
-    @html.div(class="mbtx-args", [
-      chip_row(call.chips),
-      @html.pre(class="moonbit-source", [
-        @syntax_html.moonbit_numbered_source(call.source),
-      ]),
-    ]),
+    (label, @html.div(class="mbtx-args", [chip_row(call.chips), content, args])),
   )
 }
 
 ///|
-/// The failure stage a finished `mbtx` call reports, read from its brief —
-/// the display-only caption the engine persists for renderers. The staged
-/// wasm engine writes `mbtx (build failed, exit=N)` / `mbtx (build timeout)`
-/// / `mbtx (build fault)` for build-phase failures and `mbtx (exit=N)` for a
-/// program that built and then failed.
-///
-/// One accepted imprecision, by explicit owner decision (no backwards
-/// compatibility for old transcripts): a WASM failure recorded before the
-/// staged engine carries the same `mbtx (exit=N)` brief whichever stage
-/// failed, and reads here as a runtime error. Disambiguating it would need a
-/// new engine brief shape or a recording-version gate — complexity spent
-/// entirely on sessions that predate the label. The build shapes carry no
-/// such ambiguity: only the staged engine ever wrote them.
+/// The engine names the phase in failed staged runs; status and exit codes
+/// belong to the outcome and output, respectively. Single-shot targets do
+/// not claim a phase.
 priv enum MbtxFailureStage {
   BuildError
   RuntimeError
-}
-
-///|
-/// Whether the recorded call took the staged wasm path — the only path whose
-/// `mbtx (exit=N)` brief is a RUN-stage claim. A single-shot target's one
-/// exit code covers both stages (the engine's own tests pin that its report
-/// claims neither), so those rows must keep the generic word. The target is
-/// read from the call's own arguments; absent means the wasm default, and an
-/// unreadable payload conservatively claims nothing.
-fn mbtx_staged_target(arguments : String?) -> Bool {
-  guard arguments is Some(arguments) else { return false }
-  guard card_fields(arguments) is Some(fields) else { return false }
-  match fields.get("target") {
-    None | Some(String("wasm")) | Some(Null) => true
-    _ => false
-  }
 }
 
 ///|
@@ -116,65 +135,81 @@ fn mbtx_failure_stage(
   name : String,
   brief : String?,
   is_error : Bool,
-  arguments : String?,
 ) -> MbtxFailureStage? {
-  guard is_error && name == "mbtx" && brief is Some(brief) else { return None }
-  // The build shapes are unambiguous by construction: only the staged engine
-  // writes them. The exit shape is a run-stage claim only where staging ran.
-  if brief.has_prefix("mbtx (build") {
-    Some(BuildError)
-  } else if brief.has_prefix("mbtx (exit=") && mbtx_staged_target(arguments) {
-    Some(RuntimeError)
-  } else {
-    None
+  guard is_error && name == "mbtx" else { return None }
+  match brief {
+    Some("mbtx build") => Some(BuildError)
+    Some("mbtx run") => Some(RuntimeError)
+    _ => None
   }
 }
 
 ///|
-/// The literal word beside a failed row's label — only where it ADDS one.
-/// `brief_shown` says whether this row's label IS the brief: there a
-/// build-stage marker would repeat the label verbatim ("mbtx (build failed,
-/// exit=1) build error"), so the row says its state through the brief itself,
-/// restyled amber by `failure_stage_class`. A result row labeled
-/// "Tool error · mbtx" shows no brief, so it keeps the "build error" word —
-/// in a parallel burst the result rows sit apart from their requests, and
-/// amber alone must not carry the stage there. A runtime marker always
-/// stays: "exit=1" never names the stage. Every other failed row keeps the
-/// generic word.
+/// Result rows name the failure stage, since parallel calls can separate them
+/// from their requests. Without recorded arguments, the result's label is its
+/// brief, which already names build failures. mbtx request rows use their
+/// status icon instead.
 fn failure_marker(
+  locale~ : @i18n.Locale = English,
   name : String,
   brief : String?,
   is_error : Bool,
   arguments : String?,
-  brief_shown~ : Bool,
 ) -> @html.Html? {
   guard is_error else { return None }
-  match mbtx_failure_stage(name, brief, is_error, arguments) {
+  match mbtx_failure_stage(name, brief, is_error) {
+    Some(BuildError) if arguments is None => None
     Some(BuildError) =>
-      if brief_shown {
-        None
-      } else {
-        Some(
-          @html.span(class="tool-call-failed tool-stage-build", "build error"),
-        )
-      }
+      Some(
+        @html.span(
+          class="tool-call-failed tool-stage-build",
+          match locale {
+            SimplifiedChinese => "构建错误"
+            TraditionalChinese => "構建錯誤"
+            Japanese => "ビルドエラー"
+            English => "build error"
+            Spanish => "error de compilación"
+          },
+        ),
+      )
     Some(RuntimeError) =>
-      Some(@html.span(class="tool-call-failed tool-stage-run", "runtime error"))
-    None => Some(@html.span(class="tool-call-failed", "failed"))
+      Some(
+        @html.span(
+          class="tool-call-failed tool-stage-run",
+          match locale {
+            SimplifiedChinese => "运行错误"
+            TraditionalChinese => "執行錯誤"
+            Japanese => "実行エラー"
+            English => "runtime error"
+            Spanish => "error de ejecución"
+          },
+        ),
+      )
+    None =>
+      Some(
+        @html.span(
+          class="tool-call-failed",
+          match locale {
+            SimplifiedChinese => "失败"
+            TraditionalChinese => "失敗"
+            Japanese => "失敗"
+            English => "failed"
+            Spanish => "falló"
+          },
+        ),
+      )
   }
 }
 
 ///|
 /// The stage modifier for a failed row's container class: build failures read
-/// amber (the fix lives in the source, and their brief carries the literal
-/// stage words), runtime failures keep the error red.
+/// amber (the fix lives in the source), runtime failures keep the error red.
 fn failure_stage_class(
   name : String,
   brief : String?,
   is_error : Bool,
-  arguments : String?,
 ) -> String {
-  match mbtx_failure_stage(name, brief, is_error, arguments) {
+  match mbtx_failure_stage(name, brief, is_error) {
     Some(BuildError) => " stage-build"
     Some(RuntimeError) | None => ""
   }

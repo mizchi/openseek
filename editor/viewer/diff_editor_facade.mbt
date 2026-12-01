@@ -16,21 +16,36 @@ pub fn DiffEditorModel::DiffEditorModel(
 ///|
 /// The exact modified model range passed to one diff navigation reveal.
 /// MultiDiff hosts can re-measure this range after their item layout settles.
+#derive(Eq, Debug)
 pub(all) struct DiffEditorRevealEvent {
   modified_range : @base_common.Range
-} derive(Eq, Debug)
+}
 
 ///|
+/// One F7/Shift+F7 hunk, retaining only its real changed mappings. Joined
+/// unchanged context remains an internal navigation detail.
+pub(all) struct DiffHunk {
+  members : Array[@diff.DetailedLineRangeMapping]
+}
+
+///|
+fn DiffHunk::from_internal(hunk : @diff_editor.DiffHunk) -> DiffHunk {
+  { members: hunk.members.copy(), }
+}
+
+///|
+#derive(Eq, Debug)
 pub(all) enum DiffEditorLayout {
   SideBySide
   Inline
-} derive(Eq, Debug)
+}
 
 ///|
+#derive(Eq, Debug)
 pub(all) enum DiffWordWrap {
   Inherit
   Off
-} derive(Eq, Debug)
+}
 
 ///|
 /// Public construction options for the comparison widget. Standalone editor
@@ -53,20 +68,20 @@ struct DiffEditorOptions {
 
 ///|
 pub fn DiffEditorOptions::DiffEditorOptions(
-  editor_options? : ViewerOptions = ViewerOptions::default().with_soft_wrap(
+  editor_options~ : ViewerOptions = ViewerOptions::default().with_soft_wrap(
     true,
   ),
-  layout? : DiffEditorLayout = SideBySide,
-  automatic_inline? : Bool = true,
-  automatic_inline_width? : Double = 900.0,
-  sash_enabled? : Bool = true,
-  split_ratio? : Double = 0.5,
-  diff_word_wrap? : DiffWordWrap = Inherit,
-  overview_ruler? : Bool = true,
-  render_indicators? : Bool = true,
-  render_markdown_comments? : Bool = true,
-  handle_mouse_wheel? : Bool = true,
-  ignore_trim_whitespace? : Bool = true,
+  layout~ : DiffEditorLayout = SideBySide,
+  automatic_inline~ : Bool = true,
+  automatic_inline_width~ : Double = 900.0,
+  sash_enabled~ : Bool = true,
+  split_ratio~ : Double = 0.5,
+  diff_word_wrap~ : DiffWordWrap = Inherit,
+  overview_ruler~ : Bool = true,
+  render_indicators~ : Bool = true,
+  render_markdown_comments~ : Bool = true,
+  handle_mouse_wheel~ : Bool = true,
+  ignore_trim_whitespace~ : Bool = true,
 ) -> DiffEditorOptions {
   {
     editor_options,
@@ -169,7 +184,7 @@ struct DiffEditor {
 pub fn DiffEditor::create(
   host : @rdom.Element,
   services? : ViewerServices,
-  options? : DiffEditorOptions = DiffEditorOptions::default(),
+  options~ : DiffEditorOptions = DiffEditorOptions::default(),
   provider? : &@diff.DocumentDiffProvider,
 ) -> DiffEditor {
   let (provider, owned_line_provider) = match provider {
@@ -281,7 +296,8 @@ pub fn DiffEditor::get_max_scroll_left(self : DiffEditor) -> Double {
 }
 
 ///|
-/// Set the shared horizontal offset of both diff panes.
+/// Set the shared horizontal offset through the pane with the larger overflow.
+/// The other pane follows and clamps at its own limit.
 pub fn DiffEditor::set_scroll_left(
   self : DiffEditor,
   scroll_left : Double,
@@ -305,6 +321,24 @@ pub fn DiffEditor::on_did_update_diff(
   listener : () -> Unit,
 ) -> @base_common.Disposable {
   self.widget.on_did_update_diff(listener)
+}
+
+///|
+pub fn DiffEditor::get_hunks(self : DiffEditor) -> Array[DiffHunk] {
+  self.widget.get_hunks().map(DiffHunk::from_internal)
+}
+
+///|
+pub fn DiffEditor::get_active_hunk_index(self : DiffEditor) -> Int32? {
+  self.widget.get_active_hunk_index()
+}
+
+///|
+pub fn DiffEditor::on_did_change_active_hunk(
+  self : DiffEditor,
+  listener : (Int32?) -> Unit,
+) -> @base_common.Disposable {
+  self.widget.on_did_change_active_hunk(listener)
 }
 
 ///|
@@ -383,3 +417,79 @@ pub extend DiffWordWrap with Eq::{equal, not_equal}
 
 ///|
 pub extend DiffWordWrap with Debug::{to_repr}
+
+///|
+/// Attach host-owned controls to each hunk. Replaces previous controls; passing
+/// None removes them. The callback receives the current zero-based hunk index.
+pub fn DiffEditor::set_hunk_action_renderer(
+  self : DiffEditor,
+  renderer : ((Int32) -> @rdom.Element?)?,
+) -> Unit {
+  self.widget.set_hunk_action_renderer(renderer)
+}
+
+///|
+/// Current hunk bounds in viewport pixels, including pure deletion space.
+pub fn DiffEditor::get_hunk_viewport_bounds(
+  self : DiffEditor,
+  index : Int32,
+) -> (Double, Double)? {
+  self.widget.get_hunk_viewport_bounds(index)
+}
+
+///|
+/// Select a hunk without moving focus, cursor, or scroll. Navigation continues
+/// from this hunk. Outer-scroll hosts use this to track the reading position.
+pub fn DiffEditor::select_hunk(self : DiffEditor, index : Int32) -> Unit {
+  self.widget.select_hunk(index)
+}
+
+///|
+/// A host-rendered DOM block anchored after a line on either diff side.
+/// on_layout receives Some((client left, top, width)), or None when hidden. The
+/// host retains DOM ownership; the editor reserves and measures its space.
+/// In unified layout an original-side block follows its deleted hunk. Keep
+/// node identity stable across content edits so native focus is preserved.
+pub(all) struct DiffLineWidget {
+  original : Bool
+  line : Int32
+  node : @rdom.Element
+  on_layout : ((Double, Double, Double)?) -> Unit
+}
+
+///|
+pub fn DiffEditor::set_line_widgets(
+  self : DiffEditor,
+  widgets : Array[DiffLineWidget],
+) -> Unit {
+  self.widget.set_line_widgets(
+    widgets.map(widget => {
+      original: widget.original,
+      line: widget.line,
+      node: widget.node,
+      on_layout: widget.on_layout,
+    }),
+  )
+}
+
+///|
+/// Install an action for the hovered model line (original side, line number).
+/// The callback is host policy; no comment or remote-service state is stored.
+/// An optional predicate restricts the affordance and is rechecked on click.
+pub fn DiffEditor::set_line_action(
+  self : DiffEditor,
+  action : ((Bool, Int32) -> Unit)?,
+  allowed? : (Bool, Int32) -> Bool,
+) -> Unit {
+  self.widget.set_line_action(action, allowed?)
+}
+
+///|
+/// Permit unified layout below the host's minimum usable split width.
+pub fn DiffEditorOptions::with_automatic_inline(
+  self : DiffEditorOptions,
+  enabled : Bool,
+  width~ : Double = 900.0,
+) -> DiffEditorOptions {
+  { ..self, automatic_inline: enabled, automatic_inline_width: width, }
+}

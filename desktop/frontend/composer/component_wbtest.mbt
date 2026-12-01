@@ -5,22 +5,28 @@ fn Input::fixture(task : String) -> Input {
     session: "composer-test",
   }
   {
-    identity: { owner, archive_generation: 0, },
-    draft: { task, mentions: [], },
-    run: None,
+    identity: { owner: @interop.Host(owner), archive_generation: 0, },
+    draft: { images: [], task, mentions: [], },
     turn_id: None,
     goal: { draft: None, standing: None, pending: None, },
     slash_commands: [],
+    shell_available: false,
+    history: [],
     root: Some(@common.Uri::file("/workspace")),
+    cloud_access: None,
+    staged_attachments: [],
     installed_skills: [],
     context_generation: 0,
     submission_sequence: 0,
-    retirements: [],
+    entry_changes: [],
+    prediction_source: None,
+    prediction: None,
     file_candidates: [],
     open_files: [],
     active_file: None,
     file_index: FileIndexReady(epoch=0, truncated=false),
     presentation: {
+      images_enabled: false,
       context: [],
       status: [],
       placeholder: "Prompt",
@@ -41,7 +47,7 @@ fn Action::test_emit() -> @cmd.Emit[Action] {
 }
 
 ///|
-fn[T] Menu::length(self : Menu[T]) -> Int {
+fn[T] Menu::length(self : Menu[T]) -> Int32 {
   self.items.length()
 }
 
@@ -64,6 +70,46 @@ test "a running draft keeps Stop beside Steer" {
     .active(input)
     .action_buttons(Msg::test_emit(), Action::test_emit(), input)
   assert_eq(actions.map(action => action.id), ["stop", "send"])
+}
+
+///|
+test "a run that cannot take a follow-up yet keeps the submit action in Send's place" {
+  let base = Input::fixture("follow up as the run starts")
+  let buttons = (action : PrimaryAction) => {
+    let input = {
+      ..base,
+      presentation: { ..base.presentation, primary_action: action, },
+    }
+    Model(input)
+    .active(input)
+    .action_buttons(Msg::test_emit(), Action::test_emit(), input)
+    .map(button => (button.id, button.disabled))
+  }
+  assert_eq(buttons(Send(available=false)), [("send", true)])
+  // Stop is added before the submit action; it never takes the place a press
+  // aimed at Send lands on.
+  assert_eq(
+    buttons(
+      Running(
+        steer_available=false,
+        can_stop=true,
+        submit=Steer,
+        queue_available=false,
+      ),
+    ),
+    [("stop", false), ("send", true)],
+  )
+  assert_eq(
+    buttons(
+      Running(
+        steer_available=true,
+        can_stop=true,
+        submit=Steer,
+        queue_available=true,
+      ),
+    ),
+    [("stop", false), ("send", false)],
+  )
 }
 
 ///|
@@ -96,7 +142,7 @@ test "each conversation keeps an independent local draft" {
   }
   let second = {
     ..first,
-    identity: { owner: second_owner, archive_generation: 0, },
+    identity: { owner: @interop.Host(second_owner), archive_generation: 0, },
   }
   let (with_first, _) = Model(first).update(
     first,
@@ -123,10 +169,10 @@ test "background retirement prevents an old draft from reviving" {
     Msg::test_emit(),
     Action::test_emit(),
   )
-  let retired = { ..input, retirements: [input.identity.owner], }
+  let retired = { ..input, entry_changes: [Retire(input.identity.owner)], }
   let (without_old, _) = drafted.update(
     retired,
-    EntriesRetired,
+    EntriesChanged,
     Msg::test_emit(),
     Action::test_emit(),
   )
@@ -164,6 +210,97 @@ test "file completion accepts a local candidate inside the component" {
     draft.mentions ==
     [{ ref_: @mention_context.File(path="src/main.mbt"), range: None, }],
   )
+}
+
+///|
+test "a prompt slash command stays a command until sent, then sends its prompt" {
+  let input = {
+    ..Input::fixture(""),
+    slash_commands: [
+      {
+        label: "/review",
+        detail: "",
+        command: "review",
+        prompt: Some("Review it.\nFocus:"),
+      },
+    ],
+  }
+  let emitted : Array[Action] = []
+  let actions = @cmd.Emit(action => {
+    emitted.push(action)
+    @cmd.none
+  })
+  let (typed, _) = Model(input).update(
+    input,
+    TextChanged("/rev"),
+    Msg::test_emit(),
+    actions,
+  )
+  let (accepted, _) = typed.update(
+    input,
+    CompletionAccept,
+    Msg::test_emit(),
+    actions,
+  )
+  inspect(accepted.active(input).draft.task, content="/review ")
+  // Nothing runs on accepting it: the user adds a focus and sends.
+  assert_true(emitted.all(action => !(action is SlashCommand(..))))
+  fn sent(task) raise {
+    emitted.clear()
+    let (focused, _) = accepted.update(
+      input,
+      TextChanged(task),
+      Msg::test_emit(),
+      actions,
+    )
+    let (_, _) = focused.update(
+      input,
+      SubmitRequested,
+      Msg::test_emit(),
+      actions,
+    )
+    guard emitted is [DraftSubmitted(draft~, ..)] else {
+      fail("one prompt submission expected")
+    }
+    draft.task
+  }
+  inspect(sent("/review the parser "), content="Review it.\nFocus: the parser")
+  inspect(sent("/review"), content="Review it.\nFocus:")
+  // Only the whole command word expands.
+  inspect(sent("/reviewer"), content="/reviewer")
+}
+
+///|
+test "disabled installed skills stay out of skill completion" {
+  let available : @skills.InstalledItem = {
+    id: "available",
+    name: "available",
+    description: "",
+    source: "",
+    registry: None,
+    builtin: false,
+    enabled: true,
+  }
+  let disabled = {
+    ..available,
+    id: "disabled",
+    name: "disabled",
+    enabled: false,
+  }
+  let input = { ..Input::fixture(""), installed_skills: [available, disabled], }
+  let (typing, _) = Model(input).update(
+    input,
+    TextChanged("$"),
+    Msg::test_emit(),
+    Action::test_emit(),
+  )
+  let entry = typing.active(input)
+  guard entry.completion is Some(menu) else {
+    fail("the skill token should open completion")
+  }
+  assert_true(menu.kind is SkillMentions)
+  assert_eq(menu.menu.length(), 1)
+  assert_eq(menu.menu.items[0].label, "$available")
 }
 
 ///|
@@ -345,18 +482,6 @@ test "goal submission acknowledgement preserves the prompt underneath" {
 }
 
 ///|
-test "draft prompt encoding belongs to composer" {
-  let draft : Draft = {
-    task: "inspect this",
-    mentions: [
-      { ref_: @mention_context.File(path="src/main.mbt"), range: None, },
-    ],
-  }
-  assert_true(draft.prompt().contains("<user_mentions>"))
-  assert_true(draft.prompt().contains("inspect this"))
-}
-
-///|
 test "a mention-only draft is a submit-ready prompt" {
   let input = {
     ..Input::fixture(""),
@@ -382,95 +507,8 @@ test "a mention-only draft is a submit-ready prompt" {
   )
   assert_true(
     submitted.active(input).pending_submission
-    is Some(PromptSubmission(sequence_before=_, _)),
+    is Some(PromptSubmission(sequence_before=_, _, ..)),
   )
-}
-
-///|
-test "the heartbeat reports only the detail it actually has" {
-  let clock_ms = 1_000_000.0
-  let full : RunHeartbeat = {
-    stage: Thinking,
-    started_ms: Some(clock_ms - 134_000.0),
-    tokens: 12_345,
-  }
-  assert_eq(full.label(clock_ms~), "Thinking… (2m 14s · 12.3k tokens)")
-  // A run adopted from a reconnect has no start this page witnessed. Its age
-  // is omitted, never guessed from the moment we noticed it.
-  assert_eq(
-    { ..full, started_ms: None, }.label(clock_ms~),
-    "Thinking… (12.3k tokens)",
-  )
-  // Before the first usage event there is no count to report.
-  assert_eq({ ..full, tokens: 0, }.label(clock_ms~), "Thinking… (2m 14s)")
-  // Neither known: the bare stage is still the one thing worth saying.
-  assert_eq(
-    { ..full, started_ms: None, tokens: 0, }.label(clock_ms~),
-    "Thinking…",
-  )
-  // A clock that has not advanced past the start — the first render after a
-  // submit — reports no span rather than "0s".
-  assert_eq(
-    { ..full, started_ms: Some(clock_ms), }.label(clock_ms~),
-    "Thinking… (12.3k tokens)",
-  )
-  let bare = (stage : RunStage) => {
-    ({ stage, started_ms: None, tokens: 0, } : RunHeartbeat).label(clock_ms~)
-  }
-  assert_eq(bare(Starting), "Starting…")
-  assert_eq(bare(AtStep(3)), "Working · step 3")
-  assert_eq(
-    bare(
-      Retrying(attempt=2, max_attempts=5, reason="Stream ended before [DONE]"),
-    ),
-    "Retrying · attempt 2/5 · Stream ended before [DONE]",
-  )
-  assert_eq(bare(Working), "Working…")
-  assert_eq(bare(Stopping), "Stopping…")
-}
-
-///|
-test "an idle tick changes nothing, a running one advances the clock" {
-  // The tick is permanent because a component's subscriptions are re-derived
-  // only when it processes a message — never on an input change alone — so
-  // one declared just for open runs would never be installed for a prompt
-  // the user submits and then waits on. That makes this handler the place
-  // where idleness is decided, and an idle tick must leave the model equal to
-  // itself or the composer re-renders once a second forever.
-  let idle = Input::fixture("")
-  let mounted = Model(idle)
-  let (after_idle, _) = mounted.update(
-    idle,
-    ClockTicked,
-    Msg::test_emit(),
-    Action::test_emit(),
-  )
-  assert_true(after_idle == mounted)
-  let running = {
-    ..idle,
-    run: Some({ stage: Thinking, started_ms: None, tokens: 0, }),
-  }
-  let stale = { ..mounted, clock_ms: 0.0, }
-  let (after_running, _) = stale.update(
-    running,
-    ClockTicked,
-    Msg::test_emit(),
-    Action::test_emit(),
-  )
-  assert_true(after_running.clock_ms > 0.0)
-}
-
-///|
-test "an elapsed span never shows finer units than its own scale" {
-  assert_eq(elapsed_label(0.0), "0s")
-  assert_eq(elapsed_label(950.0), "0s")
-  assert_eq(elapsed_label(59_999.0), "59s")
-  assert_eq(elapsed_label(60_000.0), "1m 0s")
-  assert_eq(elapsed_label(134_000.0), "2m 14s")
-  assert_eq(elapsed_label(3_599_000.0), "59m 59s")
-  // Past an hour the seconds column is noise to anyone reading it.
-  assert_eq(elapsed_label(3_600_000.0), "1h 0m")
-  assert_eq(elapsed_label(87_240_000.0), "24h 14m")
 }
 
 ///|
@@ -511,7 +549,7 @@ test "follow-up choice is per draft and resets after submission or turn completi
   assert_eq(sending.active(input).submission_choice(input), Some(QueueNext))
   let accepted = {
     ..input,
-    draft: { task: "", mentions: [], },
+    draft: { images: [], task: "", mentions: [], },
     submission_sequence: 1,
   }
   assert_eq(
@@ -523,7 +561,10 @@ test "follow-up choice is per draft and resets after submission or turn completi
     ..input,
     identity: {
       ..input.identity,
-      owner: { ..input.identity.owner, session: "another", },
+      owner: @interop.Host({
+        ..input.identity.owner.host().unwrap(),
+        session: "another",
+      }),
     },
   }
   assert_eq(queued.active(other).submission_choice(other), Some(SteerNow))
@@ -659,7 +700,10 @@ test "a background successor turn resets the unsent follow-up override" {
     ..base,
     identity: {
       ..base.identity,
-      owner: { ..base.identity.owner, session: "other", },
+      owner: @interop.Host({
+        ..base.identity.owner.host().unwrap(),
+        session: "other",
+      }),
     },
   }
   let (away, _) = opened.update(
@@ -676,4 +720,647 @@ test "a background successor turn resets the unsent follow-up override" {
   assert_eq(returned.draft.task, "unsent draft")
   assert_eq(returned.submission_choice(successor), Some(SteerNow))
   assert_false(returned.followup_menu_open)
+}
+
+///|
+test "image-only drafts submit and preserve pictures until acknowledged" {
+  let base = Input::fixture("")
+  let input = {
+    ..base,
+    draft: {
+      ..base.draft,
+      images: [{ name: "screen.png", url: "data:image/png;base64,YQ==", }],
+    },
+  }
+  let model = Model(base).with_entry({ ..Entry(base), draft: input.draft, })
+  let (once, _) = model.update(
+    base,
+    SubmitRequested,
+    Msg::test_emit(),
+    Action::test_emit(),
+  )
+  let (twice, _) = model.update(
+    base,
+    SubmitRequested,
+    Msg::test_emit(),
+    Action::test_emit(),
+  )
+  assert_true(once == twice)
+  assert_true(
+    once.active(base).pending_submission is Some(PromptSubmission(_, ..)),
+  )
+  assert_true(once.active(base).holds_draft())
+  assert_false(
+    once
+    .active(base)
+    .action_buttons(Msg::test_emit(), Action::test_emit(), input)[0].disabled,
+  )
+  assert_eq(once.active(base).draft.images, input.draft.images)
+  let acknowledged = { ..base, submission_sequence: 1, }
+  assert_true(once.active(acknowledged).draft.images.is_empty())
+}
+
+///|
+test "draft acknowledgement removes its snapshot once and retains later image reads for Local and Cloud" {
+  for cloud in [false, true] {
+    let base = Input::fixture("")
+    let input = if cloud {
+      {
+        ..base,
+        identity: {
+          owner: @interop.Cloud(account="account", session="session"),
+          archive_generation: 0,
+        },
+      }
+    } else {
+      base
+    }
+    let image : Image = { name: "same.png", url: "data:image/png;base64,YQ==", }
+    let submitted : Draft = {
+      task: "sent",
+      images: [image],
+      mentions: [{ ref_: File(path="sent.pdf"), range: None, }],
+    }
+    let model = Model(input).with_entry({ ..Entry(input), draft: submitted, })
+    let (sending, _) = model.update(
+      input,
+      SubmitRequested,
+      Msg::test_emit(),
+      Action::test_emit(),
+    )
+    let edited = sending.update(
+        input,
+        TextChanged("text-only next draft"),
+        Msg::test_emit(),
+        Action::test_emit(),
+      ).0
+    let text_only = edited.active({ ..input, submission_sequence: 1, }).draft
+    assert_eq(text_only.task, "text-only next draft")
+    assert_true(text_only.images.is_empty() && text_only.mentions.is_empty())
+    for
+      event in [
+        @image_input.Ready([("same.png", image.url)]),
+        @image_input.DocumentsReady(images=[("same.png", image.url)], documents=[]),
+      ] {
+      let (reading, _) = sending.update(
+        input,
+        ImageRead(input.identity, input.root, @image_input.Reading),
+        Msg::test_emit(),
+        Action::test_emit(),
+      )
+      let (added, _) = reading.update(
+        input,
+        ImageRead(input.identity, input.root, event),
+        Msg::test_emit(),
+        Action::test_emit(),
+      )
+      assert_eq(added.active(input).draft.images.length(), 2)
+      let acknowledged = { ..input, submission_sequence: 1, }
+      for edit_text in [false, true] {
+        let changed = if edit_text {
+          added.update(
+            input,
+            TextChanged("next draft"),
+            Msg::test_emit(),
+            Action::test_emit(),
+          ).0
+        } else {
+          added
+        }
+        let next = changed.active(acknowledged).draft
+        assert_eq(next.task, if edit_text { "next draft" } else { "" })
+        assert_true(next.mentions.is_empty())
+        assert_eq(next.images, [image])
+      }
+      let retired = { ..input, entry_changes: [Retire(input.identity.owner)], }
+      let (ignored, _) = reading.update(
+        retired,
+        ImageRead(input.identity, input.root, event),
+        Msg::test_emit(),
+        Action::test_emit(),
+      )
+      assert_true(ignored.active(retired).draft.is_empty())
+    }
+  }
+}
+
+///|
+test "image draft reconciliation preserves local removals and additions" {
+  let a : Image = { name: "a.png", url: "data:image/png;base64,YQ==", }
+  let b : Image = { name: "b.png", url: "data:image/png;base64,Yg==", }
+  let c : Image = { name: "c.png", url: "data:image/png;base64,Yw==", }
+  let source : Draft = { task: "", mentions: [], images: [a], }
+  let edited = { ..source, images: [b], }
+  let incoming = { ..source, images: [a, c], }
+  let merged = edited.reconciled(source~, incoming~)
+  assert_eq(merged.images, [b, c])
+  assert_eq(edited.images, [b])
+  assert_eq(source.images, [a])
+}
+
+///|
+test "removing an image is pure and affects only the selected draft" {
+  let input = Input::fixture("")
+  let images : Array[Image] = [
+    { name: "a.png", url: "data:image/png;base64,YQ==", },
+  ]
+  let model = Model(input).with_entry({
+    ..Entry(input),
+    draft: { ..input.draft, images, },
+  })
+  let (once, _) = model.update(
+    input,
+    ImageRemoved(0),
+    Msg::test_emit(),
+    Action::test_emit(),
+  )
+  let (twice, _) = model.update(
+    input,
+    ImageRemoved(0),
+    Msg::test_emit(),
+    Action::test_emit(),
+  )
+  assert_true(once == twice)
+  assert_true(once.active(input).draft.is_empty())
+  assert_eq(model.active(input).draft.images, images)
+  let (invalid, _) = model.update(
+    input,
+    ImageRemoved(5),
+    Msg::test_emit(),
+    Action::test_emit(),
+  )
+  assert_eq(invalid.active(input).draft.images, images)
+}
+
+///|
+test "image read events remain pure and settle their original cached draft" {
+  let input = Input::fixture("keep text")
+  let model = Model(input)
+  let started = ImageRead(input.identity, input.root, @image_input.Reading)
+  let (reading, _) = model.update(
+    input,
+    started,
+    Msg::test_emit(),
+    Action::test_emit(),
+  )
+  let (again, _) = model.update(
+    input,
+    started,
+    Msg::test_emit(),
+    Action::test_emit(),
+  )
+  assert_true(reading == again)
+  assert_eq(reading.active(input).image_reads, 1)
+  let (blocked, _) = reading.update(
+    input,
+    SubmitRequested,
+    Msg::test_emit(),
+    Action::test_emit(),
+  )
+  assert_true(blocked.active(input).pending_submission is None)
+  let other = {
+    ..input,
+    identity: {
+      ..input.identity,
+      owner: @interop.Host({
+        ..input.identity.owner.host().unwrap(),
+        session: "other",
+      }),
+    },
+  }
+  let ready = ImageRead(
+    input.identity,
+    input.root,
+    @image_input.Ready([("screen.png", "data:image/png;base64,YQ==")]),
+  )
+  let (settled, _) = reading.update(
+    other,
+    ready,
+    Msg::test_emit(),
+    Action::test_emit(),
+  )
+  let (settled_again, _) = reading.update(
+    other,
+    ready,
+    Msg::test_emit(),
+    Action::test_emit(),
+  )
+  assert_true(settled == settled_again)
+  assert_true(settled.active(other).draft.images.is_empty())
+  assert_eq(settled.active(input).draft.images.length(), 1)
+  assert_eq(settled.active(input).image_reads, 0)
+  let failed = ImageRead(
+    input.identity,
+    input.root,
+    @image_input.Failed(@image_input.ReadAttachmentsFailed("read failed")),
+  )
+  let (failure, _) = reading.update(
+    input,
+    failed,
+    Msg::test_emit(),
+    Action::test_emit(),
+  )
+  let (failure_again, _) = reading.update(
+    input,
+    failed,
+    Msg::test_emit(),
+    Action::test_emit(),
+  )
+  assert_true(failure == failure_again)
+  assert_true(
+    failure.active(input).image_error
+    is Some(Image(@image_input.ReadAttachmentsFailed("read failed"))),
+  )
+  assert_eq(failure.active(input).image_reads, 0)
+  assert_eq(failure.active(input).draft.task, "keep text")
+  let retired = { ..other, entry_changes: [Retire(input.identity.owner)], }
+  let (dropped, _) = reading.update(
+    retired,
+    ready,
+    Msg::test_emit(),
+    Action::test_emit(),
+  )
+  assert_true(dropped.entries.all(entry => entry.owner != input.identity.owner))
+}
+
+///|
+test "review context root removals reconcile beside local typing and file chips" {
+  let selection : @mention_context.ReviewChanges = {
+    source: {
+      workspace: "/work",
+      file: "main.mbt",
+      original_file: None,
+      base: None,
+      version: "v1",
+    },
+    excerpts: [{ original: [], modified: [{ number: 5, text: "chosen", }], }],
+  }
+  let source : Draft = { task: "", mentions: [], images: [], }.with_review_changes(
+    selection,
+    adding=true,
+  )
+  let locally_edited = { ..source, task: "typed locally", }.with_mention({
+    ref_: @mention_context.File(path="other.mbt"),
+    range: None,
+  })
+  let reconciled = locally_edited.reconciled(source~, incoming={
+    task: "",
+    mentions: [],
+    images: [],
+  })
+  assert_eq(reconciled.task, "typed locally")
+  assert_eq(reconciled.mentions, [
+    { ref_: @mention_context.File(path="other.mbt"), range: None, },
+  ])
+  let restored = reconciled.reconciled(
+    source={ task: "", mentions: [], images: [], },
+    incoming=source,
+  )
+  assert_eq(restored.task, "typed locally")
+  assert_eq(restored.mentions.length(), 2)
+  assert_true(restored.prompt().contains("chosen"))
+}
+
+///|
+fn Input::shell_fixture(task : String) -> Input {
+  { ..Input::fixture(task), shell_available: true, }
+}
+
+///|
+test "a leading ! makes the draft a shell command, and deleting it undoes that" {
+  let input = Input::shell_fixture("")
+  let (entered, _) = Model(input).update(
+    input,
+    TextChanged("!"),
+    Msg::test_emit(),
+    Action::test_emit(),
+  )
+  let entry = entered.active(input)
+  inspect(entry.draft.task, content="!")
+  assert_true(input.shell_command(entry.draft) is Some(""))
+  // `@` is shell text here, not a file mention.
+  let (typed, _) = entered.update(
+    input,
+    TextChanged("!ls @src"),
+    Msg::test_emit(),
+    Action::test_emit(),
+  )
+  let entry = typed.active(input)
+  inspect(entry.draft.task, content="!ls @src")
+  assert_true(input.shell_command(entry.draft) is Some("ls @src"))
+  assert_true(entry.completion is None)
+  // The mode is the `!`: without it the text is an ordinary prompt again.
+  let (left, _) = typed.update(
+    input,
+    TextChanged("ls @src"),
+    Msg::test_emit(),
+    Action::test_emit(),
+  )
+  assert_true(input.shell_command(left.active(input).draft) is None)
+}
+
+///|
+test "a ! draft stays a prompt where shell commands are unavailable" {
+  let input = Input::fixture("")
+  let (typed, _) = Model(input).update(
+    input,
+    TextChanged("!ls"),
+    Msg::test_emit(),
+    Action::test_emit(),
+  )
+  let entry = typed.active(input)
+  inspect(entry.draft.task, content="!ls")
+  assert_true(input.shell_command(entry.draft) is None)
+}
+
+///|
+test "a shell command submits trimmed and is acknowledged like a prompt" {
+  let input = Input::shell_fixture("!  echo hi  ")
+  let actions : Array[Action] = []
+  let (submitted, _) = Model(input).update(
+    input,
+    SubmitRequested,
+    Msg::test_emit(),
+    @cmd.Emit(action => {
+      actions.push(action)
+      @cmd.none
+    }),
+  )
+  assert_true(actions is [ShellCommandSubmitted(command="echo hi", ..)])
+  let accepted = {
+    ..input,
+    draft: { ..input.draft, task: "", },
+    submission_sequence: 1,
+  }
+  let entry = submitted.active(accepted)
+  inspect(entry.draft.task, content="")
+  assert_true(entry.pending_submission is None)
+}
+
+///|
+test "a blank shell command does not submit" {
+  let input = Input::shell_fixture("!   ")
+  let actions : Array[Action] = []
+  ignore(
+    Model(input).update(
+      input,
+      SubmitRequested,
+      Msg::test_emit(),
+      @cmd.Emit(action => {
+        actions.push(action)
+        @cmd.none
+      }),
+    ),
+  )
+  assert_true(actions is [])
+}
+
+///|
+test "a shell command is accepted only where sending is" {
+  let ready = Input::shell_fixture("!ls")
+  let submitted = (input : Input) => {
+    let actions : Array[Action] = []
+    ignore(
+      Model(input).update(
+        input,
+        SubmitRequested,
+        Msg::test_emit(),
+        @cmd.Emit(action => {
+          actions.push(action)
+          @cmd.none
+        }),
+      ),
+    )
+    actions is [ShellCommandSubmitted(..)]
+  }
+  let with_action = (action : PrimaryAction) => {
+    ..ready,
+    presentation: { ..ready.presentation, primary_action: action, },
+  }
+  assert_true(submitted(ready))
+  assert_false(submitted(with_action(Send(available=false))))
+  // A turn that is starting or being cancelled offers no send action.
+  assert_false(
+    submitted(
+      with_action(
+        Running(
+          steer_available=false,
+          can_stop=true,
+          submit=Steer,
+          queue_available=false,
+        ),
+      ),
+    ),
+  )
+  assert_true(
+    submitted(
+      with_action(
+        Running(
+          steer_available=true,
+          can_stop=true,
+          submit=Steer,
+          queue_available=false,
+        ),
+      ),
+    ),
+  )
+}
+
+///|
+test "editor ownership moves preserve drafts and settle the original prompt once" {
+  let input = {
+    ..Input::fixture(""),
+    identity: {
+      owner: @interop.Cloud(account="a", session="draft:1"),
+      archive_generation: 0,
+    },
+  }
+  let model = Model(input).with_entry({
+    ..Entry(input),
+    draft: {
+      task: "Keep this draft",
+      images: [{ name: "image.png", url: "data:image/png;base64,AA==", }],
+      mentions: [],
+    },
+    goal_draft: Some("Goal being edited"),
+    attachment_sequence: 1,
+    attachment_requests: [
+      {
+        id: 1,
+        source: @protocol.AttachmentBytes(name="notes.txt", data_base64="eA=="),
+        root: input.root,
+        cloud_access: None,
+        phase: AttachmentStaged(name="notes.txt"),
+      },
+    ],
+  })
+  let owner = @interop.Cloud(account="a", session="session")
+  let moved = {
+    ..input,
+    identity: { owner, archive_generation: 1, },
+    entry_changes: [Move(from=input.identity.owner, to=owner)],
+  }
+  let entry = model.active(moved)
+  assert_eq(entry.owner, owner)
+  assert_eq(entry.draft.task, "Keep this draft")
+  assert_eq(entry.draft.images.length(), 1)
+  assert_eq(entry.attachment_requests.length(), 1)
+  assert_eq(entry.goal_draft, Some("Goal being edited"))
+  let (applied, _) = model.update(
+    moved,
+    EntriesChanged,
+    Msg::test_emit(),
+    Action::test_emit(),
+  )
+  assert_eq(applied.entries.length(), 1)
+  assert_true(applied.active(moved) == entry)
+  let submitted = {
+    ..entry,
+    pending_submission: Some(
+      PromptSubmission(sequence_before=0, entry.draft, attachments=[1]),
+    ),
+  }
+  let pending = applied.with_entry(submitted)
+  let acknowledged = { ..moved, submission_sequence: 1, }
+  let settled = pending.active(acknowledged)
+  assert_true(settled.draft.is_blank())
+  assert_true(settled.attachment_requests.is_empty())
+  let retired = {
+    ..moved,
+    entry_changes: [..moved.entry_changes, Retire(owner)],
+  }
+  assert_true(pending.active(retired).draft.is_blank())
+}
+
+///|
+test "image reads follow an editor move but cannot outlive its retirement" {
+  let input = {
+    ..Input::fixture(""),
+    root: None,
+    identity: {
+      owner: @interop.Cloud(account="a", session="draft:1"),
+      archive_generation: 0,
+    },
+    presentation: { ..Input::fixture("").presentation, images_enabled: true, },
+  }
+  let (reading, _) = Model(input).update(
+    input,
+    ImageRead(input.identity, input.root, @image_input.Reading),
+    Msg::test_emit(),
+    Action::test_emit(),
+  )
+  let owner = @interop.Cloud(account="a", session="session")
+  let moved = {
+    ..input,
+    identity: { owner, archive_generation: 1, },
+    root: Some(@common.Uri::file("/cloud-session")),
+    entry_changes: [Move(from=input.identity.owner, to=owner)],
+  }
+  let reply = ImageRead(
+    input.identity,
+    input.root,
+    @image_input.DocumentsReady(
+      images=[("image.png", "data:image/png;base64,AA==")],
+      documents=[],
+    ),
+  )
+  let (received, _) = reading.update(
+    moved,
+    reply,
+    Msg::test_emit(),
+    Action::test_emit(),
+  )
+  assert_eq(received.active(moved).draft.images.length(), 1)
+  assert_eq(received.active(moved).image_reads, 0)
+  let retired = {
+    ..moved,
+    entry_changes: [..moved.entry_changes, Retire(owner)],
+  }
+  let (ignored, _) = reading.update(
+    retired,
+    reply,
+    Msg::test_emit(),
+    Action::test_emit(),
+  )
+  assert_true(ignored.active(retired).draft.images.is_empty())
+}
+
+///|
+test "a feedback receipt from the previous account cannot settle a retry" {
+  let input = Input::fixture("/feedback keep this")
+  let model = Model(input)
+  let sending = model.with_entry({
+    ..model.active(input),
+    feedback: Some(Sending("first", input.draft.task)),
+  })
+  let emit = Action::test_emit()
+  let (reset, _) = sending.command_result(
+    FeedbackAccountUpdated(signed_in=true, changed=true),
+    Msg::test_emit(),
+    emit,
+  )
+  assert_true(reset.active(input).feedback is None)
+  let retry = reset.with_entry({
+    ..reset.active(input),
+    feedback: Some(Sending("retry", input.draft.task)),
+  })
+  let (late, _) = retry.command_result(
+    FeedbackSettled(input.identity, "first", Ok(())),
+    Msg::test_emit(),
+    emit,
+  )
+  assert_true(late.active(input).feedback is Some(Sending("retry", _)))
+  assert_eq(late.active(input).draft.task, "/feedback keep this")
+}
+
+///|
+test "a previous feedback confirmation cannot dismiss a newer submission" {
+  let input = Input::fixture("")
+  let model = Model(input)
+  let entry = model.active(input)
+  for status in [Sending("new", "/feedback again"), Submitted("new")] {
+    let (next, _) = model
+      .with_entry({ ..entry, feedback: Some(status), })
+      .update(
+        input,
+        FeedbackConfirmationExpired("old"),
+        Msg::test_emit(),
+        Action::test_emit(),
+      )
+    assert_true(next.active(input).feedback == Some(status))
+  }
+}
+
+///|
+test "MoonBit 365 privacy notice renders across locales and scopes its actions to the composer identity" {
+  let input = Input::fixture("")
+  let locales : Array[@i18n.Locale] = [
+    English,
+    Spanish,
+    SimplifiedChinese,
+    TraditionalChinese,
+    Japanese,
+  ]
+  for locale in locales {
+    assert_true(
+      MoonBit365PrivacyNotice.render(
+        locale~,
+        holds_draft=false,
+        input.identity,
+        Action::test_emit(),
+      )
+      is Some(_),
+    )
+    assert_false(ui(locale, MoonBit365PrivacyNoticeText).is_blank())
+    assert_false(ui(locale, SwitchProviderLabel).is_blank())
+    assert_false(ui(locale, GotItLabel).is_blank())
+  }
+  assert_eq(
+    MoonBit365PrivacySettingsRequested(identity=input.identity).identity(),
+    input.identity,
+  )
+  assert_eq(
+    MoonBit365PrivacyDismissed(identity=input.identity).identity(),
+    input.identity,
+  )
 }

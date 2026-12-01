@@ -25,10 +25,11 @@
 ///|
 /// Coordinates relative to the whole document (e.g. mouse event's pageX and
 /// pageY) — `PageCoordinates` (editorDom.ts:19-30).
+#derive(Eq, Debug)
 pub(all) struct PageCoordinates {
   x : Double
   y : Double
-} derive(Eq, Debug)
+}
 
 ///|
 pub fn PageCoordinates::to_client_coordinates(
@@ -43,10 +44,11 @@ pub fn PageCoordinates::to_client_coordinates(
 ///|
 /// Coordinates within the application's client area — `ClientCoordinates`
 /// (editorDom.ts:39-50).
+#derive(Eq, Debug)
 pub(all) struct ClientCoordinates {
   client_x : Double
   client_y : Double
-} derive(Eq, Debug)
+}
 
 ///|
 pub fn ClientCoordinates::to_page_coordinates(
@@ -61,21 +63,23 @@ pub fn ClientCoordinates::to_page_coordinates(
 ///|
 /// The position of the editor in the page — `EditorPagePosition`
 /// (editorDom.ts:55-64).
+#derive(Eq, Debug)
 pub struct EditorPagePosition {
   x : Double
   y : Double
   width : Double
   height : Double
-} derive(Eq, Debug)
+}
 
 ///|
 /// Coordinates relative to the (top;left) of the editor, scale-corrected —
 /// `CoordinatesRelativeToEditor` (editorDom.ts:72-79). Can be negative when
 /// the mouse is outside the editor.
+#derive(Eq, Debug)
 pub struct CoordinatesRelativeToEditor {
   x : Double
   y : Double
-} derive(Eq, Debug)
+}
 
 ///|
 /// `createEditorPagePosition` (editorDom.ts:81-84):
@@ -185,7 +189,7 @@ pub fn EditorDomMouseEvent::relative_pos(
 /// setter.
 pub fn EditorDomMouseEvent::set_detail(
   self : EditorDomMouseEvent,
-  detail : Int,
+  detail : Int32,
 ) -> Unit {
   self.detail = detail
 }
@@ -272,7 +276,7 @@ pub fn EditorMouseEventFactory::on_context_menu(
 pub fn EditorMouseEventFactory::on_pointer_down(
   self : EditorMouseEventFactory,
   target : @rdom.Element,
-  callback : (EditorDomMouseEvent, Int) -> Unit,
+  callback : (EditorDomMouseEvent, Int32) -> Unit,
 ) -> @base_common.Disposable {
   self.listen(target, "pointerdown", event => {
     callback(event, @base_browser.mouse_event_pointer_id(event.browser_event))
@@ -348,8 +352,8 @@ pub fn GlobalEditorPointerMoveMonitor::dispose(
 pub fn GlobalEditorPointerMoveMonitor::start_monitoring(
   self : GlobalEditorPointerMoveMonitor,
   initial_element : @rdom.Element,
-  pointer_id : Int,
-  initial_buttons : Int,
+  pointer_id : Int32,
+  initial_buttons : Int32,
   pointer_move_callback : (EditorDomMouseEvent) -> Unit,
   on_stop_callback : (@rdom.Event?) -> Unit,
 ) -> Unit {

@@ -21,11 +21,11 @@ import {
 // Types and methods
 pub(all) struct MouseDispatchData {
   position : @common.Position
-  mouse_column : Int
+  mouse_column : Int32
   reveal_type : NavigationCommandRevealType
   started_on_line_numbers : Bool
   in_selection_mode : Bool
-  mouse_down_count : Int
+  mouse_down_count : Int32
   alt_key : Bool
   ctrl_key : Bool
   meta_key : Bool
@@ -44,11 +44,12 @@ pub fn MouseHandler::handle_editor_wheel(Self, @dom.Event, @dom.WheelEvent) -> B
 pub fn MouseHandler::hook_browser_desperate_reveal(Self) -> Unit
 pub fn MouseHandler::hook_scrollable_scrollbar_input(Self, @scrollbar.ScrollableElementDom, @scrollbar.ScrollableElementOwner) -> Unit
 
+#derive(Eq, @debug.Debug)
 pub(all) enum NavigationCommandRevealType {
   Regular
   Minimal
   None
-} derive(Eq, @debug.Debug)
+}
 pub fn NavigationCommandRevealType::equal(Self, Self) -> Bool
 pub fn NavigationCommandRevealType::not_equal(Self, Self) -> Bool
 pub fn NavigationCommandRevealType::to_repr(Self) -> @debug.Repr
@@ -61,9 +62,9 @@ pub(all) struct PointerHandlerHelper {
   get_last_render_data : () -> PointerHandlerLastRenderData
   render_now : () -> Unit
   should_suppress_mouse_down_on_view_zone : (String) -> Bool
-  get_position_from_dom_info : (@dom.Element, Int) -> @common.Position?
-  visible_range_for_position : (Int, Int) -> @view.HorizontalPosition?
-  get_line_width : (Int) -> Double
+  get_position_from_dom_info : (@dom.Element, Int32) -> @common.Position?
+  visible_range_for_position : (Int32, Int32) -> @view.HorizontalPosition?
+  get_line_width : (Int32) -> Double
   view_model : () -> @view_model.ViewModel?
   get_layout_info : () -> @config.EditorLayoutInfo
   get_font_info : () -> @config.FontInfo

@@ -8,13 +8,10 @@ pub struct EvalResult {
   session_id : String
   success : Bool
   reason : String
-  warnings : String
-  steps : Int
-  tool_results : Int
-  tool_errors : Int
-  shell_uses : Int
-  shell_failures : Int
-  runtime_notices : Int
+  steps : Int32
+  tool_results : Int32
+  tool_errors : Int32
+  runtime_notices : Int32
   finished : Bool
   finish_message : String
   terminal_status : String
@@ -24,12 +21,10 @@ pub struct EvalResult {
 ///|
 priv struct SessionMetrics {
   finish_message : String
-  steps : Int
-  tool_results : Int
-  tool_errors : Int
-  shell_uses : Int
-  shell_failures : Int
-  runtime_notices : Int
+  steps : Int32
+  tool_results : Int32
+  tool_errors : Int32
+  runtime_notices : Int32
   /// The last terminal event the session reached, already scored, or `None`
   /// when it never reached one.
   terminal : TerminalOutcome?
@@ -47,16 +42,19 @@ priv struct TerminalOutcome {
 ///|
 fn terminal_outcome(terminal : @agent_session.TurnTerminal) -> TerminalOutcome {
   match terminal {
-    Finished(message) =>
-      // A context-ceiling yield is durably Finished (replay/chaining) but NOT
-      // task success: the work was checkpointed mid-flight.
-      if message.has_prefix(@agent_session.ContextYieldAnswerPrefix) {
-        { status: "context_yield", message, success: false, }
-      } else {
-        { status: "finished", message, success: true, }
-      }
+    Finished(message) => { status: "finished", message, success: true, }
+    // A context-ceiling yield is NOT task success: the work was checkpointed
+    // mid-flight.
+    ContextYield(message) =>
+      { status: "context_yield", message, success: false, }
     Aborted(message) => { status: "aborted", message, success: false, }
     Interrupted(message) => { status: "interrupted", message, success: false, }
+    MaxStepsExhausted =>
+      {
+        status: "failed",
+        message: @agent_session.MaxStepsExhaustedMessage,
+        success: false,
+      }
     Failed(message) => { status: "failed", message, success: false, }
   }
 }
@@ -70,22 +68,14 @@ pub fn analyze_session(session : @agent_session.Session) -> EvalResult {
     Some({ status, message, .. }) => "agent terminal \{status}: \{message}"
     None => "finish marker missing"
   }
-  let warnings = if metrics.shell_uses > 0 {
-    "shell output observed \{metrics.shell_uses} time(s)"
-  } else {
-    ""
-  }
   let finished = metrics.terminal is Some({ success: true, .. })
   {
     session_id: session.id().value(),
     success: finished,
     reason,
-    warnings,
     steps: metrics.steps,
     tool_results: metrics.tool_results,
     tool_errors: metrics.tool_errors,
-    shell_uses: metrics.shell_uses,
-    shell_failures: metrics.shell_failures,
     runtime_notices: metrics.runtime_notices,
     finished,
     finish_message: metrics.finish_message,
@@ -127,23 +117,12 @@ fn summarize_session(session : @agent_session.Session) -> SessionMetrics {
   let mut terminal : TerminalOutcome? = None
   let mut tool_results = 0
   let mut tool_errors = 0
-  let mut shell_uses = 0
-  let mut shell_failures = 0
   let mut runtime_notices = 0
   for event in session.events() {
     match event.item() {
       Assistant(_) | Summary(_) | User(_) => ()
       Tool(result) => {
         tool_results += 1
-        if result.tool_name() == "shell" {
-          shell_uses += 1
-          // Use the recorded `is_error` flag rather than re-parsing the shell
-          // output: the tool already decided success/failure, so this stays
-          // correct regardless of the output format.
-          if result.is_error() {
-            shell_failures += 1
-          }
-        }
         if result.is_error() {
           tool_errors += 1
         }
@@ -163,8 +142,6 @@ fn summarize_session(session : @agent_session.Session) -> SessionMetrics {
     steps,
     tool_results,
     tool_errors,
-    shell_uses,
-    shell_failures,
     runtime_notices,
     terminal,
   }
@@ -189,16 +166,18 @@ fn append_item_text(
     }
     Tool(result) => {
       write_line(out, result.tool_name())
-      write_line(out, result.content())
+      write_line(out, result.content().text())
     }
     Runtime(notice) => write_line(out, notice.content())
-    Terminal(terminal) =>
-      match terminal {
-        Finished(message)
-        | Aborted(message)
-        | Interrupted(message)
-        | Failed(message) => write_line(out, message)
-      }
+    Terminal(
+      Finished(message)
+      | ContextYield(message)
+      | Aborted(message)
+      | Interrupted(message)
+      | Failed(message),
+    ) => write_line(out, message)
+    Terminal(MaxStepsExhausted) =>
+      write_line(out, @agent_session.MaxStepsExhaustedMessage)
   }
 }
 

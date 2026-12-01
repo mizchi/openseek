@@ -12,6 +12,7 @@
 /// parity), so that chevron stays mouse-only while `toggle` carries keyboard
 /// and screen-reader access from inside the exposed content zone.
 pub struct MarkdownCommentDom {
+  priv localization : @localization.Localization
   outer : @rdom.Element
   priv content : @rdom.Element
   full : @rdom.Element
@@ -28,8 +29,9 @@ pub struct MarkdownCommentDom {
 /// Creates the required outer/content shape for one normalized half-open line
 /// range. Projection and ViewZone registration remain root responsibilities.
 pub fn MarkdownCommentDom::MarkdownCommentDom(
-  start_line_number : Int,
-  end_line_number_exclusive : Int,
+  localization~ : @localization.Localization = Localization(),
+  start_line_number : Int32,
+  end_line_number_exclusive : Int32,
 ) -> MarkdownCommentDom {
   let document = @rdom.document()
   let outer = document.create_element("div")
@@ -59,8 +61,8 @@ pub fn MarkdownCommentDom::MarkdownCommentDom(
   )
   source_toggle.set_attribute("type", "button")
   source_toggle.set_attribute("aria-pressed", "false")
-  source_toggle.set_attribute("aria-label", "Original source")
-  source_toggle.set_attribute("title", "Show original source")
+  source_toggle.set_attribute("aria-label", localization.text(OriginalSource))
+  source_toggle.set_attribute("title", localization.text(ShowSource))
   // A textual code mark remains legible if the optional codicon font is not
   // installed by an embedder.
   source_toggle.set_inner_html("{ }")
@@ -91,6 +93,7 @@ pub fn MarkdownCommentDom::MarkdownCommentDom(
   outer.append_child(toggle.as_node())
   outer.append_child(content.as_node())
   {
+    localization,
     outer,
     content,
     full,
@@ -118,16 +121,20 @@ pub fn MarkdownCommentDom::enable_source_toggle(
   let apply_state = () => {
     let visible = source_visible.val
     let label = if visible {
-      "Show rendered documentation"
+      self.localization.text(ShowDocumentation)
     } else {
-      "Show original source"
+      self.localization.text(ShowSource)
     }
     self.outer.set_attribute("data-source-visible", visible.to_string())
     self.margin.set_attribute("data-source-visible", visible.to_string())
     self.source_toggle.set_attribute("aria-pressed", visible.to_string())
     self.source_toggle.set_attribute("title", label)
+    self.source_toggle.set_attribute(
+      "aria-label",
+      self.localization.text(OriginalSource),
+    )
   }
-  apply_state()
+  let language_binding = self.localization.bind(_ => apply_state())
   let stop_mouse_down : @rdom.Listener = event => event.stop_propagation()
   let toggle_source : @rdom.Listener = event => {
     event.prevent_default()
@@ -139,6 +146,7 @@ pub fn MarkdownCommentDom::enable_source_toggle(
   self.source_toggle.add_event_listener("mousedown", stop_mouse_down)
   self.source_toggle.add_event_listener("click", toggle_source)
   @base_common.Disposable::from(() => {
+    language_binding.dispose()
     self.source_toggle.remove_event_listener("mousedown", stop_mouse_down)
     self.source_toggle.remove_event_listener("click", toggle_source)
   })
@@ -174,9 +182,9 @@ pub fn MarkdownCommentDom::enable_folding(
   let apply_state = () => {
     let is_expanded = expanded.val
     let label = if is_expanded {
-      "Collapse API documentation"
+      self.localization.text(CollapseDocumentation)
     } else {
-      "Expand API documentation"
+      self.localization.text(ExpandDocumentation)
     }
     self.outer.set_attribute(
       "data-documentation-expanded",
@@ -199,7 +207,7 @@ pub fn MarkdownCommentDom::enable_folding(
     )
     self.margin_toggle.set_attribute("title", label)
   }
-  apply_state()
+  let language_binding = self.localization.bind(_ => apply_state())
   let stop_mouse_down : @rdom.Listener = event => event.stop_propagation()
   let toggle_documentation : @rdom.Listener = event => {
     event.prevent_default()
@@ -213,6 +221,7 @@ pub fn MarkdownCommentDom::enable_folding(
   self.margin_toggle.add_event_listener("mousedown", stop_mouse_down)
   self.margin_toggle.add_event_listener("click", toggle_documentation)
   @base_common.Disposable::from(() => {
+    language_binding.dispose()
     self.toggle.remove_event_listener("mousedown", stop_mouse_down)
     self.toggle.remove_event_listener("click", toggle_documentation)
     self.margin_toggle.remove_event_listener("mousedown", stop_mouse_down)
@@ -258,15 +267,12 @@ pub fn MarkdownCommentDom::pin_to_content_viewport(
 }
 
 ///|
-/// Pins the gutter chevron to the rendered line-decorations lane — the
-/// configured `lineDecorationsWidth` plus the folding-control reserve. The
-/// lane is right-aligned inside the margin ViewZone node, so this width keeps
-/// the chevron centered on the same column as the code-folding icons. The
-/// stylesheet default matches the default 10px + 16px reserve; the caller
-/// reapplies the live width whenever runtime options change that reserve.
+/// Bounds the gutter chevron by the available line-decorations lane. CSS caps
+/// its width at 16px and leaves 8px before content, sharing the code-folding
+/// column without expanding into the feedback reservation.
 pub fn MarkdownCommentDom::set_margin_fold_lane_width(
   self : MarkdownCommentDom,
-  width_px : Int,
+  width_px : Int32,
 ) -> Unit {
   @base_browser.set_style_property(self.margin_toggle, "width", "\{width_px}px")
 }
@@ -289,46 +295,46 @@ pub fn MarkdownCommentDom::expose_accessible_content(
 /// zone-id stale checks before relayout.
 pub fn MarkdownCommentDom::observe_size(
   self : MarkdownCommentDom,
-  on_height_changed : (Int) -> Unit,
+  on_height_changed : (Int32) -> Unit,
 ) -> MarkdownCommentSizeObserver {
   let disposed = Ref(false)
-  let frame_scheduled = Ref(false)
-  let force_hidden_measure = Ref(false)
-  let pending_frame : Ref[@base_common.Disposable?] = Ref(None)
-  let last_height = Ref(0)
+  let mut frame_scheduled = false
+  let mut force_hidden_measure = false
+  let mut pending_frame : @base_common.Disposable? = None
+  let mut last_height = 0
   let measure = () => {
-    frame_scheduled.val = false
-    pending_frame.val = None
+    frame_scheduled = false
+    pending_frame = None
     if disposed.val || !@base_browser.element_is_connected(self.content) {
       return
     }
-    let allow_hidden = force_hidden_measure.val || last_height.val == 0
-    force_hidden_measure.val = false
+    let allow_hidden = force_hidden_measure || last_height == 0
+    force_hidden_measure = false
     let height = markdown_comment_measured_height(
       self.outer,
       self.content,
       allow_hidden,
     )
-    if height <= 0 || height == last_height.val {
+    if height <= 0 || height == last_height {
       return
     }
-    last_height.val = height
+    last_height = height
     on_height_changed(height)
   }
   let schedule_measure = (force_hidden : Bool) => {
     if disposed.val {
       return
     }
-    force_hidden_measure.val = force_hidden_measure.val || force_hidden
-    if frame_scheduled.val {
+    force_hidden_measure = force_hidden_measure || force_hidden
+    if frame_scheduled {
       return
     }
-    frame_scheduled.val = true
+    frame_scheduled = true
     let registration = @base_browser.schedule_at_next_animation_frame(measure)
     // Native requestAnimationFrame is asynchronous, but retaining this branch
     // makes the owner correct under a synchronous test/browser shim too.
-    if frame_scheduled.val {
-      pending_frame.val = Some(registration)
+    if frame_scheduled {
+      pending_frame = Some(registration)
     } else {
       registration.dispose()
     }
@@ -341,11 +347,11 @@ pub fn MarkdownCommentDom::observe_size(
     if observer is Some(observer) {
       observer.dispose()
     }
-    if pending_frame.val is Some(registration) {
+    if pending_frame is Some(registration) {
       registration.dispose()
     }
-    pending_frame.val = None
-    frame_scheduled.val = false
+    pending_frame = None
+    frame_scheduled = false
   })
   { request_measure_: () => schedule_measure(true), lifetime, }
 }
@@ -383,18 +389,16 @@ pub fn MarkdownCommentDom::observe_viewport_width(
   let disposed = Ref(false)
   let lifetime = match markdown_comment_content_viewport(self.outer) {
     Some(viewport) => {
-      let last_width = Ref(
-        @base_browser.element_client_width(viewport).to_int(),
-      )
+      let mut last_width = @base_browser.element_client_width(viewport).to_int()
       let observer = @base_browser.observe_element_resize(viewport, () => {
         if disposed.val {
           return
         }
         let width = @base_browser.element_client_width(viewport).to_int()
-        if width == last_width.val {
+        if width == last_width {
           return
         }
-        last_width.val = width
+        last_width = width
         if width > 0 {
           on_width_changed()
         }
@@ -495,7 +499,7 @@ fn markdown_comment_measured_height(
   outer : @rdom.Element,
   content : @rdom.Element,
   allow_hidden : Bool,
-) -> Int {
+) -> Int32 {
   let direct = @base_browser.element_offset_height(content).to_int()
   if direct > 0 || !allow_hidden || !@base_browser.element_is_connected(content) {
     return direct

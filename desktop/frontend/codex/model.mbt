@@ -5,53 +5,39 @@
 // one transcript renderer without pretending their persistence models match.
 
 ///|
+#derive(Eq)
 priv enum CodexConnection {
   CodexStarting
   CodexReady
   CodexUnavailable(String)
-} derive(Eq)
+}
 
 ///|
+#derive(Eq)
 priv enum CodexAccount {
   CodexAccountUnknown
   CodexSignedOut(Bool)
   CodexSignedIn(kind~ : String, plan~ : String?)
-} derive(Eq)
+}
 
 ///|
-/// The permission picker keeps its current choice inside every transient UI
-/// state. Full access cannot become active until the explicit confirmation
-/// transition completes.
+/// The permission picker keeps its current choice while Full access waits for
+/// confirmation; it cannot become active until that transition completes.
+/// Whether the menu is open belongs to the shell, like every other composer
+/// select, so one menu is open at a time and overlays close it.
+#derive(Eq)
 priv enum CodexPermissionPicker {
   CodexPermissionClosed(@protocol.CodexPermissionMode)
-  CodexPermissionOpen(@protocol.CodexPermissionMode)
   CodexPermissionConfirmingFullAccess(@protocol.CodexPermissionMode)
-} derive(Eq)
+}
 
 ///|
 fn CodexPermissionPicker::mode(
   self : CodexPermissionPicker,
 ) -> @protocol.CodexPermissionMode {
   match self {
-    CodexPermissionClosed(mode)
-    | CodexPermissionOpen(mode)
-    | CodexPermissionConfirmingFullAccess(mode) => mode
-  }
-}
-
-///|
-fn CodexPermissionPicker::is_open(self : CodexPermissionPicker) -> Bool {
-  self is CodexPermissionOpen(_)
-}
-
-///|
-fn CodexPermissionPicker::toggle(
-  self : CodexPermissionPicker,
-) -> CodexPermissionPicker {
-  match self {
-    CodexPermissionClosed(mode) => CodexPermissionOpen(mode)
-    CodexPermissionOpen(mode) => CodexPermissionClosed(mode)
-    CodexPermissionConfirmingFullAccess(_) => self
+    CodexPermissionClosed(mode) | CodexPermissionConfirmingFullAccess(mode) =>
+      mode
   }
 }
 
@@ -60,7 +46,6 @@ fn CodexPermissionPicker::close(
   self : CodexPermissionPicker,
 ) -> CodexPermissionPicker {
   match self {
-    CodexPermissionOpen(mode) => CodexPermissionClosed(mode)
     CodexPermissionConfirmingFullAccess(previous) =>
       CodexPermissionClosed(previous)
     CodexPermissionClosed(_) => self
@@ -102,27 +87,30 @@ fn CodexPermissionPicker::cancel_full_access(
 }
 
 ///|
+#derive(Eq)
 priv struct CodexModelOption {
   id : String
   label : String
   is_default : Bool
   reasoning_efforts : Array[CodexReasoningEffort]
   default_reasoning_effort : String?
-} derive(Eq)
+}
 
 ///|
 /// One effort advertised by app-server for one exact model. Values remain
 /// catalog-owned strings so newer Codex releases can add a level without a
 /// SeekMoon protocol release.
+#derive(Eq)
 priv struct CodexReasoningEffort {
   value : String
   description : String
-} derive(Eq)
+}
 
 ///|
+#derive(Eq)
 priv struct CodexThreadRow {
   id : String
-  title : String
+  title : String?
   cwd : String?
   project_root : String?
   worktree : CodexWorktree?
@@ -131,35 +119,39 @@ priv struct CodexThreadRow {
   // directly comparable with OpenSeek's session mtimes when the shared
   // sidebar interleaves the two sources by recency.
   updated_at_ms : Double?
-} derive(Eq)
+}
 
 ///|
 /// App-server's durable thread status, reduced to the distinction the sidebar
 /// needs. Unknown future variants remain absent instead of being guessed idle.
+#derive(Eq)
 priv enum CodexThreadRuntime {
   ThreadActive
   ThreadInactive
-} derive(Eq)
+}
 
 ///|
 /// A worktree explicitly owned by this Codex thread in SeekMoon's registry.
 /// The annotation comes from the native host; cwd shape alone never claims an
 /// external Codex App or manually-created Git worktree.
+#derive(Eq)
 priv struct CodexWorktree {
   name : String
   path : String
   present : Bool
-} derive(Eq)
+}
 
 ///|
 /// A dirty Codex-owned checkout waits here while the shared composer dialog
 /// asks whether archiving may discard its local-only changes.
+#derive(Eq)
 priv struct CodexArchiveConfirm {
   thread_id : String
   refusal : @protocol.ArchiveNeedsForceReply
-} derive(Eq)
+}
 
 ///|
+#derive(Eq)
 priv struct CodexItem {
   id : String
   kind : String
@@ -167,17 +159,18 @@ priv struct CodexItem {
   // Deltas are presentation-only. `item/completed` replaces `value` and
   // clears this field because the completed item is authoritative.
   streamed : String
-} derive(Eq)
+}
 
 ///|
+#derive(Eq)
 priv struct CodexTurn {
   id : String
   status : String
   // Legacy interrupted turns can retain `startedAt` without ever receiving a
   // `completedAt`. Only app-server's explicit `inProgress` status reports a
   // live turn; it does not identify which process owns the writer.
-  started_at : Int?
-  completed_at : Int?
+  started_at : Int32?
+  completed_at : Int32?
   items : Array[CodexItem]
   // App-server's own statement of how complete `items` is: "full" is the
   // whole history, while "summary" (a `turn/completed` envelope drops the
@@ -186,23 +179,21 @@ priv struct CodexTurn {
   // that predates the field.
   items_view : String?
   error : String?
-} derive(Eq)
+}
 
 ///|
 /// Whether this turn envelope's `items` may replace what the client already
 /// accumulated. Only the explicit "full" view is the complete list; absent
 /// means an older app-server whose envelopes carried full items.
 fn CodexTurn::items_authoritative(self : CodexTurn) -> Bool {
-  match self.items_view {
-    Some(view) => view == "full"
-    None => true
-  }
+  self.items_view.map_or(true, view => view == "full")
 }
 
 ///|
+#derive(Eq)
 priv struct CodexThread {
   id : String
-  title : String
+  title : String?
   cwd : String?
   project_root : String?
   worktree : CodexWorktree?
@@ -212,46 +203,50 @@ priv struct CodexThread {
   branch : String?
   runtime : CodexThreadRuntime?
   turns : Array[CodexTurn]
-} derive(Eq)
+}
 
 ///|
 /// A Codex task before its first prompt. The id is client-local: it isolates
 /// Files and Terminal exactly like OpenSeek's fresh session id, but it is never
 /// sent to app-server as a thread id. `cwd` is the project chosen by the add
 /// button; the host confirms `project_root` before filesystem panels use it.
+#derive(Eq)
 priv struct CodexDraftTask {
   id : String
   cwd : String
   project_root : String?
-} derive(Eq)
+  // A lost thread/start reply may still leave a host-cached thread for this
+  // identity and cwd. Retrying must keep that pair even after an error.
+  thread_start_attempted : Bool
+}
 
 ///|
 /// The Codex page selects either a local draft or an app-server thread, never
 /// both. Keeping that distinction in one enum prevents an empty draft from
 /// accidentally entering resume, archive, polling, or turn APIs.
+#derive(Eq)
 priv enum CodexSelection {
   CodexNoTask
   CodexDraftTask(CodexDraftTask)
   CodexStoredTask(CodexThread)
-} derive(Eq)
+}
 
 ///|
 /// The current checkout and pull request shown beside Codex's model selector.
 /// `thread_id` fences a slow GitHub reply after the user selects another task.
+#derive(Eq)
 priv struct CodexGitStatus {
   thread_id : String
   branch : String?
   pull_request : @protocol.GitPullRequest?
   compare_url : String?
-} derive(Eq)
-
-///|
-priv struct CodexQuestion {
-  id : String
 }
 
 ///|
+#derive(Eq)
 priv struct CodexPendingRequest {
+  response_token : String
+  expanded : Bool
   request_id : Json
   // Every supported app-server reverse request names its owning thread.
   // Keeping that identity here prevents one task from rendering or answering
@@ -259,10 +254,10 @@ priv struct CodexPendingRequest {
   thread_id : String
   method_ : String
   params : Json
-  // `item/tool/requestUserInput` keeps one answer per question. MCP form
-  // elicitation uses the reserved `__content` entry as its JSON editor.
+  question_draft : @question_card.Model
+  // MCP form elicitation uses the reserved `__content` entry as its JSON editor.
   answers : Map[String, String]
-} derive(Eq)
+}
 
 ///|
 /// A display-only receipt for input submitted through `turn/steer`.
@@ -272,22 +267,24 @@ priv struct CodexPendingRequest {
 /// disappears only on a definite request failure or when the corresponding
 /// canonical item is observed under the single-client FIFO rule documented in
 /// `State::with_observed_steer_item`.
+#derive(Eq)
 priv struct CodexSteerReceipt {
-  submission_id : Int
+  submission_id : Int32
   turn_id : String
   submitted : @composer.Draft
   known_user_item_ids : Array[String]
   delivery : CodexSteerDelivery
-} derive(Eq)
+}
 
 ///|
 /// RPC acceptance and transcript durability are separate facts. A successful
 /// `turn/steer` reply advances Sending to Accepted, but only the later
 /// app-server item notification removes the receipt from the display.
+#derive(Eq)
 priv enum CodexSteerDelivery {
   CodexSteerSending
   CodexSteerAccepted
-} derive(Eq)
+}
 
 ///|
 /// The request-time identity and activity cut for one half of the paged
@@ -295,7 +292,7 @@ priv enum CodexSteerDelivery {
 /// accidentally pairing one generation with another request's frontier.
 priv struct CodexCatalogReplyContext {
   archived : Bool
-  generation : Int
+  generation : Int32
   activity_frontier : CodexActivityFrontier
 }
 
@@ -319,7 +316,7 @@ priv enum CodexReplyKind {
   CodexThreadsReply(CodexCatalogReplyContext)
   CodexThreadReply(String, CodexActivityFrontier)
   CodexResumeReply(String)
-  CodexDraftOpenReply(String)
+  CodexDraftOpenReply(String, cwd~ : String)
   CodexDraftThreadReply(String)
   // Both requests own the same composer lock, but their failure receipts are
   // different: start clears the first prompt, while steer clears only Sending.
@@ -336,6 +333,7 @@ priv enum CodexReplyKind {
   CodexCancelLoginReply(String)
   CodexLogoutReply
   CodexApprovalReply
+  CodexQuestionReply(String)
 }
 
 ///|
@@ -343,8 +341,9 @@ priv enum CodexReplyKind {
 /// Reply kinds with different payload shapes normalize to the same owner, so
 /// worktree creation still settles the turn that launched it without allowing
 /// unrelated replies to release the lock.
+#derive(Eq)
 priv enum CodexForeground {
-  CodexDraftOpenForeground(String)
+  CodexDraftOpenForeground(String, cwd~ : String)
   CodexThreadForeground(String)
   CodexResumeForeground(String)
   CodexDraftStartForeground(String)
@@ -357,7 +356,7 @@ priv enum CodexForeground {
   CodexUnarchiveForeground(String)
   CodexCompactForeground(String)
   CodexReviewForeground(String)
-} derive(Eq)
+}
 
 ///|
 /// All Codex-local state transitions. The root frontend wraps this message as
@@ -373,16 +372,14 @@ enum Msg {
   SkillsFailed(cwd~ : String)
   ModelChanged(String)
   EffortChanged(String)
-  TogglePermissionMenu
-  DismissPermissionMenu
   ChoosePermission(@protocol.CodexPermissionMode)
   ConfirmFullAccess
   CancelFullAccess
   GitLoaded(
     thread_id~ : String,
-    generation~ : Int,
+    generation~ : Int32,
     requested_cwd~ : String,
-    reply~ : @protocol.GitPullRequestReply
+    reply~ : @protocol.GitPullRequestReply,
   )
   // The native worktree registry has bound this exact task id to one checkout.
   // This is independent of app-server's settings stream: every frontend sees
@@ -392,12 +389,18 @@ enum Msg {
     project_root~ : String,
     name~ : String,
     path~ : String,
-    present~ : Bool
+    present~ : Bool,
   )
   ToggleGitDetails
   CloseGitDetails
   ToggleWorktreeMode
-  StartDraft(id~ : String, cwd~ : String)
+  StartDraft(
+    id~ : String,
+    cwd~ : String,
+    draft~ : @composer.Draft,
+    worktree~ : Bool,
+  )
+  ChangeDraftProject(cwd~ : String)
   AbandonDraft
   OpenThread(String)
   ArchiveThread(String)
@@ -417,12 +420,13 @@ enum Msg {
   Reply(kind~ : CodexReplyKind, value~ : Json)
   Failed(kind~ : CodexReplyKind, message~ : String)
   StatusChanged(Json)
-  Notification(method_~ : String, params~ : Json, generation~ : Int)
+  Notification(method_~ : String, params~ : Json, generation~ : Int32)
   ServerRequest(
+    response_token~ : String,
     request_id~ : Json,
     method_~ : String,
     params~ : Json,
-    generation~ : Int
+    generation~ : Int32,
   )
 }
 
@@ -442,8 +446,13 @@ pub fn Msg::composer_action(action : @composer.Action) -> Msg {
 ///|
 /// Shell entrypoint for opening a local draft in an exact project directory.
 /// No app-server thread exists until the draft sends its first prompt.
-pub fn Msg::start_draft(id : String, cwd : String) -> Msg {
-  StartDraft(id~, cwd~)
+pub fn Msg::start_draft(
+  id : String,
+  cwd : String,
+  draft~ : @composer.Draft = { task: "", mentions: [], images: [], },
+  worktree~ : Bool = false,
+) -> Msg {
+  StartDraft(id~, cwd~, draft~, worktree~)
 }
 
 ///|
@@ -459,6 +468,12 @@ pub fn Msg::model_changed(id : String) -> Msg {
 /// the value before it can become the next `turn/start` override.
 pub fn Msg::effort_changed(effort : String) -> Msg {
   EffortChanged(effort)
+}
+
+///|
+/// Retarget the selected unsent draft without replacing its composer owner.
+pub fn Msg::change_draft_project(cwd : String) -> Msg {
+  ChangeDraftProject(cwd~)
 }
 
 ///|
@@ -486,21 +501,41 @@ pub fn Msg::logout() -> Msg {
 }
 
 ///|
+pub fn Msg::is_account_action(self : Msg) -> Bool {
+  self is (Login | Logout | CancelLogin)
+}
+
+///|
+#derive(Eq)
+pub struct AccountStatus {
+  priv connection : CodexConnection
+  priv account : CodexAccount
+  priv running : Bool
+  busy : Bool
+  auth_url : String?
+}
+
+///|
+pub fn State::account_status(self : State) -> AccountStatus {
+  {
+    connection: self.connection,
+    account: self.account,
+    running: self.connection is CodexReady && self.is_running(),
+    busy: self.loading,
+    auth_url: self.auth_url,
+  }
+}
+
+///|
 /// Whether a ChatGPT account is signed in on the app-server.
-pub fn State::signed_in(self : State) -> Bool {
+pub fn AccountStatus::signed_in(self : AccountStatus) -> Bool {
   self.account is CodexSignedIn(..)
 }
 
 ///|
 /// Whether the app-server is waiting for a sign-in before Codex can work.
-pub fn State::sign_in_required(self : State) -> Bool {
+pub fn AccountStatus::sign_in_required(self : AccountStatus) -> Bool {
   self.account is CodexSignedOut(true)
-}
-
-///|
-/// The browser sign-in page of a login attempt still in flight.
-pub fn State::pending_auth_url(self : State) -> String? {
-  self.auth_url
 }
 
 ///|
@@ -553,7 +588,7 @@ pub fn Msg::status_changed(value : Json) -> Msg {
 pub fn Msg::notification(
   method_ : String,
   params : Json,
-  generation : Int,
+  generation : Int32,
 ) -> Msg {
   Notification(method_~, params~, generation~)
 }
@@ -561,15 +596,17 @@ pub fn Msg::notification(
 ///|
 /// Decode-free boundary for an app-server request forwarded by the host.
 pub fn Msg::server_request(
+  response_token : String,
   request_id : Json,
   method_ : String,
   params : Json,
-  generation : Int,
+  generation : Int32,
 ) -> Msg {
-  ServerRequest(request_id~, method_~, params~, generation~)
+  ServerRequest(response_token~, request_id~, method_~, params~, generation~)
 }
 
 ///|
+#derive(Eq)
 struct State {
   connection : CodexConnection
   account : CodexAccount
@@ -590,8 +627,9 @@ struct State {
   // Live and archived pagination are independent requests. Each refresh
   // advances both generations so a slower older walk cannot overwrite a
   // newer catalog after reconnect, archive, or device focus changes.
-  live_catalog_generation : Int
-  archived_catalog_generation : Int
+  live_catalog_generation : Int32
+  archived_catalog_generation : Int32
+  saved_drafts : Array[NavigationDraft]
   selection : CodexSelection
   // The last sidebar selection awaiting a history snapshot. A reply carries
   // the same id, so an older request can never replace a newer selection.
@@ -600,13 +638,17 @@ struct State {
   // Every live Git lookup carries the number minted here. The counter belongs
   // to the Codex page rather than a thread or checkout because either can be
   // replaced while an older request is still in flight.
-  git_request_generation : Int
+  git_request_generation : Int32
   git_details_open : Bool
   draft : String
+  draft_addressed : Bool
   mentions : Array[@composer.Mention]
+  images : Array[@composer.Image]
+  // Leaving a draft retires its component cache and delayed editor actions.
+  composer_retirements : Array[@interop.ConversationKey]
   // The first submitted input remains visible while thread/worktree startup
   // has not produced its real app-server User item yet. This is display-only:
-  // request construction continues to read `draft` and `mentions`, and no
+  // request construction continues to read `draft`, `mentions`, and `images`, and no
   // retry or history read is derived from this field.
   submitted_first_prompt : @composer.Draft?
   // Later inputs sent into an in-progress turn get the same immediate visual
@@ -614,10 +656,10 @@ struct State {
   // turn items because app-server does not return the new user item id from
   // `turn/steer`.
   pending_steers : Array[CodexSteerReceipt]
-  next_steer_submission_id : Int
+  next_steer_submission_id : Int32
   // The shared component advances only after app-server accepts a submission.
   // Failed sends therefore keep the local draft.
-  submission_sequence : Int
+  submission_sequence : Int32
   // `$` remains the cwd-scoped app-server catalog. `@` and `#` are owned by
   // the shared component and use the same file/symbol subscriptions as Chat.
   skills : CodexSkillCatalog
@@ -627,14 +669,14 @@ struct State {
   // Actor-owned request generations order the attach snapshot and live
   // reverse-request events. Older snapshots/events are ignored instead of
   // erasing a request that arrived while the snapshot was in flight.
-  request_generation : Int
+  request_generation : Int32
   loading : Bool
   foreground : CodexForeground?
   notice : String
-} derive(Eq)
+}
 
 ///|
-pub fn State::State(loading? : Bool = false) -> State {
+pub fn State::State(loading~ : Bool = false) -> State {
   {
     connection: CodexStarting,
     account: CodexAccountUnknown,
@@ -651,13 +693,17 @@ pub fn State::State(loading? : Bool = false) -> State {
     activity: CodexActivityLedger::empty(),
     live_catalog_generation: 0,
     archived_catalog_generation: 0,
+    saved_drafts: [],
     selection: CodexNoTask,
     requested_thread: None,
     git_status: None,
     git_request_generation: 0,
     git_details_open: false,
     draft: "",
+    draft_addressed: false,
     mentions: [],
+    images: [],
+    composer_retirements: [],
     submitted_first_prompt: None,
     pending_steers: [],
     next_steer_submission_id: 1,
@@ -671,6 +717,13 @@ pub fn State::State(loading? : Bool = false) -> State {
     foreground: None,
     notice: "",
   }
+}
+
+///|
+/// Reset host mirrors without resetting the singleton composer's retirement
+/// cursor. This log spans channels because composer owners include the channel.
+pub fn State::reset_for_channel(self : State) -> State {
+  { ..State(loading=true), composer_retirements: self.composer_retirements, }
 }
 
 ///|
@@ -696,16 +749,16 @@ fn State::registry_turn_cwd(self : State) -> String? {
 ///|
 /// Permission changes are frozen while an operation is being accepted or a
 /// turn is active, so the visible choice always describes the next request.
-fn State::can_choose_permission(self : State) -> Bool {
+pub fn State::can_choose_permission(self : State) -> Bool {
   self.foreground is None && self.active_turn_id() is None
 }
 
 ///|
-/// Build state from the authoritative `thread/read(includeTurns=true)` reply.
-/// The shell's black-box workspace tests use the same boundary as production
-/// instead of constructing Codex's private thread representation.
-pub fn State::from_thread_snapshot(value : Json) -> State {
-  State().with_thread_reply(value, CodexImportedSnapshot)
+/// The permission menu stays shut while Full access awaits confirmation: the
+/// trigger keeps focus behind the dialog, and the dialog owns the choice.
+pub fn State::can_open_permission_menu(self : State) -> Bool {
+  self.can_choose_permission() &&
+  self.permission_picker is CodexPermissionClosed(_)
 }
 
 ///|
@@ -721,7 +774,24 @@ pub fn State::can_start_thread(self : State) -> Bool {
 /// app-server thread yet — the only Codex surface where the unified model
 /// chip may still switch the conversation to another agent.
 pub fn State::composing_draft(self : State) -> Bool {
-  self.selection is CodexDraftTask(_)
+  self.selection is CodexDraftTask({ thread_start_attempted: false, .. })
+}
+
+///|
+/// Adding a project can retarget an unsent draft, but must not replace input
+/// awaiting a first-send retry. A lost reply may already have created its
+/// thread in the original project.
+pub fn State::can_add_project(self : State) -> Bool {
+  match self.selection {
+    CodexDraftTask(draft) => !self.loading && !draft.thread_start_attempted
+    CodexNoTask | CodexStoredTask(_) => true
+  }
+}
+
+///|
+/// Preserve the unsent conversation's launch choice across agent switches.
+pub fn State::draft_worktree_mode(self : State) -> Bool {
+  self.placement.wants_fresh()
 }
 
 ///|
@@ -753,7 +823,7 @@ fn State::with_selected_effort(self : State, effort : String) -> State {
     return { ..self, selected_effort: effort, }
   }
   guard self.selected_model_option() is Some(model) &&
-    model.reasoning_efforts.iter().any(option => option.value == effort) else {
+    model.reasoning_efforts.any(option => option.value == effort) else {
     return self
   }
   { ..self, selected_effort: effort, }
@@ -770,14 +840,14 @@ fn CodexModelOption::reasoning_effort(
   preferred : String,
 ) -> String {
   let preferred = preferred.trim().to_owned()
-  if self.reasoning_efforts.iter().any(option => option.value == preferred) {
+  if self.reasoning_efforts.any(option => option.value == preferred) {
     return preferred
   }
   if self.default_reasoning_effort is Some(default_) &&
-    self.reasoning_efforts.iter().any(option => option.value == default_) {
+    self.reasoning_efforts.any(option => option.value == default_) {
     return default_
   }
-  self.reasoning_efforts.get(0).map(option => option.value).unwrap_or("")
+  self.reasoning_efforts.get(0).map_or("", option => option.value)
 }
 
 ///|
@@ -793,7 +863,10 @@ pub enum CodexModelListing {
 }
 
 ///|
-pub fn State::model_listing(self : State) -> CodexModelListing {
+pub fn State::model_listing(
+  locale~ : @i18n.Locale = English,
+  self : State,
+) -> CodexModelListing {
   if !self.models.is_empty() {
     let options = self.models.map(model => @composer.ModelOption::{
       value: model.id,
@@ -804,13 +877,14 @@ pub fn State::model_listing(self : State) -> CodexModelListing {
     return CodexModels(options, selected=self.selected_model)
   }
   match self.connection {
-    CodexStarting => CodexModelsUnavailable("Codex — connecting…")
-    CodexUnavailable(_) => CodexModelsUnavailable("Codex unavailable")
+    CodexStarting => CodexModelsUnavailable(model_text(locale, Connecting))
+    CodexUnavailable(_) =>
+      CodexModelsUnavailable(model_text(locale, Unavailable))
     CodexReady =>
       if self.account is CodexSignedOut(_) {
-        CodexModelsUnavailable("Sign in to Codex…")
+        CodexModelsUnavailable(model_text(locale, SignIn))
       } else {
-        CodexModelsUnavailable("Codex — loading models…")
+        CodexModelsUnavailable(model_text(locale, LoadingModels))
       }
   }
 }
@@ -930,6 +1004,10 @@ fn State::accepts_reply(self : State, kind : CodexReplyKind) -> Bool {
     | CodexWorktreeTurnReply(thread_id, _)
     | CodexWorktreeRepairReply(thread_id, _) =>
       self.active_thread() is Some(thread) && thread.id == thread_id
+    CodexDraftOpenReply(draft_id, cwd~) =>
+      self.active_draft() is Some(draft) &&
+      draft.id == draft_id &&
+      draft.cwd == cwd
     CodexDraftThreadReply(draft_id) =>
       self.active_draft() is Some(draft) && draft.id == draft_id
     _ => true
@@ -942,7 +1020,7 @@ fn State::accepts_reply(self : State, kind : CodexReplyKind) -> Bool {
 /// foreground lock.
 fn CodexReplyKind::foreground(self : CodexReplyKind) -> CodexForeground? {
   match self {
-    CodexDraftOpenReply(id) => Some(CodexDraftOpenForeground(id))
+    CodexDraftOpenReply(id, cwd~) => Some(CodexDraftOpenForeground(id, cwd~))
     CodexThreadReply(id, _) => Some(CodexThreadForeground(id))
     CodexResumeReply(id) => Some(CodexResumeForeground(id))
     CodexDraftThreadReply(id) => Some(CodexDraftStartForeground(id))
@@ -963,7 +1041,8 @@ fn CodexReplyKind::foreground(self : CodexReplyKind) -> CodexForeground? {
     | CodexModelsReply
     | CodexThreadsReply(_)
     | CodexInterruptReply
-    | CodexApprovalReply => None
+    | CodexApprovalReply
+    | CodexQuestionReply(_) => None
   }
 }
 
@@ -985,7 +1064,7 @@ fn CodexForeground::belongs_to_thread(
     | CodexUnarchiveForeground(owner)
     | CodexCompactForeground(owner)
     | CodexReviewForeground(owner) => owner == thread_id
-    CodexDraftOpenForeground(_)
+    CodexDraftOpenForeground(_, ..)
     | CodexDraftStartForeground(_)
     | CodexLoginForeground
     | CodexCancelLoginForeground(_)
@@ -1007,7 +1086,9 @@ fn State::begin_foreground(self : State, kind : CodexReplyKind) -> State {
 
 ///|
 fn State::owns_foreground(self : State, kind : CodexReplyKind) -> Bool {
-  kind.foreground() is Some(foreground) && self.foreground == Some(foreground)
+  kind.foreground() is Some(foreground) &&
+  self.foreground is Some(current) &&
+  current == foreground
 }
 
 ///|
@@ -1076,8 +1157,7 @@ fn State::terminal_available(
 ) -> Bool {
   self
   .active_placement(channel)
-  .map(placement => placement.is_ready())
-  .unwrap_or(false)
+  .map_or(false, placement => placement.is_ready())
 }
 
 ///|
@@ -1108,10 +1188,32 @@ pub fn State::new_thread_cwd(self : State) -> String {
 }
 
 ///|
+/// Typed project boundary for the new-chat shell. The older Codex launch
+/// representation permits a cwd-less draft; malformed paths remain errors.
+pub fn State::draft_project(
+  self : State,
+  channel : @interop.ChannelId,
+) -> Result[@common.Uri?, String] {
+  guard self.active_draft() is Some(draft) else { return Ok(None) }
+  let path = if draft.project_root is Some(root) {
+    root
+  } else if draft.cwd.is_empty() {
+    return Ok(None)
+  } else {
+    draft.cwd
+  }
+  if @resource.of_path(channel, path) is Some(project) {
+    Ok(Some(project))
+  } else {
+    Err("Invalid Codex draft project path: " + path)
+  }
+}
+
+///|
 /// The project in which the selected local draft may create a worktree. A
 /// draft receives `project_root` only from `codex.draft.open`; the browser's
 /// original cwd is not enough to offer a filesystem-mutating launch mode.
-pub fn State::worktree_launch_workspace(
+fn State::worktree_launch_workspace(
   self : State,
   channel : @interop.ChannelId,
 ) -> @common.Uri? {
@@ -1152,15 +1254,39 @@ fn State::with_open_draft(
   guard self.active_draft() is Some(draft) &&
     draft.id == draft_id &&
     value is Object(fields) &&
-    @jsonx.json_text(fields, "draftId") == Some(draft_id) &&
+    @jsonx.json_text(fields, "draftId") is Some(reply_draft_id) &&
+    reply_draft_id == draft_id &&
+    @jsonx.json_text(fields, "cwd") is Some(cwd) &&
     @jsonx.json_text(fields, "projectRoot") is Some(project_root) else {
     return { ..self, notice: "Malformed Codex draft workspace reply", }
   }
   {
     ..self,
-    selection: CodexDraftTask({ ..draft, project_root: Some(project_root), }),
+    selection: CodexDraftTask({
+      ..draft,
+      cwd,
+      project_root: Some(project_root),
+    }),
     notice: "",
   }
+}
+
+///|
+test "Codex draft adopts the host-confirmed resource path" {
+  let draft = State().select_draft("desktop-windows", "/c:/work/project")
+  let opened = draft.with_open_draft("desktop-windows", {
+    "draftId": "desktop-windows",
+    "cwd": "/C:/work/canonical-project",
+    "projectRoot": "/C:/work/canonical-project",
+  })
+  guard opened.active_draft() is Some(draft) else { fail("expected a draft") }
+  assert_eq(draft.cwd, "/C:/work/canonical-project")
+  assert_eq(draft.project_root, Some("/C:/work/canonical-project"))
+  let channel = @interop.ChannelId::Local
+  assert_eq(
+    opened.worktree_launch_workspace(channel),
+    @resource.of_path(channel, "/c:/work/canonical-project"),
+  )
 }
 
 ///|
@@ -1169,12 +1295,19 @@ fn State::select_draft(self : State, id : String, cwd : String) -> State {
   let cwd = cwd.trim().to_owned()
   {
     ..self,
-    selection: CodexDraftTask({ id, cwd, project_root: None, }),
+    selection: CodexDraftTask({
+      id,
+      cwd,
+      project_root: None,
+      thread_start_attempted: false,
+    }),
     requested_thread: None,
     git_status: None,
     git_details_open: false,
     draft: "",
+    draft_addressed: false,
     mentions: [],
+    images: [],
     submitted_first_prompt: None,
     pending_steers: [],
     skills: CodexSkillsEmpty,
@@ -1187,14 +1320,8 @@ fn State::select_draft(self : State, id : String, cwd : String) -> State {
 }
 
 ///|
-/// Expose the draft as read-only text for shell-level integration tests.
-pub fn State::draft_text(self : State) -> String {
-  self.draft
-}
-
-///|
 /// Add an editor comment as the same annotation chip OpenSeek renders. The
-/// textarea remains the user's typed draft; selected source and comment travel
+/// textarea remains the user's typed draft; selected text and comment travel
 /// as structured context and are deduplicated like ordinary file mentions.
 /// Original-revision comments retain their source line but deliberately have no
 /// working-document navigation range.
@@ -1204,28 +1331,49 @@ pub fn State::with_editor_comment(
   range : @common.Range,
   comment : String,
   quote : String,
-  side? : @mention_context.AnnotationSide = @mention_context.WorkingRevision,
+  side~ : @mention_context.AnnotationSide = @mention_context.WorkingRevision,
 ) -> State {
   let mentions = self.mentions.copy()
-  let annotation : @composer.Mention = {
-    ref_: @mention_context.Annotation(
-      file~,
-      start_line=range.start_line_number,
-      end_line=range.end_line_number,
-      quote~,
-      comment~,
-      side~,
-    ),
-    range: if side is @mention_context.OriginalRevision {
-      None
-    } else {
-      Some(range)
-    },
-  }
+  let annotation = @composer.Mention::editor_annotation(
+    file,
+    range,
+    quote,
+    comment,
+    side~,
+  )
   if !mentions.contains(annotation) {
     mentions.push(annotation)
   }
   { ..self, mentions, }
+}
+
+///|
+/// Use the shared draft operation for Codex's independently owned composer.
+pub fn State::with_semantic_selection(
+  self : State,
+  reference : @mention_context.SemanticSearchReference?,
+) -> State {
+  let draft : @composer.Draft = {
+    task: self.draft,
+    mentions: self.mentions,
+    images: self.images,
+  }
+  { ..self, mentions: draft.with_semantic_selection(reference).mentions, }
+}
+
+///|
+/// Keep Office selections in Codex's independently owned composer using the
+/// same explicit-confirmation and accumulation rules as the OpenSeek composer.
+pub fn State::with_office_selection(
+  self : State,
+  materialized : String?,
+) -> State {
+  let draft : @composer.Draft = {
+    task: self.draft,
+    mentions: self.mentions,
+    images: self.images,
+  }
+  { ..self, mentions: draft.with_office_selection(materialized).mentions, }
 }
 
 ///|
@@ -1295,7 +1443,8 @@ fn CodexWorktree::from_create_reply(
 ) -> CodexWorktree? {
   for info in reply.worktrees {
     if info.name == reply.name &&
-      info.codex_thread == Some(thread_id) &&
+      info.codex_thread is Some(codex_thread) &&
+      codex_thread == thread_id &&
       info.present &&
       !info.path.trim().is_empty() {
       return Some({ name: info.name, path: info.path, present: true, })
@@ -1315,7 +1464,7 @@ fn CodexThread::decode(value : Json) -> CodexThread? {
   }
   let runtime = match CodexThreadRuntime::decode(fields.get("status")) {
     Some(runtime) => Some(runtime)
-    None if turns.iter().any(turn => turn.is_running()) => Some(ThreadActive)
+    None if turns.any(turn => turn.is_running()) => Some(ThreadActive)
     None => None
   }
   Some({
@@ -1331,7 +1480,8 @@ fn CodexThread::decode(value : Json) -> CodexThread? {
 }
 
 ///|
-/// Combine app-server's cwd with the native host's managed-worktree metadata.
+/// The native registry owns the checkout path for managed worktrees; app-server
+/// can still report the creation-time cwd when a stored task is reopened.
 /// An unannotated cwd remains an ordinary root even when app-server reports a
 /// different `projectRoot`: SeekMoon must not claim ownership of an external
 /// Codex App or manually-created Git worktree from path shape alone.
@@ -1348,9 +1498,8 @@ fn CodexThread::placement(
       if !worktree.present {
         return Some(@interop.MissingWorktree(project~, name=worktree.name))
       }
-      guard self.cwd is Some(cwd) &&
-        !cwd.trim().is_empty() &&
-        @resource.of_path(channel, cwd) is Some(root) else {
+      guard !worktree.path.trim().is_empty() &&
+        @resource.of_path(channel, worktree.path) is Some(root) else {
         return None
       }
       Some(@interop.Worktree(project~, name=worktree.name, root~))
@@ -1371,19 +1520,19 @@ fn CodexThread::placement(
 }
 
 ///|
-fn CodexThreadRow::title(fields : Map[String, Json]) -> String {
+fn CodexThreadRow::title(fields : Map[String, Json]) -> String? {
   let title = @jsonx.json_text(fields, "name").unwrap_or("").trim().to_owned()
   if !title.is_empty() {
-    return title
+    return Some(title)
   }
   let preview = @jsonx.json_text(fields, "preview")
     .unwrap_or("")
     .trim()
     .to_owned()
   if preview.is_empty() {
-    "New chat"
+    None
   } else {
-    preview
+    Some(preview)
   }
 }
 
@@ -1496,11 +1645,11 @@ fn State::with_models(self : State, value : Json) -> State {
     })
   }
   let selected_model = if self.selected_model.is_empty() ||
-    !models.iter().any(model => model.id == self.selected_model) {
+    !models.any(model => model.id == self.selected_model) {
     if !default_model.is_empty() {
       default_model
     } else {
-      models.get(0).map(model => model.id).unwrap_or("")
+      models.get(0).map_or("", model => model.id)
     }
   } else {
     self.selected_model
@@ -1508,8 +1657,7 @@ fn State::with_models(self : State, value : Json) -> State {
   let selected_effort = models
     .iter()
     .find_first(model => model.id == selected_model)
-    .map(model => model.reasoning_effort(self.selected_effort))
-    .unwrap_or("")
+    .map_or("", model => model.reasoning_effort(self.selected_effort))
   { ..self, models, selected_model, selected_effort, notice: "", }
 }
 
@@ -1536,14 +1684,14 @@ fn State::with_threads(
     let next = {
       ..self,
       threads: self.threads.filter(live => {
-        !threads.iter().any(archived => archived.id == live.id)
+        !threads.any(archived => archived.id == live.id)
       }),
       archived_threads: threads,
       activity,
       notice: "",
     }
     if next.active_thread() is Some(active) &&
-      next.archived_threads.iter().any(thread => thread.id == active.id) {
+      next.archived_threads.any(thread => thread.id == active.id) {
       return next.without_thread(active.id)
     }
     return next
@@ -1553,8 +1701,8 @@ fn State::with_threads(
   // newer and authoritative, so do not let an older list snapshot erase the
   // active row from the navigation rail.
   let visible = if self.active_thread() is Some(active) &&
-    !threads.iter().any(thread => thread.id == active.id) &&
-    !self.archived_threads.iter().any(thread => thread.id == active.id) {
+    !threads.any(thread => thread.id == active.id) &&
+    !self.archived_threads.any(thread => thread.id == active.id) {
     // The list snapshot has no stamp for this thread; carry the one its
     // previous row held (the `thread/start` reply's), so the fresh thread
     // does not sink below stamped history until the next refresh.
@@ -1573,9 +1721,7 @@ fn State::with_threads(
         updated_at_ms: carried_ms,
       },
     ]
-    for thread in threads {
-      visible.push(thread)
-    }
+    visible.append(threads)
     visible
   } else {
     threads
@@ -1625,21 +1771,31 @@ fn State::with_requests(self : State, value : Json) -> State {
   let pending_requests : Array[CodexPendingRequest] = []
   for value in values {
     guard value is Object(request) &&
+      @jsonx.json_text(request, "response_token") is Some(response_token) &&
       request.get("request_id") is Some(request_id) &&
       @jsonx.json_text(request, "method") is Some(method_) &&
       request.get("params") is Some(params) &&
-      CodexPendingRequest::decode(request_id, method_, params) is Some(decoded) else {
+      CodexPendingRequest::decode(response_token, request_id, method_, params)
+      is Some(decoded) else {
       continue
     }
     // Preserve edits for a request already shown while replacing the list
     // with the actor's exact live ownership snapshot.
-    let key = request_id.stringify()
-    let answers = self.pending_requests
+    let existing = self.pending_requests
       .iter()
-      .find_first(existing => existing.request_id.stringify() == key)
-      .map(existing => existing.answers)
-      .unwrap_or(Map([]))
-    pending_requests.push({ ..decoded, answers, })
+      .find_first(existing => existing.response_token == response_token)
+    pending_requests.push(
+      match existing {
+        Some(existing) =>
+          {
+            ..decoded,
+            answers: existing.answers,
+            expanded: existing.expanded,
+            question_draft: existing.question_draft,
+          }
+        None => decoded
+      },
+    )
   }
   { ..self, pending_requests, request_generation: generation, }
 }
@@ -1821,14 +1977,15 @@ fn State::with_worktree_change(
 fn State::with_git_reply(
   self : State,
   thread_id : String,
-  generation : Int,
+  generation : Int32,
   requested_cwd : String,
   reply : @protocol.GitPullRequestReply,
 ) -> State {
   guard self.active_thread() is Some(active) &&
     active.id == thread_id &&
     generation == self.git_request_generation &&
-    active.cwd == Some(requested_cwd) else {
+    active.cwd is Some(active_cwd) &&
+    active_cwd == requested_cwd else {
     return self
   }
   {
@@ -1880,7 +2037,8 @@ fn State::without_thread(self : State, thread_id : String) -> State {
     } else {
       self.selection
     },
-    requested_thread: if self.requested_thread == Some(thread_id) {
+    requested_thread: if self.requested_thread is Some(requested) &&
+      requested == thread_id {
       None
     } else {
       self.requested_thread
@@ -1947,7 +2105,7 @@ fn State::with_login(self : State, value : Json) -> State {
 ///|
 fn State::is_running(self : State) -> Bool {
   guard self.active_thread() is Some(active) else { return false }
-  active.turns.iter().any(turn => turn.is_running())
+  active.turns.any(turn => turn.is_running())
 }
 
 ///|
@@ -2050,11 +2208,18 @@ fn State::with_observed_first_prompt(self : State) -> State {
 }
 
 ///|
-/// The exact interval in which the transcript should show the submitted
-/// first input locally and the composer should say `Starting…`.
+/// The interval in which the transcript still shows the local first prompt.
 fn State::waiting_for_first_user_item(self : State) -> Bool {
   self.submitted_first_prompt is Some(_) &&
-  self.active_thread().map(thread => !thread.has_user_item()).unwrap_or(true)
+  self.active_thread().map_or(true, thread => !thread.has_user_item())
+}
+
+///|
+/// After the first User item arrives, Codex turns can overlap; there is no
+/// single-turn heartbeat to infer for the transcript.
+pub fn State::run_heartbeat(self : State) -> @transcript.RunHeartbeat? {
+  guard self.waiting_for_first_user_item() else { return None }
+  Some({ stage: Starting, step: None, started_ms: None, tokens: 0, })
 }
 
 ///|
@@ -2075,7 +2240,7 @@ fn CodexTurn::merged_onto(self : CodexTurn, existing : CodexTurn) -> CodexTurn {
     .unwrap_or(item)
   })
   for incoming in self.items {
-    if !existing.items.iter().any(item => item.id == incoming.id) {
+    if !existing.items.any(item => item.id == incoming.id) {
       items.push(incoming)
     }
   }
@@ -2138,7 +2303,7 @@ fn State::with_notification(
   self : State,
   method_ : String,
   params : Json,
-  generation : Int,
+  generation : Int32,
 ) -> State {
   guard params is Object(fields) else { return self }
   if method_ == "serverRequest/resolved" &&
@@ -2197,7 +2362,10 @@ fn State::with_notification(
   let next = match method_ {
     "thread/name/updated" =>
       if @jsonx.json_text(fields, "name") is Some(title) {
-        { ..observed, selection: CodexStoredTask({ ..active, title, }), }
+        {
+          ..observed,
+          selection: CodexStoredTask({ ..active, title: Some(title), }),
+        }
       } else {
         observed
       }
@@ -2261,40 +2429,70 @@ fn State::with_notification(
 ///|
 fn State::with_pending_request(
   self : State,
+  response_token : String,
   request_id : Json,
   method_ : String,
   params : Json,
-  generation : Int,
+  generation : Int32,
 ) -> State {
   if generation <= self.request_generation {
     return self
   }
-  guard CodexPendingRequest::decode(request_id, method_, params)
+  guard CodexPendingRequest::decode(response_token, request_id, method_, params)
     is Some(request) else {
     return { ..self, request_generation: generation, }
   }
   let key = request_id.stringify()
-  if self.pending_requests
-    .iter()
-    .any(request => request.request_id.stringify() == key) {
+  if self.pending_requests.any(request => {
+      request.response_token == response_token
+    }) {
     return { ..self, request_generation: generation, }
   }
-  let pending_requests = self.pending_requests.copy()
+  let pending_requests = self.pending_requests.filter(previous => {
+    previous.request_id.stringify() != key
+  })
   pending_requests.push(request)
   { ..self, pending_requests, request_generation: generation, }
 }
 
 ///|
 fn CodexPendingRequest::decode(
+  response_token : String,
   request_id : Json,
   method_ : String,
   params : Json,
 ) -> CodexPendingRequest? {
-  guard params is Object(fields) &&
+  guard !response_token.is_blank() &&
+    params is Object(fields) &&
     @jsonx.json_text(fields, "threadId") is Some(thread_id) else {
     return None
   }
-  Some({ request_id, thread_id, method_, params, answers: Map([]), })
+  Some({
+    response_token,
+    request_id,
+    thread_id,
+    method_,
+    params,
+    answers: Map([]),
+    expanded: false,
+    question_draft: @question_card.Model(),
+  })
+}
+
+///|
+fn State::toggle_request(self : State, request_key : String) -> State {
+  {
+    ..self,
+    pending_requests: self.pending_requests.map(request => {
+      if request.response_token == request_key &&
+        self.active_thread() is Some(active) &&
+        request.thread_id == active.id {
+        { ..request, expanded: !request.expanded, }
+      } else {
+        request
+      }
+    }),
+  }
 }
 
 ///|
@@ -2307,7 +2505,7 @@ fn State::with_request_answer(
   {
     ..self,
     pending_requests: self.pending_requests.map(request => {
-      if request.request_id.stringify() == request_key &&
+      if request.response_token == request_key &&
         self.active_thread() is Some(active) &&
         request.thread_id == active.id {
         let answers = request.answers.copy()
@@ -2323,20 +2521,84 @@ fn State::with_request_answer(
 ///|
 fn CodexPendingRequest::questions(
   self : CodexPendingRequest,
-) -> Array[CodexQuestion] {
-  guard self.params is Object(fields) &&
+) -> Array[@question_card.Question] {
+  guard self.method_ == "item/tool/requestUserInput" &&
+    self.params is Object(fields) &&
     fields.get("questions") is Some(Array(values)) else {
     return []
   }
-  let questions : Array[CodexQuestion] = []
+  let questions : Array[@question_card.Question] = []
   for value in values {
     guard value is Object(question) &&
       @jsonx.json_text(question, "id") is Some(id) else {
       continue
     }
-    questions.push({ id, })
+    let options : Array[@question_card.Choice] = []
+    if question.get("options") is Some(Array(values)) {
+      for value in values {
+        if value is Object(option) &&
+          @jsonx.json_text(option, "label") is Some(label) {
+          options.push({
+            label,
+            description: @jsonx.json_text(option, "description").unwrap_or(""),
+          })
+        }
+      }
+    }
+    questions.push({
+      id,
+      title: @jsonx.json_text(question, "question").unwrap_or(
+        @jsonx.json_text(question, "header").unwrap_or(""),
+      ),
+      options,
+    })
   }
   questions
+}
+
+///|
+fn State::with_question_action(
+  self : State,
+  request_key : String,
+  action : @question_card.Action,
+) -> State {
+  {
+    ..self,
+    pending_requests: self.pending_requests.map(request => {
+      if request.response_token == request_key &&
+        request.method_ == "item/tool/requestUserInput" &&
+        self.active_thread() is Some(active) &&
+        request.thread_id == active.id {
+        {
+          ..request,
+          question_draft: request.question_draft.update(
+            request.questions(),
+            action,
+          ),
+        }
+      } else {
+        request
+      }
+    }),
+  }
+}
+
+///|
+fn State::with_question_error(
+  self : State,
+  request_key : String,
+  error : String,
+) -> State {
+  {
+    ..self,
+    pending_requests: self.pending_requests.map(request => {
+      if request.response_token == request_key {
+        { ..request, question_draft: request.question_draft.failed(error), }
+      } else {
+        request
+      }
+    }),
+  }
 }
 
 ///|
@@ -2366,9 +2628,14 @@ fn CodexPendingRequest::response(
       }
     }
     "item/tool/requestUserInput" => {
+      // Closing the whole card returns an unanswered batch in the Codex protocol.
+      if decision == Json("cancel") {
+        return Some({ "answers": {} })
+      }
+      let draft = self.question_draft.answers()
       let answers : Map[String, Json] = Map([])
       for question in self.questions() {
-        let text = self.answers.get(question.id).unwrap_or("").trim().to_owned()
+        let text = draft.get(question.id).unwrap_or("").trim()
         if text.is_empty() {
           return None
         }
@@ -2379,7 +2646,7 @@ fn CodexPendingRequest::response(
     "mcpServer/elicitation/request" => {
       guard decision is String(decision_name) else { return None }
       if decision_name == "decline" || decision_name == "cancel" {
-        Some({ "action": Json(decision_name), "content": Json::null() })
+        Some({ "action": Json(decision_name), "content": null })
       } else {
         let text = self.answers
           .get("__content")
@@ -2395,50 +2662,14 @@ fn CodexPendingRequest::response(
 }
 
 ///|
-fn CodexItem::text(self : CodexItem) -> String {
+fn CodexItem::text(
+  locale~ : @i18n.Locale = English,
+  self : CodexItem,
+) -> String {
   let streamed = self.streamed
   guard self.value is Object(fields) else { return self.value.stringify() }
   match self.kind {
-    "userMessage" => {
-      let parts : Array[String] = []
-      let mentions : Array[@mention_context.MentionRef] = []
-      if fields.get("content") is Some(Array(values)) {
-        for value in values {
-          if value is Object(input) &&
-            @jsonx.json_text(input, "text") is Some(text) {
-            // Editor annotations are sent as one shared mention envelope in a
-            // text input. Unwrap each one before combining it with native
-            // app-server file mentions for the shared transcript renderer.
-            match @mention_context.parse(text) {
-              Some(parsed) => {
-                if !parsed.task.is_empty() {
-                  parts.push(parsed.task)
-                }
-                for mention in parsed.mentions {
-                  mentions.push(mention)
-                }
-              }
-              None => parts.push(text)
-            }
-          } else if value is Object(input) &&
-            @jsonx.json_text(input, "type") is Some("mention") &&
-            @jsonx.json_text(input, "path") is Some(path) {
-            // This envelope is presentation-only. Codex still sends and
-            // stores native `UserInput::Mention` values; adapting them here
-            // lets the shared transcript rebuild the same chips its composer
-            // showed without changing the app-server payload.
-            mentions.push(
-              @mention_context.Symbol(
-                name=@jsonx.json_text(input, "name").unwrap_or(path),
-                file=path,
-                line=0,
-              ),
-            )
-          }
-        }
-      }
-      @mention_context.encode(mentions, parts.join("\n"))
-    }
+    "userMessage" => self.user_content().text()
     "agentMessage" | "plan" => {
       let text = @jsonx.json_text(fields, "text").unwrap_or("")
       if text.is_empty() {
@@ -2467,7 +2698,9 @@ fn CodexItem::text(self : CodexItem) -> String {
         }
       }
     "commandExecution" => {
-      let command = @jsonx.json_text(fields, "command").unwrap_or("Command")
+      let command = @jsonx.json_text(fields, "command").unwrap_or(
+        model_text(locale, CommandLabel),
+      )
       let output = @jsonx.json_text(fields, "aggregatedOutput").unwrap_or(
         streamed,
       )
@@ -2480,15 +2713,16 @@ fn CodexItem::text(self : CodexItem) -> String {
     "fileChange" =>
       fields
       .get("changes")
-      .map(value => value.stringify())
-      .unwrap_or("File changes")
+      .map_or(model_text(locale, FileChanges), value => value.stringify())
     "webSearch" =>
-      "Web search: " + @jsonx.json_text(fields, "query").unwrap_or("")
+      model_text(locale, WebSearch) +
+      @jsonx.json_text(fields, "query").unwrap_or("")
     "imageView" =>
-      "Viewed image: " + @jsonx.json_text(fields, "path").unwrap_or("")
+      model_text(locale, ViewedImagePrefix) +
+      @jsonx.json_text(fields, "path").unwrap_or("")
     "enteredReviewMode" | "exitedReviewMode" =>
       @jsonx.json_text(fields, "review").unwrap_or(self.kind)
-    "contextCompaction" => "Compacted conversation context"
+    "contextCompaction" => model_text(locale, Compacted)
     _ => self.value.stringify()
   }
 }
@@ -2497,7 +2731,10 @@ fn CodexItem::text(self : CodexItem) -> String {
 /// Convert one app-server semantic item into the display model consumed by
 /// OpenSeek's transcript renderer. This is the only place that knows both
 /// vocabularies; the shared view never switches on Codex JSON item names.
-fn CodexItem::transcript_item(self : CodexItem) -> @transcript.TranscriptItem {
+fn CodexItem::transcript_item(
+  locale~ : @i18n.Locale = English,
+  self : CodexItem,
+) -> @transcript.TranscriptItem {
   // Every app-server item is one response-shaped item: prose, a thought, or
   // one tool call, each with the other two parts empty. Codex commits them
   // separately, so they are never folded into one numbered step.
@@ -2512,22 +2749,23 @@ fn CodexItem::transcript_item(self : CodexItem) -> @transcript.TranscriptItem {
       calls~,
       replay=false,
       finished=false,
+      end_sequence=None,
     )
   }
   let kind = match self.kind {
-    "userMessage" => @transcript.User(self.text())
-    "agentMessage" | "plan" => response(None, Some(self.text()), [])
-    "reasoning" => response(Some(self.text()), None, [])
-    "contextCompaction" => @transcript.Summary(self.text())
+    "userMessage" => @transcript.User(content=self.user_content())
+    "agentMessage" | "plan" => response(None, Some(self.text(locale~)), [])
+    "reasoning" => response(Some(self.text(locale~)), None, [])
+    "contextCompaction" => @transcript.Summary(self.text(locale~))
     _ => {
       // A command still running may have streamed part of its output; the
       // app-server reports nothing at all as an empty string.
       let output = self.tool_output()
       let outcome : @transcript.ToolOutcome = if self.tool_has_result() {
         Done(
-          content=output,
+          content=Content([Text(output)]),
           is_error=self.tool_failed(),
-          brief=self.tool_brief(),
+          brief=self.tool_brief(locale~),
         )
       } else if output.is_empty() {
         Pending(output=None)
@@ -2537,6 +2775,7 @@ fn CodexItem::transcript_item(self : CodexItem) -> @transcript.TranscriptItem {
       response(None, None, [
         {
           call_id: self.id,
+          children: [],
           name: self.tool_name(),
           arguments: self.tool_arguments(),
           outcome,
@@ -2562,6 +2801,48 @@ fn CodexItem::tool_name(self : CodexItem) -> String {
   match self.kind {
     "commandExecution" => "shell"
     "fileChange" => "edit"
+    "collabAgentToolCall" =>
+      // The app-server schema identifies the operation explicitly. Do not
+      // infer a spawn from a prompt or from arbitrary tool output.
+      if self.value is Object(fields) &&
+        @jsonx.json_text(fields, "tool") is Some(tool) {
+        match tool {
+          "spawnAgent" => "spawn_agent"
+          "wait" => "wait_agent"
+          "sendInput" => "send_input"
+          "sendMessage" => "send_message"
+          "resumeAgent" => "resume_agent"
+          "followupTask" => "followup_task"
+          "interruptAgent" => "interrupt_agent"
+          "closeAgent" => "close_agent"
+          "listAgents" => "list_agents"
+          _ => self.kind
+        }
+      } else {
+        self.kind
+      }
+    "dynamicToolCall" =>
+      // A dynamically registered tool may be named "edit" or "read" without
+      // implementing our built-in operation. Preserve its name and namespace
+      // for display while keeping it out of built-in category/diff decoding.
+      if self.value is Object(fields) &&
+        @jsonx.json_text(fields, "tool") is Some(tool) {
+        if @jsonx.json_text(fields, "namespace") is Some(tool_namespace) {
+          "dynamic__\{tool_namespace}__\{tool}"
+        } else {
+          "dynamic__\{tool}"
+        }
+      } else {
+        self.kind
+      }
+    "mcpToolCall" =>
+      if self.value is Object(fields) &&
+        @jsonx.json_text(fields, "server") is Some(server) &&
+        @jsonx.json_text(fields, "tool") is Some(tool) {
+        "mcp__\{server}__\{tool}"
+      } else {
+        self.kind
+      }
     other => other
   }
 }
@@ -2576,11 +2857,7 @@ fn CodexItem::tool_arguments(self : CodexItem) -> String? {
   let arguments : Json? = match self.kind {
     "commandExecution" =>
       Some({ "command": @jsonx.json_text(fields, "command").unwrap_or("") })
-    "fileChange" =>
-      match fields.get("changes") {
-        Some(changes) => Some({ "changes": changes })
-        None => None
-      }
+    "fileChange" => fields.get("changes").map(changes => { "changes": changes })
     "webSearch" =>
       Some({ "query": @jsonx.json_text(fields, "query").unwrap_or("") })
     "imageView" =>
@@ -2597,7 +2874,7 @@ fn CodexItem::tool_arguments(self : CodexItem) -> String? {
 fn CodexItem::tool_has_result(self : CodexItem) -> Bool {
   guard self.value is Object(fields) else { return true }
   match @jsonx.json_text(fields, "status") {
-    Some("inProgress") | Some("pending") => false
+    Some("inProgress") | Some("in_progress") | Some("pending") => false
     _ => true
   }
 }
@@ -2611,8 +2888,11 @@ fn CodexItem::tool_failed(self : CodexItem) -> Bool {
     Some("failed") | Some("declined") | Some("cancelled") => true
     _ => false
   }
+  // Dynamic tools may complete transport successfully but report a failed
+  // operation through their explicit success flag.
   failed_status ||
-  @jsonx.json_int(fields, "exitCode").map(code => code != 0).unwrap_or(false)
+  (self.kind == "dynamicToolCall" && fields.get("success") is Some(False)) ||
+  @jsonx.json_int(fields, "exitCode").map_or(false, code => code != 0)
 }
 
 ///|
@@ -2633,18 +2913,37 @@ fn CodexItem::tool_output(self : CodexItem) -> String {
 ///|
 /// The activity summary owns the count (for example "Ran 2 commands"); this
 /// brief labels the individual expandable row underneath it.
-fn CodexItem::tool_brief(self : CodexItem) -> String? {
+fn CodexItem::tool_brief(
+  locale~ : @i18n.Locale = English,
+  self : CodexItem,
+) -> String? {
   guard self.value is Object(fields) else { return Some(self.kind) }
   Some(
     match self.kind {
       "commandExecution" =>
-        @jsonx.json_text(fields, "command").unwrap_or("Command")
-      "fileChange" => "Changed files"
-      "webSearch" => "Searched the web"
-      "imageView" => "Viewed image"
-      "enteredReviewMode" => "Entered review mode"
-      "exitedReviewMode" => "Exited review mode"
-      other => other
+        @jsonx.json_text(fields, "command").unwrap_or(
+          model_text(locale, CommandLabel),
+        )
+      "fileChange" => model_text(locale, ChangedFiles)
+      "webSearch" => model_text(locale, SearchedWeb)
+      "imageView" => model_text(locale, ViewedImage)
+      "imageGeneration" => model_text(locale, GenerateImage)
+      "sleep" => model_text(locale, WaitLabel)
+      "enteredReviewMode" => model_text(locale, EnteredReview)
+      "exitedReviewMode" => model_text(locale, ExitedReview)
+      "collabAgentToolCall" =>
+        match self.tool_name() {
+          "spawn_agent" => model_text(locale, CreateSubagent)
+          "wait_agent" => model_text(locale, WaitSubagents)
+          "send_input" | "send_message" => model_text(locale, SendSubagent)
+          "resume_agent" => model_text(locale, ResumeSubagent)
+          "followup_task" => model_text(locale, AssignSubagent)
+          "interrupt_agent" => model_text(locale, StopSubagent)
+          "close_agent" => model_text(locale, CloseSubagent)
+          "list_agents" => model_text(locale, ListSubagents)
+          name => name
+        }
+      _ => self.tool_name()
     },
   )
 }
@@ -2654,6 +2953,7 @@ fn CodexItem::tool_brief(self : CodexItem) -> String? {
 /// view used for OpenSeek. Notices and per-turn failures become ordinary
 /// danger messages, so Codex does not need a parallel banner/message layout.
 pub fn State::transcript_items(
+  locale~ : @i18n.Locale = English,
   self : State,
 ) -> Array[@transcript.TranscriptItem] {
   let items : Array[@transcript.TranscriptItem] = []
@@ -2666,16 +2966,44 @@ pub fn State::transcript_items(
   }
   if self.waiting_for_first_user_item() &&
     self.submitted_first_prompt is Some(submitted) {
-    items.push({
-      kind: @transcript.User(submitted.prompt()),
-      ts: None,
-      sequence: None,
-    })
+    items.push({ kind: submitted.user_item(), ts: None, sequence: None, })
   }
   if self.active_thread() is Some(active) {
     for turn in active.turns {
+      // app-server owns the turn boundary. A commentary message cannot become
+      // the final answer just because it happens to be last in a stopped turn.
+      let mut final_id : String? = None
+      if turn.status == "completed" && turn.error is None {
+        for item in turn.items {
+          if item.kind == "agentMessage" &&
+            !item.text().is_blank() &&
+            item.value is Object(fields) {
+            let phase = @jsonx.json_text(fields, "phase")
+            if phase is None || phase == Some("final_answer") {
+              final_id = Some(item.id)
+            }
+          }
+        }
+      }
       for item in turn.items {
-        let transcript_item = item.transcript_item()
+        let transcript_item = item.transcript_item(locale~)
+        let transcript_item = if final_id == Some(item.id) &&
+          transcript_item.kind
+          is @transcript.Assistant(reasoning~, prose~, calls~, replay~, ..) {
+          {
+            ..transcript_item,
+            kind: @transcript.Assistant(
+              reasoning~,
+              prose~,
+              calls~,
+              replay~,
+              finished=true,
+              end_sequence=None,
+            ),
+          }
+        } else {
+          transcript_item
+        }
         // GPT can commit a reasoning item whose only payload is encrypted:
         // until app-server exposes summary text, there is nothing the
         // transcript can display and an empty thought becomes a blank
@@ -2698,10 +3026,28 @@ pub fn State::transcript_items(
       }
       if turn.error is Some(message) {
         items.push({
-          kind: @transcript.Failure(message),
+          kind: if turn.status == "interrupted" {
+            @transcript.Stopped(message)
+          } else {
+            @transcript.Failure(message)
+          },
           ts: None,
           sequence: None,
         })
+      } else if turn.status == "interrupted" || turn.status == "failed" {
+        items.push({
+          kind: if turn.status == "interrupted" {
+            @transcript.Stopped("Stopped")
+          } else {
+            @transcript.Failure("Failed")
+          },
+          ts: None,
+          sequence: None,
+        })
+      } else if turn.status == "completed" && final_id is None {
+        // Preserve a successful empty turn as a boundary without inventing an
+        // answer or folding its process into a later completed turn.
+        items.push({ kind: @transcript.TurnEnd, ts: None, sequence: None, })
       }
     }
   }
@@ -2763,7 +3109,7 @@ test "Codex interrupted history is not a running signal" {
           "id": "turn-1",
           "status": "interrupted",
           "startedAt": 100,
-          "completedAt": Json::null(),
+          "completedAt": null,
           "items": [],
         },
       ],
@@ -2779,7 +3125,7 @@ test "Codex interrupted history is not a running signal" {
           "id": "turn-1",
           "status": "inProgress",
           "startedAt": 100,
-          "completedAt": Json::null(),
+          "completedAt": null,
           "items": [],
         },
       ],
@@ -2821,6 +3167,7 @@ test "Codex running turn supplies the interrupt target" {
 ///|
 test "Codex request replies preserve structured values" {
   let request : CodexPendingRequest = {
+    response_token: "token-1",
     request_id: Json(7),
     thread_id: "thread-1",
     method_: "item/tool/requestUserInput",
@@ -2834,18 +3181,31 @@ test "Codex request replies preserve structured values" {
         },
       ],
     },
-    answers: { "scope": "Small" },
+    answers: {},
+    expanded: false,
+    question_draft: @question_card.Model(),
   }
+  let request = {
+    ..request,
+    question_draft: request.question_draft.update(
+      request.questions(),
+      Select(question="scope", option="Small"),
+    ),
+  }
+  assert_eq(request.response(Json("cancel")), Some({ "answers": {} }))
   assert_eq(
     request.response(Json("accept")),
     Some({ "answers": { "scope": { "answers": ["Small"] } } }),
   )
   let command : CodexPendingRequest = {
+    response_token: "token-1",
     request_id: Json(8),
     thread_id: "thread-1",
     method_: "item/commandExecution/requestApproval",
     params: { "threadId": "thread-1" },
     answers: {},
+    expanded: false,
+    question_draft: @question_card.Model(),
   }
   let decision : Json = {
     "acceptWithExecpolicyAmendment": {
@@ -3011,7 +3371,7 @@ test "Codex thread replies are visible before catalog refresh" {
   )
   assert_eq(state.threads.length(), 1)
   assert_eq(state.threads[0].id, "thread-1")
-  assert_eq(state.threads[0].title, "Smoke test")
+  assert_eq(state.threads[0].title, Some("Smoke test"))
   assert_eq(state.threads[0].project_root, Some("/project"))
   assert_eq(state.worktree_launch_workspace(@interop.ChannelId::Local), None)
   let external_worktree = State().with_thread_reply(
@@ -3099,7 +3459,7 @@ test "opening a Codex conversation preserves its catalog position" {
   assert_eq(opened.threads.map(thread => thread.id), [
     "thread-new", "thread-middle", "thread-old",
   ])
-  assert_eq(opened.threads[1].title, "Middle refreshed")
+  assert_eq(opened.threads[1].title, Some("Middle refreshed"))
 }
 
 ///|
@@ -3212,7 +3572,7 @@ test "Codex editor annotations stay in chips and preserve model context" {
       end_line=3,
       quote="obsolete()",
       comment="keep this removal",
-      side=@mention_context.OriginalRevision
+      side=@mention_context.OriginalRevision,
     ),
   )
   assert_eq(original.mentions[1].range, None)
@@ -3220,3 +3580,193 @@ test "Codex editor annotations stay in chips and preserve model context" {
 
 ///|
 pub extend State with Eq::{equal, not_equal}
+
+///|
+pub fn State::with_review_changes(
+  self : State,
+  selection : @mention_context.ReviewChanges,
+  adding~ : Bool,
+) -> State {
+  let draft : @composer.Draft = {
+    task: self.draft,
+    mentions: self.mentions,
+    images: self.images,
+  }
+  { ..self, mentions: draft.with_review_changes(selection, adding~).mentions, }
+}
+
+///|
+fn CodexItem::user_content(self : CodexItem) -> @deepseek.Content {
+  guard self.value is Object(fields) else {
+    return @deepseek.Content([Text(self.value.stringify())])
+  }
+  guard fields.get("content") is Some(Array(values)) else {
+    return @deepseek.Content([])
+  }
+  let content : Array[@deepseek.ContentPart] = []
+  let texts : Array[String] = []
+  let mentions : Array[@mention_context.MentionRef] = []
+  let flush_text = () => {
+    if !texts.is_empty() || !mentions.is_empty() {
+      content.push(Text(@mention_context.encode(mentions, texts.join("\n"))))
+      texts.clear()
+      mentions.clear()
+    }
+  }
+  for value in values {
+    guard value is Object(input) else { continue }
+    if @jsonx.json_text(input, "text") is Some(text) {
+      match @mention_context.parse(text) {
+        Some(parsed) => {
+          if !parsed.task.is_empty() {
+            texts.push(parsed.task)
+          }
+          mentions.append(parsed.mentions)
+        }
+        None => texts.push(text)
+      }
+    } else if @jsonx.json_text(input, "type") is Some("image") &&
+      @jsonx.json_text(input, "url") is Some(url) {
+      flush_text()
+      content.push(ImageUrl(url~))
+    } else if @jsonx.json_text(input, "type") is Some("mention") &&
+      @jsonx.json_text(input, "path") is Some(path) {
+      mentions.push(
+        @mention_context.Symbol(
+          name=@jsonx.json_text(input, "name").unwrap_or(path),
+          file=path,
+          line=0,
+        ),
+      )
+    }
+  }
+  flush_text()
+  @deepseek.Content(content)
+}
+
+///|
+/// Attach the shared browser context to the current Codex composer draft.
+pub fn State::with_browser_annotation(
+  self : State,
+  mention : @composer.Mention,
+) -> State {
+  let draft : @composer.Draft = {
+    task: self.draft,
+    mentions: self.mentions,
+    images: self.images,
+  }
+  { ..self, mentions: draft.with_mention(mention).mentions, }
+}
+
+///|
+test "Codex same-id replacement does not inherit answers, disclosure, or old card actions" {
+  let initial = State::from_thread_snapshot({
+    "thread": { "id": "thread-1", "turns": [] },
+  })
+  let params : Json = {
+    "threadId": "thread-1",
+    "questions": [{ "id": "scope" }],
+  }
+  let old = initial
+    .with_pending_request(
+      "old-token",
+      Json(7),
+      "item/tool/requestUserInput",
+      params,
+      1,
+    )
+    .with_question_action(
+      "old-token",
+      Edit(question="scope", text="old answer"),
+    )
+    .toggle_request("old-token")
+  assert_eq(
+    old.pending_requests[0].question_draft.answers().get("scope"),
+    Some("old answer"),
+  )
+  let snapshot = old.with_requests({
+    "generation": 1,
+    "data": [
+      {
+        "request_id": 7,
+        "response_token": "old-token",
+        "method": "item/tool/requestUserInput",
+        "params": params,
+      },
+    ],
+  })
+  assert_eq(
+    snapshot.pending_requests[0].question_draft.answers().get("scope"),
+    Some("old answer"),
+  )
+  assert_true(snapshot.pending_requests[0].expanded)
+  let fresh = snapshot
+    .with_pending_request(
+      "new-token",
+      Json(7),
+      "item/tool/requestUserInput",
+      params,
+      3,
+    )
+    .with_question_action("old-token", Edit(question="scope", text="late edit"))
+  assert_eq(fresh.pending_requests.length(), 1)
+  assert_eq(fresh.pending_requests[0].response_token, "new-token")
+  assert_true(fresh.pending_requests[0].question_draft.answers().is_empty())
+  assert_false(fresh.pending_requests[0].expanded)
+  let recovered = old.with_requests({
+    "generation": 3,
+    "data": [
+      {
+        "request_id": 7,
+        "response_token": "new-token",
+        "method": "item/tool/requestUserInput",
+        "params": params,
+      },
+    ],
+  })
+  assert_eq(recovered.pending_requests[0].response_token, "new-token")
+  assert_true(recovered.pending_requests[0].question_draft.answers().is_empty())
+  assert_false(recovered.pending_requests[0].expanded)
+  let resolved = recovered.with_notification(
+    "serverRequest/resolved",
+    { "requestId": 7 },
+    4,
+  )
+  let stale = resolved.with_requests({
+    "generation": 3,
+    "data": [
+      {
+        "request_id": 7,
+        "response_token": "new-token",
+        "method": "item/tool/requestUserInput",
+        "params": params,
+      },
+    ],
+  })
+  assert_true(stale.pending_requests.is_empty())
+}
+
+///|
+test "draft project distinguishes no project from malformed paths" {
+  let channel = @interop.ChannelId::Local
+  assert_eq(State().draft_project(channel), Ok(None))
+  assert_eq(
+    State().select_draft("scratch", "").draft_project(channel),
+    Ok(None),
+  )
+  let valid = State().select_draft("project", "/workspace")
+  assert_true(valid.draft_project(channel) is Ok(Some(_)))
+  assert_true(
+    State().select_draft("invalid", "relative").draft_project(channel) is Err(_),
+  )
+  let confirmed_invalid = {
+    ..valid,
+    selection: CodexDraftTask({
+      id: "project",
+      cwd: "/workspace",
+      project_root: Some(""),
+      thread_start_attempted: false,
+    }),
+  }
+  assert_true(confirmed_invalid.draft_project(channel) is Err(_))
+}

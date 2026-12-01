@@ -10,6 +10,7 @@
 /// so `Created` alone proves only that the agent once created *a* file at this
 /// path. Use `created_and_unchanged`, which pairs the provenance with a content
 /// check, rather than `get(...) is Some(Created)`.
+#derive(Eq, Debug)
 pub enum FileState {
   /// The agent created this file this session — a `write` to a path that did
   /// not exist. Editing it afterward keeps this state; it is still the agent's
@@ -19,7 +20,7 @@ pub enum FileState {
   /// this session — an `edit`/`multi_edit`, or a `write` overwriting a
   /// pre-existing non-source file.
   Modified
-} derive(Eq, Debug)
+}
 
 ///|
 /// The internal per-path record: provenance plus the file's identity — a
@@ -58,12 +59,37 @@ priv struct Entry {
 /// never as "not created".
 struct FileStateMap {
   entries : Map[String, Entry]
+  created_directories : Set[String]
+  lock : @async.Mutex
 }
 
 ///|
 /// A fresh, empty session file-state map.
 pub fn FileStateMap::FileStateMap() -> FileStateMap {
-  { entries: Map([]), }
+  { entries: Map([]), created_directories: Set([]), lock: Mutex(), }
+}
+
+///|
+/// Create missing parent directories one at a time and record only the
+/// directories this call actually created. A concurrent creator wins the
+/// `mkdir` race without granting this session provenance for that directory.
+pub async fn FileStateMap::create_parent_directories(
+  self : FileStateMap,
+  path : String,
+) -> Unit {
+  let missing : Array[String] = []
+  let mut current = @workspace_path.parent_dir_preserving_separators(path)
+  while current is Some(directory) && !@fs.exists(directory) {
+    missing.push(directory)
+    current = @workspace_path.parent_dir_preserving_separators(directory)
+  }
+  for directory in missing.rev_iter() {
+    @fs.mkdir(directory) catch {
+      @os_error.OsError(AlreadyExists, ..) => continue
+      error => raise error
+    }
+    self.record_created_directory(directory)
+  }
 }
 
 ///|
@@ -84,6 +110,33 @@ pub fn FileStateMap::record_created(
   digest : String,
 ) -> Unit {
   self.entries[path] = { provenance: Created, digest, }
+}
+
+///|
+/// Record a directory created by a file tool during this session.
+pub fn FileStateMap::record_created_directory(
+  self : FileStateMap,
+  path : String,
+) -> Unit {
+  self.created_directories.insert(path)
+}
+
+///|
+/// Whether a file tool created `path` as a directory this session.
+pub fn FileStateMap::created_directory(
+  self : FileStateMap,
+  path : String,
+) -> Bool {
+  self.created_directories.contains(path)
+}
+
+///|
+/// Drop directory provenance after its directory has been removed.
+pub fn FileStateMap::forget_directory(
+  self : FileStateMap,
+  path : String,
+) -> Unit {
+  self.created_directories.remove(path)
 }
 
 ///|
@@ -120,9 +173,7 @@ pub fn FileStateMap::record_edited(
   seen_digest : String,
   result_digest : String,
 ) -> Unit {
-  let provenance = if self.entries.get(path)
-    is Some({ provenance: Created, digest: stored, }) &&
-    stored == seen_digest {
+  let provenance = if self.created_and_unchanged(path, seen_digest) {
     Created
   } else {
     Modified
@@ -143,9 +194,8 @@ pub fn FileStateMap::get(self : FileStateMap, path : String) -> FileState? {
 ///|
 /// Whether the agent created `path` this session AND the file there now still has
 /// the content the agent last wrote — `current_digest` matches the recorded
-/// digest. This is the gate `remove` uses (it hashes the bytes it reads back and
-/// passes them here): it refuses when the path was never created by the agent or
-/// when its content differs from what the agent wrote (rebound since).
+/// digest. `remove` uses this to allow automatic deletion; other files need
+/// approval rather than being treated as unchanged agent-created content.
 pub fn FileStateMap::created_and_unchanged(
   self : FileStateMap,
   path : String,
@@ -162,6 +212,26 @@ pub fn FileStateMap::created_and_unchanged(
 /// again rather than as still-agent-created.
 pub fn FileStateMap::forget(self : FileStateMap, path : String) -> Unit {
   self.entries.remove(path)
+}
+
+///|
+/// Drop provenance for one recursively removed directory and its descendants.
+pub fn FileStateMap::forget_tree(self : FileStateMap, path : String) -> Unit {
+  fn spelling(path : String) -> String {
+    if @async.platform is Windows {
+      path.replace_all(old="\\", new="/")
+    } else {
+      path
+    }
+  }
+  let root = spelling(path)
+  let prefix = root + "/"
+  fn keep(key : String) -> Bool {
+    let key = spelling(key)
+    key != root && !key.has_prefix(prefix)
+  }
+  self.entries.retain((key, _) => keep(key))
+  self.created_directories.retain(keep)
 }
 
 ///|
@@ -214,7 +284,7 @@ test "an edit keeps Created only when it saw the agent's own content" {
   assert_true(ok.get("a.mbt") is Some(Created))
   assert_true(ok.created_and_unchanged("a.mbt", edited))
   // Rebound-then-edited: the tool read foreign content (not what the agent
-  // wrote), so Created is downgraded and the file is no longer deletable.
+  // wrote), so Created is downgraded and deletion now needs approval.
   let rebound = FileStateMap::FileStateMap()
   rebound.record_created("a.mbt", created)
   rebound.record_edited("a.mbt", foreign, after_foreign)
@@ -259,7 +329,14 @@ test "distinct path spellings are distinct keys (a safe under-approximation)" {
 }
 
 ///|
-pub extend FileState with Debug::{to_repr}
-
-///|
-pub extend FileState with Eq::{equal, not_equal}
+test "targeted edits do not grant Created provenance to other paths" {
+  let state = FileStateMap::FileStateMap()
+  let before = content_digest("before")
+  let after = content_digest("after")
+  state.record_modified("modified", before)
+  for path in ["unknown", "modified"] {
+    state.record_edited(path, before, after)
+    assert_true(state.get(path) is Some(Modified))
+    assert_false(state.created_and_unchanged(path, after))
+  }
+}

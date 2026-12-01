@@ -4,14 +4,15 @@
 /// contains only open lexer modes. Stack edits share unchanged tails
 /// while cached states remain isolated from later edits. Derived equality is
 /// what callers use to detect re-tokenization convergence.
+#derive(Eq)
 struct TokenizerState {
   modes : @list.List[Byte]
-} derive(Eq)
+}
 
 ///|
 /// Creates the canonical normal tokenizer state.
 pub fn TokenizerState::TokenizerState() -> TokenizerState {
-  { modes: @list.new(), }
+  { modes: List([]), }
 }
 
 ///|
@@ -54,6 +55,7 @@ pub impl Debug for TokenizerState with fn to_repr(self) {
 /// Highlight classification, widened toward Monaco's standard token
 /// types. Existing tags and class names are stable for specs; new tags
 /// extend the set for the per-language lexers.
+#derive(Eq, Debug)
 pub(all) enum HighlightTag {
   Keyword
   Identifier
@@ -74,17 +76,18 @@ pub(all) enum HighlightTag {
   Tag
   Attribute
   Invalid
-} derive(Eq, Debug)
+}
 
 ///|
 /// One highlighted span within a single line, in line-local UTF-16
 /// code-unit offsets. Token ranges must never split a surrogate pair: the
 /// viewer slices the document text at these offsets.
+#derive(Eq, Debug)
 pub(all) struct LineToken {
-  start : Int
-  end : Int
+  start : Int32
+  end : Int32
   tag : HighlightTag
-} derive(Eq, Debug)
+}
 
 ///|
 /// Line-at-a-time tokenization, Monaco's `ITokenizationSupport`: the
@@ -109,7 +112,7 @@ pub struct TokenizationChangedEvent {
 
 ///|
 priv struct TokenizationSupportEntry {
-  id : Int
+  id : Int32
   tokenizer : &LineTokenizer
 }
 
@@ -127,7 +130,7 @@ priv struct TokenizationSupportEntry {
 /// `LineTokenizer` API and are intentionally absent.
 struct TokenizationRegistry {
   tokenizers : Map[String, TokenizationSupportEntry]
-  next_id : Ref[Int]
+  next_id : Ref[Int32]
   did_change : @base_common.Emitter[TokenizationChangedEvent]
   mut color_map : Array[String]?
 }
@@ -289,8 +292,8 @@ pub fn is_capitalized(word : StringView) -> Bool {
 /// carry identical copies.
 pub fn push_token(
   tokens : Array[LineToken],
-  start : Int,
-  end : Int,
+  start : Int32,
+  end : Int32,
   tag : HighlightTag,
 ) -> Unit {
   if tokens is [.., last] && last.tag == tag && last.end == start {

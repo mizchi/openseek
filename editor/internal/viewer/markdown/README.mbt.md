@@ -5,6 +5,15 @@ Multi-target safe Markdown-to-HTML conversion shared by browser features.
 The package owns the cmark boundary. One parse with `layout=true` and
 `locs=true` supplies both safe HTML and a `MarkdownDocumentProjection`, so the
 rendered document and its source facts cannot describe different parses.
+Parse-local cmark IDs associate AST nodes with renderer values internally.
+Document callers opt into `source_mapping=true`, which supplies cmark's
+`node_attributes` callback to write `Meta.loc` directly onto source-owning
+elements as `data-markdown-source-start` and `data-markdown-source-end`.
+These are zero-based, half-open UTF-16 coordinates. The additional
+`data-markdown-source-owner="true"` marker distinguishes enclosing feedback
+context from the independent semantic code-line coordinates. cmark owns the
+HTML layout and attribute escaping; HTML carries no parse-local node IDs.
+Feedback and other retained context save source ranges and snapshot identity.
 Callers must pass the exact LF-normalized `TextSnapshot::get_value`; this
 package does not create a second coordinate space by normalizing input itself.
 The current cmark inline cleaner cannot safely consume an isolated low
@@ -22,16 +31,35 @@ but have `None` boundary entries. An unrepresentable displayed/source
 relationship likewise remains visible with an entirely non-semantic map
 instead of guessing a provider position.
 
-Top-level blocks that the current safe renderer produces as one root HTML
-element receive an explicit `rendered_element_index`. Nested anchors and
-source blocks that produce comments, text, or no in-place element receive
-`None`; blank lines, link definitions, and omitted raw HTML therefore never
-shift a root-element ordinal. Code-block identity and per-line projection are
-independent of that DOM association. For a code block, the ordinal is valid
-for the default renderer and the current one-root code-override contract; the
-package-owned Diago, tokenized-code, and Mermaid paths all satisfy that
-contract. A caller that returns zero or multiple root elements must not use the
-ordinal for DOM association.
+With source mapping enabled, paragraphs, headings, quotes, lists, tables,
+code blocks, and thematic breaks carry their own source ranges. List items,
+table rows, and table cells also carry ranges from the same AST, so tight list
+text and individual cells resolve without expanding to the whole container.
+Math blocks have no cmark attribute callback and receive one package-owned
+source-bearing wrapper. The optional `render_math(tex, display)` callback
+renders both math spans and blocks; without it, cmark keeps escaped TeX source.
+The browser adapter supplies `viewer/common/math` for KaTeX HTML and visible
+parse errors. Hosts load compatible CSS and fonts. Callback-generated HTML
+must preserve the host's content trust boundary.
+Blank lines, link definitions, and omitted raw HTML have no element to mark. A tight list paragraph has no `<p>`; its `<li>`
+owns the item source range.
+Nested paragraphs and code blocks retain their own source ranges. A container
+and its sole child can share the same source range; ranges describe source
+provenance and do not uniquely identify DOM elements.
+
+Package-owned diagrams write the source attributes on their existing root.
+A custom code renderer receives `MarkdownCodeBlock::node_id` and can opt into
+`code_block_renderer_owns_source_root=true` when it writes
+`markdown_source_attributes(block.block_source_range)` on its own
+root. Other custom code HTML receives one source-bearing wrapper, so empty or
+multiple-root output cannot shift another block's association.
+
+`MarkdownBlockAnchor::is_root_element` identifies the top-level blocks used by
+section folding. Folding matches source ranges only against article root
+elements, retaining separate nested elements even when their ranges overlap.
+Features read coordinates from HTML without an ID-to-range index or matching
+DOM children to AST traversal positions. Code-line semantic mapping remains
+independent.
 
 `MarkdownResourceKind` keeps outer resource policy typed. A block opts into
 MoonBit Markdown semantics only for a `MoonBitMarkdown` resource and a full
@@ -205,6 +233,11 @@ or active model language, threads tokenizer state across lines, and emits the
 existing `monaco-tokenized-source`/`mtk*` classes. Hover and whole-line Markdown
 comments both use that owner.
 
+`render_tokenized_code_lines` uses the same stateful tokenizer but consumes
+exactly the projected lines. Its callback receives each line's source facts
+and escaped token HTML, allowing the document view to emit source-bearing
+rows directly without adding a synthetic trailing line.
+
 ## Sections
 
 `markdown_sections` derives the heading tree from an already-parsed projection.
@@ -274,36 +307,21 @@ test "an empty section is not foldable" {
 }
 ```
 
-`body_rendered_element_indexes` is the run of root-element ordinals a collapse
-would hide. It excludes the heading's own element — the heading stays visible as
-the affordance — and skips anchors that produced no in-place root element, so
-hiding the run never shifts an unrelated element's ordinal.
+`body_source_ranges` returns the source ranges of roots a collapse would hide.
+It excludes the heading's own element and skips anchors that produced no
+in-place root element.
 
 ```mbt check
 ///|
-test "the hidden run is the body's ordinals, never the heading's" {
-  let projection = @markdown.render_markdown(
-      (
-        #|# Title
-        #|
-        #|first
-        #|
-        #|second
-        #|
-      ),
-    ).projection
+test "the hidden nodes belong to the body, never the heading" {
+  let projection = @markdown.render_markdown("# Title\n\nfirst\n\nsecond\n").projection
   guard @markdown.markdown_sections(projection) is [section, ..] else {
     fail("expected one section")
   }
-  debug_inspect(
-    (
-      projection.block_anchors[section.heading_anchor_index].rendered_element_index,
-      section.body_rendered_element_indexes(projection),
-    ),
-    content=(
-      #|(Some(0), [1, 2])
-    ),
-  )
+  let heading_range = projection.block_anchors[section.heading_anchor_index].source_range
+  let body_ranges = section.body_source_ranges(projection)
+  assert_eq(body_ranges.length(), 2)
+  assert_false(body_ranges.contains(heading_range))
 }
 ```
 

@@ -16,7 +16,7 @@ async fn write_eval_result_files(out_dir : String, result : EvalResult) -> Unit 
   @report.write_files(
     "\{out_dir}/eval_results/\{eval_result_artifact_name(result)}",
     result.markdown(),
-    result.to_json(),
+    ToJson::to_json(result),
     html=result.html(),
   )
 }
@@ -33,70 +33,8 @@ fn EvalReport::to_json(self : EvalReport) -> Json {
     "successes": self.successes,
     "passed": self.passed(),
     "out_dir": self.out_dir,
-    "results": ([ for result in self.results => result.to_json() ] : Json),
+    "results": self.results,
   }
-}
-
-///|
-fn EvalResult::to_json(self : EvalResult) -> Json {
-  {
-    "index": self.index,
-    "prompt_label": self.prompt_label,
-    "success": self.success,
-    "reason": self.reason,
-    "workspace": self.workspace,
-    "log_path": self.log_path,
-    "session_id": self.session_id,
-    "events_path": self.events_path,
-    "exit_code": self.exit_code,
-    "steps": self.steps,
-    "tool_results": self.tool_results,
-    "tool_errors": self.tool_errors,
-    "shell_uses": self.shell_uses,
-    "shell_failures": self.shell_failures,
-    "runtime_notices": self.runtime_notices,
-    "finished": self.finished,
-    "finish_message": self.finish_message,
-    "terminal_status": self.terminal_status,
-    "terminal_message": self.terminal_message,
-    "validation": self.validation.to_json(),
-    "parse_errors": self.parse_errors,
-    "partial_tail": self.partial_tail,
-    "moon_check_uses": self.moon_check_uses,
-    "moon_test_uses": self.moon_test_uses,
-    "moon_run_e_mentions": self.moon_run_e_mentions,
-    "moon_run_c_mentions": self.moon_run_c_mentions,
-    "bad_run_e_mentions": self.bad_run_e_mentions,
-    "from_str_mentions": self.from_str_mentions,
-    "parse_int_mentions": self.parse_int_mentions,
-    "argparse_mentions": self.argparse_mentions,
-    "old_argparse_mentions": self.old_argparse_mentions,
-    "c_ffi_mentions": self.c_ffi_mentions,
-    "env_args_mentions": self.env_args_mentions,
-    "result_style_mentions": self.result_style_mentions,
-    "try_mentions": self.try_mentions,
-    "warnings": self.warnings,
-  }
-}
-
-///|
-fn ValidationResult::to_json(self : ValidationResult) -> Json {
-  {
-    "ran": self.ran,
-    "passed": self.passed,
-    "reason": self.reason,
-    "moon_check": self.moon_check,
-    "moon_test": self.moon_test,
-    "file_probe": self.file_probe,
-    "stdin_probe": self.stdin_probe,
-    "duplicate_probe": self.duplicate_probe,
-    "probes": ([ for probe in self.probes => probe.to_json() ] : Json),
-  }
-}
-
-///|
-fn ProbeResult::to_json(self : ProbeResult) -> Json {
-  { "name": self.name, "passed": self.passed, "reason": self.reason }
 }
 
 ///|
@@ -150,8 +88,7 @@ fn EvalReport::as_report(self : EvalReport) -> @report.Report {
       Metric(name="output", value=self.out_dir),
     ],
     metric_columns=[
-      "Steps", "Tool Results", "Tool Errors", "Shell Failures", "Finished", "Validation",
-      "Exit Code",
+      "Steps", "Tool Results", "Tool Errors", "Finished", "Validation", "Exit Code",
     ],
     rows=[
       for result in self.results => {
@@ -177,8 +114,7 @@ fn EvalResult::as_report(
       Metric(name="events", value=empty_dash(self.events_path)),
     ],
     metric_columns=[
-      "Steps", "Tool Results", "Tool Errors", "Shell Failures", "Finished", "Validation",
-      "Exit Code",
+      "Steps", "Tool Results", "Tool Errors", "Finished", "Validation", "Exit Code",
     ],
     rows=[eval_result_row(self, out_dir~, include_eval_link=false)],
   )
@@ -200,7 +136,6 @@ fn eval_result_row(
       Metric(name="Steps", value=result.steps.to_string()),
       Metric(name="Tool Results", value=result.tool_results.to_string()),
       Metric(name="Tool Errors", value=result.tool_errors.to_string()),
-      Metric(name="Shell Failures", value=result.shell_failures.to_string()),
       Metric(name="Finished", value=result.finished.to_string()),
       Metric(name="Validation", value=validation_status(result.validation)),
       Metric(name="Exit Code", value=result.exit_code.to_string()),
@@ -248,7 +183,6 @@ fn eval_details(
     ),
     Metric(name="Parse Errors", value=result.parse_errors.to_string()),
     Metric(name="Partial Tail", value=result.partial_tail.to_string()),
-    Metric(name="Shell Uses", value=result.shell_uses.to_string()),
     Metric(name="Runtime Notices", value=result.runtime_notices.to_string()),
     Metric(name="moon check mentions", value=result.moon_check_uses.to_string()),
     Metric(name="moon test mentions", value=result.moon_test_uses.to_string()),
@@ -327,7 +261,7 @@ fn eval_result_artifact_name(result : EvalResult) -> String {
 }
 
 ///|
-fn display_index(result : EvalResult) -> Int {
+fn display_index(result : EvalResult) -> Int32 {
   if result.index > 0 {
     result.index
   } else {

@@ -16,10 +16,10 @@ fn browse(
   emit : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
   path : String,
-  generation~ : Int,
+  generation~ : Int32,
 ) -> @cmd.Cmd {
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let reply = @interop.bridge_request(channel, @commands.fs_browse, {
         path: match path.trim() {
           "" => None
@@ -43,6 +43,7 @@ fn browse(
         emit(reply_message(channel, reply, generation~, drives=true)),
       )
     })
+    |> ignore
   })
 }
 
@@ -55,10 +56,10 @@ fn create_folder(
   channel : @interop.ChannelId,
   parent : String,
   name : String,
-  generation~ : Int,
+  generation~ : Int32,
 ) -> @cmd.Cmd {
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let reply = @interop.bridge_request(
         channel,
         @commands.fs_create_directory,
@@ -95,6 +96,7 @@ fn create_folder(
         emit(reply_message(channel, reply, generation~, drives=false)),
       )
     })
+    |> ignore
   })
 }
 
@@ -104,7 +106,7 @@ fn create_folder(
 fn reply_message(
   channel : @interop.ChannelId,
   reply : @protocol.BrowseDirectoryReply,
-  generation~ : Int,
+  generation~ : Int32,
   drives~ : Bool,
 ) -> Msg {
   match reply {

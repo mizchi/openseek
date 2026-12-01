@@ -23,7 +23,7 @@
 //   <symbol name="parse_hover" file="a.mbt" line="5"/>
 //   <annotation file="a.mbt" lines="12-20">
 //   <quote>
-//   ...the selected source, verbatim...
+//   ...the selected text, verbatim...
 //   </quote>
 //   <user_comment>
 //   ...what the user said about it...
@@ -44,34 +44,107 @@
 ///|
 /// One mention chip in envelope form. `Symbol`'s `file` is `""` (and `line`
 /// 0) when the language server could not place it; `Annotation` is an editor
-/// comment — the selected source, its revision side, and what the user said.
+/// comment — selected text, source location, revision side, and user feedback.
+#derive(Eq, Debug)
 pub(all) enum AnnotationSide {
   WorkingRevision
   OriginalRevision
-} derive(Eq, Debug)
+}
 
 ///|
+#derive(Eq, Debug)
 pub(all) enum MentionRef {
+  BrowserAnnotation(element~ : @protocol.BrowserElement)
+  ReviewChanges(ReviewChanges)
   Skill(name~ : String)
   File(path~ : String)
-  Symbol(name~ : String, file~ : String, line~ : Int)
+  Symbol(name~ : String, file~ : String, line~ : Int32)
+  SemanticSearch(SemanticSearchReference)
+  SemanticSearchArtifact(SemanticSearchArtifact)
+  // A materialized read-only Office selection. The JSON body is carried
+  // verbatim into the Agent prompt using the office-viewer schema.
+  OfficeSelection(materialized~ : String)
+  InteractiveAnswer(ArtifactSnapshot)
   Annotation(
     file~ : String,
-    start_line~ : Int,
-    end_line~ : Int,
+    start_line~ : Int32,
+    end_line~ : Int32,
     quote~ : String,
     comment~ : String,
-    side~ : AnnotationSide
+    side~ : AnnotationSide,
   )
-} derive(Eq, Debug)
+}
+
+///|
+/// A snapshot of selected semantic-search results. It is one Composer mention
+/// even when it contains many files and ranges; the snapshot stays independent
+/// from the live Search panel so later searches cannot silently change it.
+#derive(Eq, Debug)
+pub(all) struct SemanticSearchReference {
+  id : String
+  root : String
+  patterns : Array[String]
+  include_glob : String
+  exclude_glob : String
+  matches : Array[@protocol.SemanticSelectionMatch]
+}
+
+///|
+/// Small selections stay in the prompt as structured XML. Larger selections
+/// are materialized only when the user sends, so the composer never creates
+/// files merely because a search row was toggled.
+const MaxInlineSemanticReferenceMatches : Int32 = 100
+
+///|
+const MaxInlineSemanticReferenceSourceUnits : Int32 = 24000
+
+///|
+pub fn SemanticSearchReference::is_inlineable(
+  self : SemanticSearchReference,
+) -> Bool {
+  self.matches.length() <= MaxInlineSemanticReferenceMatches &&
+  self.matches.fold(init=0, (total, match_) => {
+    total + match_.matched_source.length()
+  }) <=
+  MaxInlineSemanticReferenceSourceUnits
+}
+
+///|
+/// The Host request that writes this selection as a JSONL file below `root`.
+/// The checkout receiving the turn may differ from the root the search ran
+/// in, so the caller names it.
+pub fn SemanticSearchReference::materialize_payload(
+  self : SemanticSearchReference,
+  root~ : String,
+) -> @protocol.MaterializeSemanticSelectionPayload {
+  {
+    root,
+    artifact_id: self.id,
+    patterns: self.patterns,
+    include_glob: self.include_glob,
+    exclude_glob: self.exclude_glob,
+    matches: self.matches,
+  }
+}
+
+///|
+/// A generated JSONL snapshot used when a semantic selection is too large to
+/// put in the prompt itself.
+#derive(Eq, Debug)
+pub(all) struct SemanticSearchArtifact {
+  path : String
+  pattern_count : Int32
+  match_count : Int32
+}
 
 ///|
 /// A `<user_mentions>` envelope parsed back into its parts: the chips and the
 /// typed task text (possibly empty — a draft of chips alone still sends).
+#derive(Debug)
 pub struct MentionMessage {
   mentions : Array[MentionRef]
   task : String
-} derive(Debug)
+}
 
 ///|
 /// One mention-tag attribute in its wire representation. Keeping encoding and
@@ -124,22 +197,38 @@ pub fn MentionMessage::display_text(self : MentionMessage) -> String {
 }
 
 ///|
+/// User feedback carried by a citation, separate from its selected source text.
+pub fn MentionRef::comment(self : MentionRef) -> String? {
+  match self {
+    Annotation(comment~, ..) if !comment.trim().is_empty() => Some(comment)
+    OfficeSelection(materialized~) => office_selection_comment(materialized)
+    _ => None
+  }
+}
+
+///|
 /// The editor location represented by a mention chip. Skills and unresolved
 /// symbols have no target; comments on the original revision deliberately do
 /// not point into the working file.
+#derive(Eq, Debug)
 pub struct Target {
   file : String
   range : @common.Range?
   annotation : String?
-} derive(Eq, Debug)
+}
 
 ///|
 /// The short marker displayed before a mention's label.
 pub fn glyph(mention : MentionRef) -> String {
   match mention {
+    BrowserAnnotation(_) => "◎"
+    ReviewChanges(_) => "⑂"
     Skill(_) => "$"
     File(_) => "@"
     Symbol(_) => "#"
+    SemanticSearch(_) | SemanticSearchArtifact(_) => "⌕"
+    OfficeSelection(_) => "▦"
+    InteractiveAnswer(_) => "◈"
     Annotation(_) => "✎"
   }
 }
@@ -148,9 +237,20 @@ pub fn glyph(mention : MentionRef) -> String {
 /// Human-readable text for one mention chip.
 pub fn label(mention : MentionRef) -> String {
   match mention {
+    BrowserAnnotation(element~) => browser_element_label(element)
+    ReviewChanges(changes) => "Changes · \{changes.source.file}"
     Skill(name~) => name
     File(path~) => path
     Symbol(name~, ..) => name
+    SemanticSearch(reference) => {
+      let pattern_count = reference.patterns.length()
+      let match_count = reference.matches.length()
+      "Semantic search · \{pattern_count} patterns · \{match_count} matches"
+    }
+    SemanticSearchArtifact(artifact) =>
+      "Semantic search · \{artifact.pattern_count} patterns · \{artifact.match_count} matches (file)"
+    OfficeSelection(materialized~) => office_selection_label(materialized)
+    InteractiveAnswer(snapshot) => snapshot.title
     Annotation(file~, start_line~, end_line~, side~, ..) => {
       let suffix = if side is OriginalRevision { " (original)" } else { "" }
       "\{file}:\{start_line}-\{end_line}\{suffix}"
@@ -162,7 +262,7 @@ pub fn label(mention : MentionRef) -> String {
 /// Resolve a mention into the working-file location its chip may open.
 pub fn target(mention : MentionRef) -> Target? {
   match mention {
-    Skill(_) => None
+    BrowserAnnotation(_) | ReviewChanges(_) | Skill(_) => None
     File(path~) => Some({ file: path, range: None, annotation: None, })
     Symbol(file~, line~, ..) =>
       if file.is_empty() {
@@ -178,7 +278,11 @@ pub fn target(mention : MentionRef) -> Target? {
           annotation: None,
         })
       }
-    Annotation(side=OriginalRevision, ..) => None
+    SemanticSearch(_)
+    | SemanticSearchArtifact(_)
+    | OfficeSelection(_)
+    | InteractiveAnswer(_)
+    | Annotation(side=OriginalRevision, ..) => None
     Annotation(
       file~,
       start_line~,
@@ -208,8 +312,9 @@ pub fn target(mention : MentionRef) -> Target? {
 
 ///|
 /// Encode the composer draft into the outgoing prompt: the typed task first,
-/// then one element per chip inside the `<user_mentions>` block. A draft with
-/// no chips is passed through untouched, so ordinary prompts stay ordinary.
+/// then the chips inside the `<user_mentions>` block. Adjacent review files
+/// share their workspace/base envelope. A draft with no chips is passed
+/// through untouched, so ordinary prompts stay ordinary.
 pub fn encode(mentions : Array[MentionRef], task : String) -> String {
   let task = task.trim().to_owned()
   if mentions.is_empty() {
@@ -220,8 +325,28 @@ pub fn encode(mentions : Array[MentionRef], task : String) -> String {
     parts <+ "\{task}\n\n"
   }
   parts <+ "<user_mentions>\n"
+  let mut review_group : (String, String?)? = None
   for mention in mentions {
+    let group = match mention {
+      ReviewChanges(changes) =>
+        Some((changes.source.workspace, changes.source.base))
+      _ => None
+    }
+    if group != review_group {
+      if review_group is Some(_) {
+        parts <+ "</review_changes>\n"
+      }
+      if group is Some((workspace, base)) {
+        write_review_header(parts, workspace, base)
+      }
+      review_group = group
+    } else if group is Some(_) {
+      parts <+ "\n"
+    }
     write_mention(parts, mention)
+  }
+  if review_group is Some(_) {
+    parts <+ "</review_changes>\n"
   }
   parts <+ "</user_mentions>"
   parts.to_string()
@@ -230,6 +355,8 @@ pub fn encode(mentions : Array[MentionRef], task : String) -> String {
 ///|
 fn write_mention(parts : StringBuilder, mention : MentionRef) -> Unit {
   match mention {
+    BrowserAnnotation(element~) => write_browser_annotation(parts, element)
+    ReviewChanges(changes) => write_review_file(parts, changes)
     Skill(name~) => {
       let name = MentionAttribute::encode(name).wire
       parts <+ "<skill name=\"\{name}\"/>\n"
@@ -248,6 +375,21 @@ fn write_mention(parts : StringBuilder, mention : MentionRef) -> Unit {
           "<symbol name=\"\{name}\" file=\"\{file}\" line=\"\{line}\"/>\n"
       }
     }
+    SemanticSearch(reference) => write_semantic_search(parts, reference)
+    SemanticSearchArtifact(artifact) => {
+      let path = MentionAttribute::encode(artifact.path).wire
+      parts <+
+        "<semantic_search_file path=\"\{path}\" patterns=\"\{artifact.pattern_count}\" matches=\"\{artifact.match_count}\">\n"
+      parts <+
+        "This file is an immutable JSONL semantic-search selection snapshot. Inspect it selectively before reading broad source ranges.\n"
+      parts <+ "</semantic_search_file>\n"
+    }
+    OfficeSelection(materialized~) => {
+      parts <+ "<office_selection>\n"
+      write_body(parts, materialized)
+      parts <+ "</office_selection>\n"
+    }
+    InteractiveAnswer(snapshot) => write_artifact_snapshot(parts, snapshot)
     Annotation(file~, start_line~, end_line~, quote~, comment~, side~) => {
       let file = MentionAttribute::encode(file).wire
       let side_attribute = match side {
@@ -268,10 +410,40 @@ fn write_mention(parts : StringBuilder, mention : MentionRef) -> Unit {
 }
 
 ///|
+fn write_semantic_search(
+  parts : StringBuilder,
+  reference : SemanticSearchReference,
+) -> Unit {
+  let id = MentionAttribute::encode(reference.id).wire
+  let root = MentionAttribute::encode(reference.root).wire
+  let include_value = MentionAttribute::encode(reference.include_glob).wire
+  let exclude = MentionAttribute::encode(reference.exclude_glob).wire
+  parts <+
+    "<semantic_search id=\"\{id}\" root=\"\{root}\" include=\"\{include_value}\" exclude=\"\{exclude}\">\n"
+  for pattern in reference.patterns {
+    parts <+ "<pattern>\n"
+    write_body(parts, pattern)
+    parts <+ "</pattern>\n"
+  }
+  for hit in reference.matches {
+    let file = MentionAttribute::encode(hit.file).wire
+    let rule = MentionAttribute::encode(hit.rule_id).wire
+    let description = hit.description
+      .map(text => " description=\"\{MentionAttribute::encode(text).wire}\"")
+      .unwrap_or("")
+    parts <+
+      "<match file=\"\{file}\" lines=\"\{hit.start_line}-\{hit.end_line}\" columns=\"\{hit.start_column}-\{hit.end_column}\" rule=\"\{rule}\"\{description}>\n"
+    write_body(parts, hit.matched_source)
+    parts <+ "</match>\n"
+  }
+  parts <+ "</semantic_search>\n"
+}
+
+///|
 /// An element body, verbatim, ending in exactly one newline; an empty body
 /// contributes no lines (its tags close ranks).
 fn write_body(parts : StringBuilder, body : String) -> Unit {
-  let body = body.trim_end(chars="\n").to_owned()
+  let body = body.trim_end(chars="\n")
   if !body.is_empty() {
     parts <+ "\{body}\n"
   }
@@ -283,27 +455,30 @@ fn write_body(parts : StringBuilder, body : String) -> Unit {
 /// message). The structure is validated strictly — the closing tag must be
 /// the last line (one trailing blank tolerated), an opener must precede it,
 /// and everything between must parse as mention elements — so a prompt that
-/// merely mentions the tags is not misread as chips. Attributes always use
-/// `MentionAttribute` encoding; there is only one wire format.
+/// merely mentions the tags is not misread as chips. Tagged attributes use
+/// `MentionAttribute` encoding.
 pub fn parse(content : String) -> MentionMessage? {
-  let lines = [
-    for raw in content.split("\n") => raw.trim_end(chars="\r").to_owned()
-  ]
+  let lines = content.split("\n").map(line => line.to_owned()).collect()
   let lines = if lines is [.. head, ""] { head } else { lines[:] }
+  // Only normalize CRLF framing when the envelope itself uses it. A source
+  // line's trailing CR inside our LF envelope belongs to the saved snapshot.
+  let lines = if content
+    .trim_end(chars="\r\n")
+    .has_suffix("\r\n</user_mentions>") {
+    lines.map(line => line.strip_suffix("\r").unwrap_or(line[:]).to_owned())
+  } else {
+    lines.to_owned()
+  }
   guard lines is [.. head, "</user_mentions>"] else { return None }
-  // The task text is arbitrary, so the envelope's opener is the last one —
-  // matched from the end inward, as the closing tag was.
-  let mut open_index = None
-  for index, line in head {
-    if line == "<user_mentions>" {
-      open_index = Some(index)
+  // Source bodies may themselves contain an opener. Try candidates from
+  // the end until the whole envelope parses, keeping such source verbatim.
+  for open = head.length() - 1; open >= 0; open = open - 1 {
+    if head[open] == "<user_mentions>" &&
+      parse_mention_block(head[open + 1:]) is Some(mentions) {
+      return Some({ mentions, task: head[:open].join("\n").trim().to_owned(), })
     }
   }
-  guard open_index is Some(open) else { return None }
-  guard parse_mention_block(head[open + 1:]) is Some(mentions) else {
-    return None
-  }
-  Some({ mentions, task: head[:open].join("\n").trim().to_owned(), })
+  None
 }
 
 ///|
@@ -326,6 +501,19 @@ let symbol_pattern : Regex = re"^<symbol name=\"(?<name>[^\"]+)\"( file=\"(?<fil
 let annotation_pattern : Regex = re"^<annotation file=\"(?<file>[^\"]+)\" lines=\"(?<start>[0-9]+)-(?<end>[0-9]+)\"( side=\"(?<side>original)\")?>$"
 
 ///|
+let semantic_search_pattern : Regex = re"^<semantic_search id=\"(?<id>[^\"]*)\" root=\"(?<root>[^\"]*)\" include=\"(?<include>[^\"]*)\" exclude=\"(?<exclude>[^\"]*)\">$"
+
+///|
+let semantic_search_file_pattern : Regex = re"^<semantic_search_file path=\"(?<path>[^\"]+)\" patterns=\"(?<patterns>[0-9]+)\" matches=\"(?<matches>[0-9]+)\">$"
+
+///|
+/// `<office_selection>` carries one materialized Office selection JSON body.
+let office_selection_pattern : Regex = re"^<office_selection>$"
+
+///|
+let semantic_match_pattern : Regex = re"^<match file=\"(?<file>[^\"]+)\" lines=\"(?<start>[0-9]+)-(?<end>[0-9]+)\" columns=\"(?<start_column>[0-9]+)-(?<end_column>[0-9]+)\" rule=\"(?<rule>[^\"]*)\"( description=\"(?<description>[^\"]*)\")?>$"
+
+///|
 /// The lines between `<user_mentions>` and `</user_mentions>` as chips, or
 /// `None` when anything in the block is not a well-formed mention element.
 /// An empty block is malformed — `encode` never writes one.
@@ -335,6 +523,34 @@ fn parse_mention_block(lines : ArrayView[String]) -> Array[MentionRef]? {
   let mut index = 0
   while index < lines.length() {
     let line = lines[index]
+    if line == "<interactive_answer>" {
+      guard index + 2 < lines.length() &&
+        lines[index + 2] == "</interactive_answer>" &&
+        parse_artifact_snapshot(lines[index + 1]) is Some(snapshot) else {
+        return None
+      }
+      mentions.push(InteractiveAnswer(snapshot))
+      index += 3
+      continue
+    }
+    if line == "<browser_annotation>" {
+      guard index + 2 < lines.length() &&
+        lines[index + 2] == "</browser_annotation>" &&
+        parse_browser_annotation(lines[index + 1]) is Some(mention) else {
+        return None
+      }
+      mentions.push(mention)
+      index += 3
+      continue
+    }
+    if review_changes_pattern.execute(line) is Some(_) {
+      guard parse_review_changes(lines[index:]) is Some((changes, consumed)) else {
+        return None
+      }
+      mentions.append(changes.map(changes => ReviewChanges(changes)))
+      index += consumed
+      continue
+    }
     if skill_pattern.execute(line) is Some(matched) {
       guard matched.named_group("name") is Some(name) else { return None }
       mentions.push(Skill(name=MentionAttribute::decode(name.to_owned())))
@@ -410,6 +626,113 @@ fn parse_mention_block(lines : ArrayView[String]) -> Array[MentionRef]? {
       index += length + 2
       continue
     }
+    if semantic_search_file_pattern.execute(line) is Some(matched) {
+      guard matched.named_group("path") is Some(path) &&
+        matched.named_group("patterns") is Some(patterns) &&
+        matched.named_group("matches") is Some(matches) else {
+        return None
+      }
+      let body = lines[index + 1:]
+      guard body.search("</semantic_search_file>") is Some(end) else {
+        return None
+      }
+      mentions.push(
+        SemanticSearchArtifact({
+          path: MentionAttribute::decode(path.to_owned()),
+          pattern_count: @string.parse_int(patterns) catch {
+            _ => return None
+          },
+          match_count: @string.parse_int(matches) catch {
+            _ => return None
+          },
+        }),
+      )
+      index += end + 3
+      continue
+    }
+    if office_selection_pattern.execute(line) is Some(_) {
+      guard lines[index + 1:].search("</office_selection>") is Some(end) else {
+        return None
+      }
+      let materialized = lines[index + 1:index + 1 + end].join("\n")
+      guard !materialized.is_empty() else { return None }
+      mentions.push(OfficeSelection(materialized~))
+      index += end + 2
+      continue
+    }
+    if semantic_search_pattern.execute(line) is Some(matched) {
+      guard matched.named_group("id") is Some(id) &&
+        matched.named_group("root") is Some(root) &&
+        matched.named_group("include") is Some(include_value) &&
+        matched.named_group("exclude") is Some(exclude) else {
+        return None
+      }
+      let patterns : Array[String] = []
+      let matches : Array[@protocol.SemanticSelectionMatch] = []
+      let mut cursor = index + 1
+      while cursor < lines.length() && lines[cursor] != "</semantic_search>" {
+        let pattern_line = lines[cursor]
+        guard pattern_line == "<pattern>" else {
+          guard semantic_match_pattern.execute(pattern_line)
+            is Some(match_header) &&
+            match_header.named_group("file") is Some(file) &&
+            match_header.named_group("start") is Some(start) &&
+            match_header.named_group("end") is Some(end) &&
+            match_header.named_group("start_column") is Some(start_column) &&
+            match_header.named_group("end_column") is Some(end_column) &&
+            match_header.named_group("rule") is Some(rule) else {
+            return None
+          }
+          let match_body = lines[cursor + 1:]
+          guard match_body.search("</match>") is Some(match_end) else {
+            return None
+          }
+          matches.push({
+            rule_id: MentionAttribute::decode(rule.to_owned()),
+            description: match_header
+            .named_group("description")
+            .map(text => MentionAttribute::decode(text.to_owned())),
+            file: MentionAttribute::decode(file.to_owned()),
+            start_line: @string.parse_int(start) catch {
+              _ => return None
+            },
+            start_column: @string.parse_int(start_column) catch {
+              _ => return None
+            },
+            end_line: @string.parse_int(end) catch {
+              _ => return None
+            },
+            end_column: @string.parse_int(end_column) catch {
+              _ => return None
+            },
+            matched_source: match_body[:match_end].join("\n"),
+          })
+          cursor += match_end + 2
+          continue
+        }
+        let pattern_lines = lines[cursor + 1:]
+        guard pattern_lines.search("</pattern>") is Some(pattern_end) else {
+          return None
+        }
+        patterns.push(pattern_lines[:pattern_end].join("\n"))
+        cursor += pattern_end + 2
+      }
+      guard cursor < lines.length() && lines[cursor] == "</semantic_search>" else {
+        return None
+      }
+      mentions.push(
+        SemanticSearch({
+          id: MentionAttribute::decode(id.to_owned()),
+          root: MentionAttribute::decode(root.to_owned()),
+          patterns,
+          include_glob: MentionAttribute::decode(include_value.to_owned()),
+          exclude_glob: MentionAttribute::decode(exclude.to_owned()),
+          matches,
+        }),
+      )
+      index = cursor + 1
+      continue
+    }
     return None
   }
   if mentions.is_empty() {
@@ -437,6 +760,18 @@ pub extend AnnotationSide with Debug::{to_repr}
 
 ///|
 pub extend AnnotationSide with Eq::{equal, not_equal}
+
+///|
+pub extend SemanticSearchReference with Eq::{equal, not_equal}
+
+///|
+pub extend SemanticSearchReference with Debug::{to_repr}
+
+///|
+pub extend SemanticSearchArtifact with Eq::{equal, not_equal}
+
+///|
+pub extend SemanticSearchArtifact with Debug::{to_repr}
 
 ///|
 pub extend MentionMessage with Debug::{to_repr}

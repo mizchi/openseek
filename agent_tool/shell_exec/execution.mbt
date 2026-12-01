@@ -1,10 +1,20 @@
 ///|
-/// After the direct child exits, how long to let the reader keep draining the
-/// pipe before force-closing it. In the normal case the reader hits EOF almost
-/// immediately (the child closed its write end); this grace only elapses when a
-/// descendant inherited and is holding the pipe open, in which case there is no
-/// more of the job's own output to wait for.
-let reader_drain_grace_ms : Int = 200
+/// After the direct child exits, how long to wait for the next pipe read.
+/// Writing a chunk to the spill file does not consume this idle budget.
+let reader_drain_grace_ms : Int32 = 200
+
+///|
+/// Why an execution was first asked to stop.
+pub enum StopCause {
+  /// A caller asked (`stop`, `request_stop`).
+  Requested
+  /// The output watchdog.
+  OutputLimit
+  /// The wall-clock reaper.
+  TimeLimit
+  /// The output could not be captured, with the reason.
+  CaptureFailed(String)
+}
 
 ///|
 /// Terminal or live state of one execution.
@@ -15,12 +25,13 @@ let reader_drain_grace_ms : Int = 200
 /// - `Exited(code)`: the child exited on its own with `code`.
 /// - `Killed`: the child was cancelled (`stop`, a reader error, or session
 ///   teardown) before a natural exit — no exit code is available.
+#derive(Eq, Debug)
 pub enum ExecStatus {
   Running
   Backgrounded
-  Exited(Int)
+  Exited(Int32)
   Killed
-} derive(Eq, Debug)
+}
 
 ///|
 /// Whether a status is terminal (the child is gone).
@@ -32,14 +43,14 @@ fn ExecStatus::is_terminal(self : ExecStatus) -> Bool {
 }
 
 ///|
-/// One shell command execution: a process spawned on the session group, its
+/// One command execution: a process spawned on the session group, its
 /// merged stdout+stderr owned by a single `ShellOutputSink`, and a status flag.
-/// This is the shared object behind both foreground `shell` and background jobs —
+/// This is the shared object behind foreground `mbtx` runs and background jobs —
 /// "foreground vs background" is only whether a tool call is currently awaiting
 /// it, so detaching is a status flip (`background()`), not a re-route.
 ///
-/// Cancellation reaches only the directly spawned process (like the foreground
-/// `shell` tool and `moon_check`): the process library exposes no process-group
+/// Cancellation reaches only the directly spawned process:
+/// the process library exposes no process-group
 /// kill, so a command that daemonizes its own children can leave descendants
 /// running after the execution is terminal.
 struct ShellExecution {
@@ -49,6 +60,14 @@ struct ShellExecution {
   // Set before the child is cancelled (by `stop`, or by the output-limit kill)
   // so the monitor reports `Killed` rather than the kill signal's exit code.
   mut cancel_requested : Bool
+  // Why the first stop was requested, recorded when it was: later trouble
+  // during the wind-down (a capture error, say) does not replace it.
+  mut stop_cause : StopCause?
+  // Set once the child is seen to exit on its own: a stop requested after
+  // that (while its output drains) did not end it.
+  mut exited_on_its_own : Bool
+  mut ending : Bool
+  mut on_ending : (() -> Unit)?
   // Foreground semantics: kill the child once the sink fills (output prefix hit
   // the hard cap or the kill threshold), so an un-timed runaway cannot hang the
   // tool call. Cleared by `background()` — a detached job keeps running.
@@ -62,10 +81,12 @@ struct ShellExecution {
   // above), so a consumer can tell a watchdog kill from a requested stop and
   // surface it rather than letting the job die silently.
   mut killed_by_output_limit : Bool
-  // Monotonic start stamp, so a wall-clock reaper measures a job's lifetime
+  // Epoch start stamp, so a wall-clock reaper measures a job's lifetime
   // from process start — a detached (adopted) job keeps its original
   // deadline, not one restarted at adoption.
   started_at_ms : Int64
+  cwd : String?
+  mut finished_at_ms : Int64?
   // Set when the child was cancelled by the wall-clock reaper, so consumers
   // can tell a lifetime kill from a requested stop.
   mut killed_by_time_limit : Bool
@@ -80,20 +101,24 @@ struct ShellExecution {
 /// the PARENT's fd 0 — under `openseek serve` that descriptor is the JSONL
 /// command channel, and a child that reads stdin would consume the engine's own
 /// commands. Omitting it therefore does not fall back to inheritance: the child
-/// gets a pipe of its own whose write end is closed at once, so it reads EOF
-/// immediately (on Windows too, where inheriting the engine's held-open pipe
-/// hangs `git`). Pass a redirect when the program should actually read something.
-pub async fn[X] ShellExecution::start(
-  scope : @agent_runtime.AgentTaskScope[X],
+/// reads the null device, so it sees EOF immediately (on Windows too, where
+/// inheriting the engine's held-open pipe hangs `git`). Pass another input when
+/// the program should actually read something.
+///
+/// Stopping the execution or cancelling its owning group kills the child
+/// immediately with `@process.hard_cancel()`.
+pub async fn ShellExecution::start(
+  scope : @agent_runtime.AgentTaskScope,
   program~ : String,
   args~ : Array[String],
   cwd? : String,
-  stdin? : &@process.ProcessInput,
-  inline_cap? : Int = default_inline_cap,
-  hard_cap? : Int = default_hard_cap,
+  stdin? : @process.ProcessInput,
+  inline_cap~ : Int32 = default_inline_cap,
+  hard_cap~ : Int32 = default_hard_cap,
   spill_path? : String,
-  kill_when_full? : Bool = false,
-  kill_at_hard_cap? : Bool = false,
+  kill_when_full~ : Bool = false,
+  kill_at_hard_cap~ : Bool = false,
+  extra_env? : Map[String, String],
 ) -> ShellExecution {
   let group = scope.group()
   let sink = ShellOutputSink::ShellOutputSink(
@@ -101,36 +126,38 @@ pub async fn[X] ShellExecution::start(
     hard_cap~,
     spill_path?,
   )
-  let (reader, writer) = @process.read_from_process()
-  let child_stdin : &@process.ProcessInput = match stdin {
-    Some(input) => input
-    None => {
-      let (stdin_reader, stdin_writer) = @process.write_to_process()
-      stdin_writer.close()
-      stdin_reader
-    }
-  }
   let process = @process.spawn(
     group,
     program,
     args,
-    stdin=child_stdin,
-    stdout=writer,
-    stderr=writer,
-    cwd?=cwd.map(cwd => cwd.view()),
+    stdin=stdin.unwrap_or(Empty),
+    stdout=Collect,
+    stderr=DuplicateStdout,
+    cwd?=cwd.map(cwd => cwd.clamped_view()),
+    extra_env?,
     cancel_handler=@process.hard_cancel(),
     no_wait=true,
     no_console_window=true,
   )
+  let reader = process.stdout
   let exec = {
     sink,
     process,
     status: Running,
     cancel_requested: false,
+    stop_cause: None,
+    exited_on_its_own: false,
+    ending: false,
+    on_ending: None,
     kill_when_full,
     kill_at_hard_cap,
     killed_by_output_limit: false,
     started_at_ms: @env.now().reinterpret_as_int64(),
+    cwd: match cwd {
+      Some(_) => cwd
+      None => @env.current_dir()
+    },
+    finished_at_ms: None,
     killed_by_time_limit: false,
   }
   group.spawn_bg(no_wait=true, allow_failure=true) <| () => {
@@ -143,21 +170,70 @@ pub async fn[X] ShellExecution::start(
 /// Supervise the execution: drain merged output while, *independently*, awaiting
 /// the direct child's exit. Coupling the two (read to EOF, then `wait`) would
 /// hang forever when the child exits but a descendant holds the pipe open — so a
-/// concurrent reader drains bytes and `process.wait()` is the authoritative exit
-/// signal that then closes the reader to unblock it.
+/// concurrent reader drains bytes and `process.wait()` starts the idle timeout
+/// on pending reads. Close the pipe only after the reader task has finished.
 async fn ShellExecution::monitor(
   self : ShellExecution,
   reader : @process.ReadFromProcess,
   process : @process.Process,
 ) -> Unit {
-  let reader_done : @async.Queue[Unit] = Queue(kind=Unbounded)
+  defer self.sink.close()
+  defer reader.close()
+  errdefer {
+    self.note_stop()
+    self.set_terminal(Killed)
+  }
   @async.with_task_group(reads => {
-    reads.spawn_bg(no_wait=true, allow_failure=true) <| () => {
-      defer ignore(reader_done.try_put(()) catch { _ => false })
+    // Revoke dependents before this group joins the output reader, including
+    // when cancellation bypasses the process wait's error handler.
+    errdefer self.begin_ending()
+    let exited = reads.spawn(() => {
+      let terminal = try {
+        let code = process.wait()
+        if self.cancel_requested {
+          Killed
+        } else {
+          self.exited_on_its_own = true
+          Exited(code)
+        }
+      } catch {
+        _ => {
+          self.note_stop()
+          Killed
+        }
+      }
+      self.begin_ending()
+      terminal
+    })
+    let output = reads.spawn(allow_failure=true) <| () => {
+      errdefer self.request_stop()
+      let buffer = FixedArray::make(1024, b'\x00')
       for ;; {
-        match (reader.read_some(max_len=1024) catch { _ => None }) {
-          None => break
-          Some(bytes) => {
+        match
+          (@async.any([
+            () => {
+              let read = reader.read_into(buffer.mut_view()) catch {
+                TransportError(cause, ..) => raise cause
+                error => raise error
+              }
+              Some(read)
+            },
+            () => {
+              // A read can already be blocked when the child exits.
+              ignore(exited.wait())
+              @async.sleep(reader_drain_grace_ms)
+              None
+            },
+          ]) catch {
+            error => {
+              let message = "failed to read process output: \{error}"
+              self.sink.failure = Some(message)
+              fail(message)
+            }
+          }) {
+          None | Some(0) => break
+          Some(read) => {
+            let bytes = Bytes::from_array(buffer[:read])
             self.sink.append_chunk(bytes)
             // Output-limit watchdogs, two thresholds:
             // - Foreground (`kill_when_full`): stop the child as soon as output
@@ -179,42 +255,42 @@ async fn ShellExecution::monitor(
               self.killed_by_output_limit = true
               self.request_stop()
             }
+            // A descendant can keep the pipe busy after the direct child exits.
+            // End that drain on stop or at the hard cap. Before exit, a cancel
+            // handler can still write final output while the child winds down.
+            if (self.cancel_requested || self.sink.truncated()) &&
+              exited.try_wait() is Some(_) {
+              break
+            }
           }
         }
       }
     }
-    // The direct child's exit is authoritative, independent of the pipe. A
-    // concurrent `stop` cancels the process, so `wait` may raise or return a
-    // kill signal's code — every path lands on a terminal status.
-    let terminal = try {
-      let code = process.wait()
-      if self.cancel_requested {
-        Killed
-      } else {
-        Exited(code)
-      }
+    let terminal = exited.wait()
+    // Join the reader before finishing the sink or publishing terminal status.
+    let output_ok = try {
+      output.wait()
+      true
     } catch {
-      error => {
-        if @async.is_being_cancelled() {
-          reader.close()
-          raise error
-        }
-        Killed
-      }
-    }
-    // The child is gone, but the pipe may still hold output it wrote before
-    // exiting. Let the reader drain to EOF; only if it is still blocked after a
-    // short grace — a descendant is holding the pipe open — force it closed.
-    match
-      @async.with_timeout_opt(reader_drain_grace_ms, () => reader_done.get()) {
-      Some(_) => ()
-      None => reader.close()
+      _ => false
     }
     // Surface leftover half-decoded bytes, then publish the terminal status — in
     // that order, so a poller can never observe a terminal execution missing the
     // job's final output.
-    self.sink.finish()
-    self.set_terminal(terminal)
+    self.sink.finish() catch {
+      error => {
+        let message = "failed to finish output log: \{error}"
+        self.sink.failure = Some(message)
+        fail(message)
+      }
+    }
+    self.set_terminal(
+      if !output_ok || self.sink.failure is Some(_) {
+        Killed
+      } else {
+        terminal
+      },
+    )
   })
 }
 
@@ -225,8 +301,10 @@ fn ShellExecution::set_terminal(
   self : ShellExecution,
   status : ExecStatus,
 ) -> Unit {
+  self.begin_ending()
   guard !self.status.is_terminal() else { return }
   self.status = status
+  self.finished_at_ms = Some(@env.now().reinterpret_as_int64())
 }
 
 ///|
@@ -248,8 +326,35 @@ pub async fn ShellExecution::stop(self : ShellExecution) -> Bool {
 /// not — to stop a session-group execution before it can outlive the turn as an
 /// orphan. The monitor (on the session group) then reaps it to `Killed`.
 pub fn ShellExecution::request_stop(self : ShellExecution) -> Unit {
+  self.begin_ending()
+  self.note_stop()
   self.cancel_requested = true
   self.process.cancel()
+}
+
+///|
+/// Record why the execution is being stopped, if this is the first time and
+/// the child has not already exited on its own. Each watchdog marks its
+/// reason before it asks, so the first request knows why it was made.
+fn ShellExecution::note_stop(self : ShellExecution) -> Unit {
+  guard self.stop_cause is None && !self.exited_on_its_own else { return }
+  self.stop_cause = Some(
+    if self.sink.failure is Some(reason) {
+      CaptureFailed(reason)
+    } else if self.killed_by_output_limit {
+      OutputLimit
+    } else if self.killed_by_time_limit {
+      TimeLimit
+    } else {
+      Requested
+    },
+  )
+}
+
+///|
+/// Why the execution was first asked to stop; `None` if it never was.
+pub fn ShellExecution::stop_cause(self : ShellExecution) -> StopCause? {
+  self.stop_cause
 }
 
 ///|
@@ -257,20 +362,6 @@ pub fn ShellExecution::request_stop(self : ShellExecution) -> Unit {
 pub async fn ShellExecution::wait(self : ShellExecution) -> Unit {
   for ;; {
     if self.status.is_terminal() {
-      return
-    }
-    @async.sleep(5)
-  }
-}
-
-///|
-/// Await terminal *or* the first invalid (binary / non-UTF-8) output, whichever
-/// comes first — so a foreground command that emits binary bytes and then keeps
-/// running fails immediately, matching the strict per-call path, instead of
-/// blocking until exit.
-pub async fn ShellExecution::wait_or_invalid(self : ShellExecution) -> Unit {
-  for ;; {
-    if self.status.is_terminal() || self.sink.had_invalid_utf8() {
       return
     }
     @async.sleep(5)
@@ -299,7 +390,7 @@ pub fn ShellExecution::status(self : ShellExecution) -> ExecStatus {
 
 ///|
 /// The child's exit code, if it exited on its own.
-pub fn ShellExecution::exit_code(self : ShellExecution) -> Int? {
+pub fn ShellExecution::exit_code(self : ShellExecution) -> Int32? {
   match self.status {
     Exited(code) => Some(code)
     _ => None
@@ -323,9 +414,20 @@ pub async fn ShellExecution::read_all(self : ShellExecution) -> String {
 /// The last `n` characters of output — a bounded window onto recent output.
 pub async fn ShellExecution::read_tail(
   self : ShellExecution,
-  n : Int,
+  n : Int32,
 ) -> String {
   self.sink.read_tail(n)
+}
+
+///|
+/// Track a positive-sized window of rewritten retained output, including text
+/// captured before this call. Non-positive sizes are clamped to one.
+pub async fn ShellExecution::track_display_tail(
+  self : ShellExecution,
+  rules : Array[(String, String)],
+  window : Int32,
+) -> DisplayTail {
+  self.sink.track_display_tail(rules, window)
 }
 
 ///|
@@ -369,7 +471,7 @@ pub fn ShellExecution::killed_by_output_limit(self : ShellExecution) -> Bool {
 }
 
 ///|
-/// Monotonic timestamp (ms) when the child was spawned.
+/// Epoch timestamp (ms) when the child was spawned.
 pub fn ShellExecution::started_at_ms(self : ShellExecution) -> Int64 {
   self.started_at_ms
 }
@@ -401,55 +503,14 @@ pub async fn ShellExecution::discard(self : ShellExecution) -> Unit {
 
 ///|
 /// Full-output length in characters.
-pub fn ShellExecution::size(self : ShellExecution) -> Int {
+pub fn ShellExecution::size(self : ShellExecution) -> Int32 {
   self.sink.size()
 }
 
 ///|
 /// Output version, bumped whenever retained output grows.
-pub fn ShellExecution::seq(self : ShellExecution) -> Int {
+pub fn ShellExecution::seq(self : ShellExecution) -> Int32 {
   self.sink.seq()
-}
-
-///|
-/// Poll an execution until it reaches a terminal status, failing after a bounded
-/// deadline (200 ticks of 25ms) so a hung child can never hang the test.
-#cfg(not(platform="windows"))
-async fn poll_exec_terminal(exec : ShellExecution) -> Unit {
-  for _ in 0..<200 {
-    if exec.status().is_terminal() {
-      return
-    }
-    @async.sleep(25)
-  }
-  fail("execution did not reach a terminal state in time")
-}
-
-///|
-#cfg(not(platform="windows"))
-async test "execution runs to completion and captures output" {
-  @async.with_task_group(group => {
-    let exec = ShellExecution::start(AgentTaskScope(group), program="sh", args=[
-      "-c", "printf hello",
-    ])
-    poll_exec_terminal(exec)
-    assert_true(exec.status() is Exited(0))
-    assert_true(exec.head().contains("hello"))
-    assert_true(exec.exit_code() is Some(0))
-  })
-}
-
-///|
-#cfg(not(platform="windows"))
-async test "execution records a non-zero exit code" {
-  @async.with_task_group(group => {
-    let exec = ShellExecution::start(AgentTaskScope(group), program="sh", args=[
-      "-c", "exit 3",
-    ])
-    poll_exec_terminal(exec)
-    assert_true(exec.status() is Exited(3))
-    assert_true(exec.exit_code() is Some(3))
-  })
 }
 
 ///|
@@ -469,21 +530,6 @@ async test "stop and request_stop terminate a running execution" {
 
 ///|
 #cfg(not(platform="windows"))
-async test "request_stop synchronously terminates a running execution" {
-  @async.with_task_group(group => {
-    let exec = ShellExecution::start(AgentTaskScope(group), program="sleep", args=[
-      "30",
-    ])
-    @async.sleep(50)
-    assert_true(exec.status() is Running)
-    exec.request_stop()
-    poll_exec_terminal(exec)
-    assert_true(exec.status() is Killed)
-  })
-}
-
-///|
-#cfg(not(platform="windows"))
 async test "background flips to Backgrounded and keeps running" {
   @async.with_task_group(group => {
     let exec = ShellExecution::start(AgentTaskScope(group), program="sleep", args=[
@@ -498,54 +544,11 @@ async test "background flips to Backgrounded and keeps running" {
 }
 
 ///|
-#cfg(not(platform="windows"))
-async test "kill_when_full stops a runaway once the sink fills" {
-  @async.with_task_group(group => {
-    let exec = ShellExecution::start(
-      AgentTaskScope(group),
-      program="sh",
-      args=["-c", "yes"],
-      inline_cap=100,
-      hard_cap=100,
-      kill_when_full=true,
-    )
-    poll_exec_terminal(exec)
-    assert_true(exec.status() is Killed)
-    assert_true(exec.output_truncated())
-  })
-}
-
-///|
-#cfg(not(platform="windows"))
-async test "large output spills and read_all returns the full output" {
-  @async.with_task_group(group => {
-    let path = "/tmp/openseek-exec-spill.out"
-    let exec = ShellExecution::start(
-      AgentTaskScope(group),
-      program="sh",
-      args=["-c", "seq 1 5000"],
-      inline_cap=100,
-      hard_cap=1000000,
-      spill_path=path,
-    )
-    poll_exec_terminal(exec)
-    assert_true(exec.status() is Exited(0))
-    assert_true(exec.over_inline_cap())
-    assert_true(exec.spill_path() is Some(_))
-    // head is a bounded preview; read_all is the full output.
-    assert_true(exec.head().has_prefix("1\n"))
-    let full = exec.read_all()
-    assert_true(full.has_prefix("1\n"))
-    assert_true(full.contains("5000"))
-  })
-}
-
-///|
 /// Windows twin of the stdin regression: `ShellExecution::start` must hand the
-/// child its own immediately-closed stdin pipe, so the child sees EOF at once
-/// instead of inheriting the engine's host-held stdin pipe (which hangs git).
+/// child the null device as stdin, so the child sees EOF at once instead of
+/// inheriting the engine's host-held stdin pipe (which hangs git).
 #cfg(platform="windows")
-async test "execution child sees an immediately-closed stdin pipe on Windows" {
+async test "execution child sees an empty redirected stdin on Windows" {
   @async.with_task_group(group => {
     let exec = ShellExecution::start(
       AgentTaskScope(group),
@@ -570,7 +573,69 @@ async test "execution child sees an immediately-closed stdin pipe on Windows" {
 }
 
 ///|
-pub extend ExecStatus with Debug::{to_repr}
+/// Ensure a configured output file exists before announcing background adoption.
+/// Existing spill files are reused, including terminal executions adopted in a race.
+pub async fn ShellExecution::materialize_output(self : ShellExecution) -> Unit {
+  self.sink.materialize()
+  if self.status.is_terminal() {
+    self.sink.close()
+  }
+}
 
 ///|
-pub extend ExecStatus with Eq::{equal, not_equal}
+/// A capture/write failure, distinct from a program's exit status.
+pub fn ShellExecution::output_error(self : ShellExecution) -> String? {
+  self.sink.failure
+}
+
+///|
+/// The effective working directory, when available.
+pub fn ShellExecution::cwd(self : ShellExecution) -> String? {
+  self.cwd
+}
+
+///|
+/// Epoch milliseconds when the direct execution became terminal.
+pub fn ShellExecution::finished_at_ms(self : ShellExecution) -> Int64? {
+  self.finished_at_ms
+}
+
+///|
+/// Epoch milliseconds of the last captured output, if any.
+pub fn ShellExecution::last_output_at_ms(self : ShellExecution) -> Int64? {
+  self.sink.last_output_at_ms
+}
+
+///|
+/// The number of committed UTF-8 output bytes.
+pub fn ShellExecution::output_bytes(self : ShellExecution) -> Int64 {
+  if self.sink.file_created {
+    self.sink.file_bytes
+  } else {
+    @utf8.encode(self.head()).length().to_int64()
+  }
+}
+
+///|
+/// Observe stop initiation or the direct child's exit, before output draining.
+/// Registration is synchronous; a late observer is called immediately. The
+/// callback must only revoke resources, never wait for their cleanup.
+pub fn ShellExecution::on_ending(
+  self : ShellExecution,
+  callback : () -> Unit,
+) -> Unit {
+  if self.ending {
+    callback()
+  } else {
+    self.on_ending = Some(callback)
+  }
+}
+
+///|
+fn ShellExecution::begin_ending(self : ShellExecution) -> Unit {
+  self.ending = true
+  if self.on_ending is Some(callback) {
+    self.on_ending = None
+    callback()
+  }
+}

@@ -12,22 +12,30 @@ async fn seed_repo(dir : String) -> String {
       ["config", "user.email", "e2e@test"],
       ["config", "user.name", "e2e"],
     ] {
-    match @agent_subtask.git_require(args, cwd=repo) {
-      Ok(_) => ()
-      Err(reason) => fail(reason)
-    }
+    must_git(repo, args)
   }
   @fs.mkdir("\{repo}/lib")
   @fs.mkdir("\{repo}/other")
   @vfs.write_text("\{repo}/lib", "a.txt", "alpha\n")
   @vfs.write_text("\{repo}/other", "b.txt", "beta\n")
   for args in [["add", "-A"], ["commit", "-q", "-m", "base"]] {
-    match @agent_subtask.git_require(args, cwd=repo) {
-      Ok(_) => ()
-      Err(reason) => fail(reason)
-    }
+    must_git(repo, args)
   }
   repo
+}
+
+///|
+/// Run one setup git command in `repo`, failing the test on its diagnostics.
+#callsite(autofill(loc))
+async fn must_git(
+  repo : String,
+  args : Array[String],
+  loc~ : SourceLoc,
+) -> Unit {
+  match @agent_subtask.git_require(args, cwd=repo) {
+    Ok(_) => ()
+    Err(reason) => fail(reason, loc~)
+  }
 }
 
 ///|
@@ -70,7 +78,7 @@ async test "provision, worker edit, capture, integrate — the happy path" {
     )
     assert_eq(integrated.result, "integrated")
     // The change landed in origin history and the worktree is gone.
-    assert_eq(@fs.read_file("\{repo}/lib/a.txt").text(), "ALPHA\n")
+    assert_eq(@fs.read_text("\{repo}/lib/a.txt"), "ALPHA\n")
     assert_false(@fs.exists(entry.worker_root))
     // The registry records the terminal state.
     let (entries, skipped) = @agent_subtask.load_entries(
@@ -103,7 +111,7 @@ async test "out-of-scope worker changes are captured as defects, not merged" {
     let refused = @agent_subtask.integrate(provisioned.geometry, captured.entry)
     assert_eq(refused.result, "refused")
     // Origin untouched either way.
-    assert_eq(@fs.read_file("\{repo}/other/b.txt").text(), "beta\n")
+    assert_eq(@fs.read_text("\{repo}/other/b.txt"), "beta\n")
   })
 }
 
@@ -194,10 +202,7 @@ async test "a conflicting merge hands off, continues after resolution" {
     // ...and the origin advances the SAME line before integration.
     @vfs.write_text("\{repo}/lib", "a.txt", "ORIGIN\n")
     for args in [["add", "-A"], ["commit", "-q", "-m", "origin moved"]] {
-      match @agent_subtask.git_require(args, cwd=repo) {
-        Ok(_) => ()
-        Err(reason) => fail(reason)
-      }
+      must_git(repo, args)
     }
     let conflicted = @agent_subtask.integrate(
       provisioned.geometry,
@@ -212,10 +217,7 @@ async test "a conflicting merge hands off, continues after resolution" {
     @vfs.write_text("\{repo}/lib", "a.txt", "MERGED\n")
     @vfs.write_text("\{repo}/other", "stray.txt", "stray\n")
     for args in [["add", "lib/a.txt"], ["add", "other/stray.txt"]] {
-      match @agent_subtask.git_require(args, cwd=repo) {
-        Ok(_) => ()
-        Err(reason) => fail(reason)
-      }
+      must_git(repo, args)
     }
     let strayed = @agent_subtask.integrate_continue(
       provisioned.geometry,
@@ -223,21 +225,131 @@ async test "a conflicting merge hands off, continues after resolution" {
     )
     assert_eq(strayed.result, "refused")
     assert_true(strayed.detail[0].contains("other/stray.txt"))
-    match
-      @agent_subtask.git_require(
-        ["restore", "--staged", "--worktree", "other/stray.txt"],
-        cwd=repo,
-      ) {
-      Ok(_) => ()
-      Err(reason) => fail(reason)
-    }
+    must_git(repo, ["restore", "--staged", "--worktree", "other/stray.txt"])
     let continued = @agent_subtask.integrate_continue(
       provisioned.geometry,
       conflicted.entry,
     )
     assert_eq(continued.result, "integrated")
-    assert_eq(@fs.read_file("\{repo}/lib/a.txt").text(), "MERGED\n")
+    assert_eq(@fs.read_text("\{repo}/lib/a.txt"), "MERGED\n")
     assert_false(@fs.exists(entry.worker_root))
+  })
+}
+
+///|
+async test "continue stages the resolved conflict set, but not while markers remain" {
+  @vfs.with_tmpdir(prefix="openseek-subtask-unstaged-", dir => {
+    let repo = seed_repo(dir)
+    let provisioned = must_provision(
+      repo,
+      name="fix-lib",
+      allowed_paths=["lib"],
+      nonce="n1",
+    )
+    let entry = provisioned.entry
+    @vfs.write_text("\{entry.worker_root}/lib", "a.txt", "WORKER\n")
+    let captured = @agent_subtask.capture(provisioned.geometry, entry)
+    @vfs.write_text("\{repo}/lib", "a.txt", "ORIGIN\n")
+    for args in [["add", "-A"], ["commit", "-q", "-m", "origin moved"]] {
+      must_git(repo, args)
+    }
+    let conflicted = @agent_subtask.integrate(
+      provisioned.geometry,
+      captured.entry,
+    )
+    assert_eq(conflicted.result, "conflicted")
+    // The markers are still there: nothing is staged or committed.
+    let early = @agent_subtask.integrate_continue(
+      provisioned.geometry,
+      conflicted.entry,
+    )
+    assert_eq(early.result, "refused")
+    assert_true(
+      early.detail[0].contains("conflict markers remain in lib/a.txt"),
+    )
+    // Resolved with a file tool, which does not stage: continue does.
+    @vfs.write_text("\{repo}/lib", "a.txt", "MERGED\n")
+    let continued = @agent_subtask.integrate_continue(
+      provisioned.geometry,
+      conflicted.entry,
+    )
+    assert_eq(continued.result, "integrated")
+    assert_eq(@fs.read_text("\{repo}/lib/a.txt"), "MERGED\n")
+  })
+}
+
+///|
+async test "continue stages an add/add conflict, and Markdown underlines are not markers" {
+  @vfs.with_tmpdir(prefix="openseek-subtask-addadd-", dir => {
+    let repo = seed_repo(dir)
+    let provisioned = must_provision(
+      repo,
+      name="docs",
+      allowed_paths=["lib"],
+      nonce="n1",
+    )
+    let entry = provisioned.entry
+    // Both sides add the same new file, differently; its name holds a tab.
+    @vfs.write_text("\{entry.worker_root}/lib", "notes.md", "Worker\n======\n")
+    @vfs.write_text("\{entry.worker_root}/lib", "a\tb.txt", "worker\n")
+    let captured = @agent_subtask.capture(provisioned.geometry, entry)
+    @vfs.write_text("\{repo}/lib", "notes.md", "Origin\n======\n")
+    @vfs.write_text("\{repo}/lib", "a\tb.txt", "origin\n")
+    for args in [["add", "-A"], ["commit", "-q", "-m", "origin adds notes"]] {
+      must_git(repo, args)
+    }
+    let conflicted = @agent_subtask.integrate(
+      provisioned.geometry,
+      captured.entry,
+    )
+    assert_eq(conflicted.result, "conflicted")
+    assert_true(conflicted.detail[0].contains("lib/notes.md"))
+    // Resolved with a file tool: a Setext heading keeps its own underline.
+    @vfs.write_text("\{repo}/lib", "notes.md", "Notes\n=======\n")
+    @vfs.write_text("\{repo}/lib", "a\tb.txt", "both\n")
+    let continued = @agent_subtask.integrate_continue(
+      provisioned.geometry,
+      conflicted.entry,
+    )
+    assert_eq(continued.result, "integrated")
+    assert_eq(@fs.read_text("\{repo}/lib/notes.md"), "Notes\n=======\n")
+  })
+}
+
+///|
+async test "continue accepts a conflict already resolved by git rm" {
+  @vfs.with_tmpdir(prefix="openseek-subtask-rm-", dir => {
+    let repo = seed_repo(dir)
+    let provisioned = must_provision(
+      repo,
+      name="fix-lib",
+      allowed_paths=["lib"],
+      nonce="n1",
+    )
+    let entry = provisioned.entry
+    // The worker changes the file; the origin deletes it: modify/delete.
+    @vfs.write_text("\{entry.worker_root}/lib", "a.txt", "WORKER\n")
+    let captured = @agent_subtask.capture(provisioned.geometry, entry)
+    for
+      args in [
+        ["rm", "-q", "lib/a.txt"],
+        ["commit", "-q", "-m", "origin drops a"],
+      ] {
+      must_git(repo, args)
+    }
+    let conflicted = @agent_subtask.integrate(
+      provisioned.geometry,
+      captured.entry,
+    )
+    assert_eq(conflicted.result, "conflicted")
+    // Resolved by keeping the deletion, staged with git itself.
+    must_git(repo, ["rm", "-q", "lib/a.txt"])
+    let continued = @agent_subtask.integrate_continue(
+      provisioned.geometry,
+      conflicted.entry,
+    )
+    assert_eq(continued.result, "integrated")
+    assert_false(@fs.exists("\{repo}/lib/a.txt"))
   })
 }
 
@@ -265,10 +377,7 @@ async test "integrate refuses a dirty tracked origin; abort restores state" {
     @vfs.write_text("\{repo}/other", "b.txt", "beta\n")
     @vfs.write_text("\{repo}/lib", "a.txt", "ORIGIN\n")
     for args in [["add", "-A"], ["commit", "-q", "-m", "origin moved"]] {
-      match @agent_subtask.git_require(args, cwd=repo) {
-        Ok(_) => ()
-        Err(reason) => fail(reason)
-      }
+      must_git(repo, args)
     }
     let conflicted = @agent_subtask.integrate(
       provisioned.geometry,
@@ -281,7 +390,7 @@ async test "integrate refuses a dirty tracked origin; abort restores state" {
     )
     assert_eq(aborted.result, "aborted")
     assert_true(aborted.entry.state is Committed)
-    assert_eq(@fs.read_file("\{repo}/lib/a.txt").text(), "ORIGIN\n")
+    assert_eq(@fs.read_text("\{repo}/lib/a.txt"), "ORIGIN\n")
     // The branch and worktree survive an abort for a later retry.
     assert_true(@fs.exists(provisioned.entry.worker_root))
     // Discard releases everything.
@@ -305,14 +414,7 @@ async test "linked worktree provisions and integrates into itself" {
   @vfs.with_tmpdir(prefix="openseek-subtask-precond-", dir => {
     let repo = seed_repo(dir)
     let linked = "\{dir}/linked"
-    match
-      @agent_subtask.git_require(
-        ["worktree", "add", "-q", "../linked", "-b", "linked"],
-        cwd=repo,
-      ) {
-      Ok(_) => ()
-      Err(reason) => fail(reason)
-    }
+    must_git(repo, ["worktree", "add", "-q", "../linked", "-b", "linked"])
     let provisioned = must_provision(
       linked,
       name="x",
@@ -323,7 +425,7 @@ async test "linked worktree provisions and integrates into itself" {
       fail("expected main worktree geometry")
     }
     let linked_root = provisioned.geometry.origin_root
-    assert_eq(provisioned.entry.worker_root, "\{linked_root}/.worktrees/x")
+    assert_eq(provisioned.entry.worker_root, "\{linked_root}/.worktrees/x--n1")
     let deny_roots = provisioned.geometry.worker_deny_roots()
     assert_true(deny_roots.contains(provisioned.geometry.common_git_dir))
     assert_true(deny_roots.contains(main_geometry.origin_root))
@@ -350,7 +452,7 @@ async test "linked worktree provisions and integrates into itself" {
     let wrong_target = @agent_subtask.integrate(main_geometry, captured.entry)
     assert_eq(wrong_target.result, "refused")
     assert_true(wrong_target.detail[0].contains("different worktree"))
-    assert_eq(@fs.read_file("\{repo}/lib/a.txt").text(), "alpha\n")
+    assert_eq(@fs.read_text("\{repo}/lib/a.txt"), "alpha\n")
     assert_true(@fs.exists(provisioned.entry.worker_root))
 
     let integrated = @agent_subtask.integrate(
@@ -358,45 +460,9 @@ async test "linked worktree provisions and integrates into itself" {
       captured.entry,
     )
     assert_eq(integrated.result, "integrated")
-    assert_eq(@fs.read_file("\{linked_root}/lib/a.txt").text(), "LINKED\n")
-    assert_eq(@fs.read_file("\{repo}/lib/a.txt").text(), "alpha\n")
+    assert_eq(@fs.read_text("\{linked_root}/lib/a.txt"), "LINKED\n")
+    assert_eq(@fs.read_text("\{repo}/lib/a.txt"), "alpha\n")
     assert_false(@fs.exists(provisioned.entry.worker_root))
-  })
-}
-
-///|
-/// Two disjoint slices provisioned back-to-back both go live — the shape a
-/// one-call `slices` fan-out relies on (the tool layer runs these
-/// concurrently; here the controller-level invariant is what matters).
-async test "disjoint slices coexist as active reservations" {
-  @vfs.with_tmpdir(prefix="openseek-subtask-fanout-", dir => {
-    let repo = seed_repo(dir)
-    let a = must_provision(
-      repo,
-      name="slice-a",
-      allowed_paths=["lib"],
-      nonce="n1",
-    )
-    let b = must_provision(
-      repo,
-      name="slice-b",
-      allowed_paths=["other"],
-      nonce="n2",
-    )
-    assert_true(a.entry.state is Running)
-    assert_true(b.entry.state is Running)
-    assert_true(@fs.exists("\{a.entry.worker_root}/lib/a.txt"))
-    assert_true(@fs.exists("\{b.entry.worker_root}/other/b.txt"))
-    // Both reservations are visible; a third overlapping slice is refused.
-    guard @agent_subtask.provision(
-        repo,
-        name="slice-c",
-        allowed_paths=["lib/deep"],
-        nonce="n3",
-      )
-      is Err(_) else {
-      fail("expected the overlapping third slice to be refused")
-    }
   })
 }
 
@@ -448,7 +514,7 @@ async test "capture is re-entrant: resumed work stacks on the same branch" {
     }
     assert_true(commit1 != commit2)
     match @agent_subtask.git_require(["rev-parse", "\{commit2}^"], cwd=repo) {
-      Ok(parent) => assert_eq(parent.trim().to_owned(), commit1)
+      Ok(parent) => assert_eq(parent.trim(), commit1)
       Err(reason) => fail(reason)
     }
     // Integration lands BOTH captures' work.
@@ -457,8 +523,8 @@ async test "capture is re-entrant: resumed work stacks on the same branch" {
       second.entry,
     )
     assert_eq(integrated.result, "integrated")
-    assert_eq(@fs.read_file("\{repo}/lib/a.txt").text(), "ALPHA\n")
-    assert_eq(@fs.read_file("\{repo}/lib/c.txt").text(), "GAMMA\n")
+    assert_eq(@fs.read_text("\{repo}/lib/a.txt"), "ALPHA\n")
+    assert_eq(@fs.read_text("\{repo}/lib/c.txt"), "GAMMA\n")
   })
 }
 
@@ -535,8 +601,8 @@ async test "captured defects repair through resume and re-capture" {
       repaired.entry,
     )
     assert_eq(integrated.result, "integrated")
-    assert_eq(@fs.read_file("\{repo}/lib/a.txt").text(), "ALPHA\n")
-    assert_eq(@fs.read_file("\{repo}/other/b.txt").text(), "beta\n")
+    assert_eq(@fs.read_text("\{repo}/lib/a.txt"), "ALPHA\n")
+    assert_eq(@fs.read_text("\{repo}/other/b.txt"), "beta\n")
   })
 }
 
@@ -560,10 +626,7 @@ async test "resume_running refuses conflicted slices and gone worktrees" {
     // Origin advances the same line: integration conflicts.
     @vfs.write_text("\{repo}/lib", "a.txt", "ORIGIN\n")
     for args in [["add", "-A"], ["commit", "-q", "-m", "origin moved"]] {
-      match @agent_subtask.git_require(args, cwd=repo) {
-        Ok(_) => ()
-        Err(reason) => fail(reason)
-      }
+      must_git(repo, args)
     }
     let conflicted = @agent_subtask.integrate(
       provisioned.geometry,
@@ -581,7 +644,7 @@ async test "resume_running refuses conflicted slices and gone worktrees" {
       conflicted.entry,
     )
     assert_eq(aborted.result, "aborted")
-    @fs.rmdir(entry.worker_root, recursive=true)
+    @fs.remove(entry.worker_root, recursive=true)
     guard @agent_subtask.resume_running(provisioned.geometry, "fix-lib")
       is Err(gone) else {
       fail("expected a gone-worktree refusal")

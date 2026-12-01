@@ -15,13 +15,14 @@ pub(all) struct ReferencesPeekWidgetCallbacks {
 ///|
 /// Monaco's requested default Peek height. The root Viewer caps this against
 /// the live editor viewport before constructing its presentation spacer.
-pub let references_peek_height_in_lines : Int = 18
+pub let references_peek_height_in_lines : Int32 = 18
 
 ///|
 /// Detached browser shell shared by Definition and References Peek sessions.
 /// The root owns the presentation mount and nested readonly Viewer; this type
 /// owns only its DOM, result-tree state, and event-listener lifetime.
 struct ReferencesPeekWidget {
+  localization : @localization.Localization
   mode : @references.ReferencesPeekMode
   root : @rdom.Element
   title_meta : @rdom.Element
@@ -39,14 +40,19 @@ struct ReferencesPeekWidget {
 /// Constructs a detached, mode-labelled shell in its loading state.
 #alias(new, deprecated)
 pub fn ReferencesPeekWidget::ReferencesPeekWidget(
+  localization~ : @localization.Localization = Localization(),
   mode : @references.ReferencesPeekMode,
   callbacks : ReferencesPeekWidgetCallbacks,
+  resource_path_label~ : (@base_common.Uri) -> String? = _ => None,
 ) -> ReferencesPeekWidget {
   let document = @rdom.document()
   let root = document.create_element("section")
   root.set_attribute("class", "moonbit-viewer-references-peek")
   root.set_attribute("role", "dialog")
-  root.set_attribute("aria-label", references_peek_dialog_label(mode))
+  root.set_attribute(
+    "aria-label",
+    references_peek_dialog_label(localization~, mode),
+  )
   root.set_attribute("tabindex", "-1")
 
   let header = document.create_element("header")
@@ -56,7 +62,9 @@ pub fn ReferencesPeekWidget::ReferencesPeekWidget(
   let title = document.create_element("span")
   title.set_attribute("class", "moonbit-viewer-references-peek-title-filename")
   title.append_child(
-    document.create_text_node(references_peek_title(mode)).as_node(),
+    document
+    .create_text_node(references_peek_title(localization~, mode))
+    .as_node(),
   )
   let title_meta = document.create_element("span")
   title_meta.set_attribute("class", "moonbit-viewer-references-peek-title-meta")
@@ -68,7 +76,14 @@ pub fn ReferencesPeekWidget::ReferencesPeekWidget(
   close.set_attribute("type", "button")
   close.set_attribute(
     "aria-label",
-    "Close " + references_peek_dialog_label(mode),
+    (match localization.language() {
+      SimplifiedChinese => "关闭"
+      TraditionalChinese => "關閉"
+      Japanese => "閉じる"
+      English => "Close "
+      Spanish => "Cerrar "
+    }) +
+    references_peek_dialog_label(localization~, mode),
   )
   close.append_child(document.create_text_node("\u{00d7}").as_node())
   header.append_child(close.as_node())
@@ -78,7 +93,10 @@ pub fn ReferencesPeekWidget::ReferencesPeekWidget(
   body.set_attribute("class", "moonbit-viewer-references-peek-body")
   let preview_host = document.create_element("div")
   preview_host.set_attribute("class", "moonbit-viewer-references-peek-preview")
-  preview_host.set_attribute("aria-label", references_peek_preview_label(mode))
+  preview_host.set_attribute(
+    "aria-label",
+    references_peek_preview_label(localization~, mode),
+  )
   let tree_node = document.create_element("div")
   let results_scrollable = @scrollbar.ScrollableElementDom(
     "moonbit-viewer-reference-results-tree",
@@ -90,9 +108,13 @@ pub fn ReferencesPeekWidget::ReferencesPeekWidget(
   let results_scrollbar_input = @scrollbar.NativeScrollableElementInput(
     results_scrollable,
   )
-  let tree = ReferenceResultsTree(tree_node, callbacks, () => {
-    results_scrollbar_input.refresh()
-  })
+  let tree = ReferenceResultsTree(
+    localization~,
+    tree_node,
+    callbacks,
+    () => results_scrollbar_input.refresh(),
+    resource_path_label~,
+  )
   let status = document.create_element("div")
   status.set_attribute("class", "moonbit-viewer-references-peek-status")
   status.set_attribute("role", "status")
@@ -103,6 +125,7 @@ pub fn ReferencesPeekWidget::ReferencesPeekWidget(
   root.append_child(body.as_node())
 
   let widget : ReferencesPeekWidget = {
+    localization,
     mode,
     root,
     title_meta,
@@ -158,7 +181,7 @@ fn ReferencesPeekWidget::show_loading(self : ReferencesPeekWidget) -> Unit {
   self.hide_results()
   self.show_status(
     "moonbit-viewer-references-peek-loading",
-    references_peek_loading_message(self.mode),
+    references_peek_loading_message(localization=self.localization, self.mode),
   )
   self.preview_host.set_attribute("aria-busy", "true")
   self.set_result_count(0)
@@ -174,7 +197,7 @@ pub fn ReferencesPeekWidget::show_empty(self : ReferencesPeekWidget) -> Unit {
   self.hide_results()
   self.show_status(
     "moonbit-viewer-references-peek-empty",
-    references_peek_empty_message(self.mode),
+    references_peek_empty_message(localization=self.localization, self.mode),
   )
   self.preview_host.remove_attribute("aria-busy")
   self.set_result_count(0)
@@ -214,7 +237,7 @@ pub fn ReferencesPeekWidget::set_results(
 /// expansion, selection, or the active focus domain.
 pub fn ReferencesPeekWidget::set_group_previews(
   self : ReferencesPeekWidget,
-  group_index : Int,
+  group_index : Int32,
   previews : Array[@references.ReferenceRowPreview],
 ) -> Unit {
   if !self.disposed {
@@ -245,7 +268,8 @@ pub fn ReferencesPeekWidget::show_preview_loading(
     return
   }
   self.show_status(
-    "moonbit-viewer-references-peek-loading", "Loading preview\u{2026}",
+    "moonbit-viewer-references-peek-loading",
+    self.localization.text(LoadingPreview),
   )
   self.preview_host.set_attribute("aria-busy", "true")
 }
@@ -286,8 +310,8 @@ pub fn ReferencesPeekWidget::dispose(self : ReferencesPeekWidget) -> Unit {
   self.disposed = true
   self.tree.dispose()
   self.results_scrollbar_input.dispose()
-  while self.listeners.length() > 0 {
-    self.listeners.remove(self.listeners.length() - 1).dispose()
+  while self.listeners.pop() is Some(listener) {
+    listener.dispose()
   }
 }
 
@@ -389,7 +413,7 @@ fn ReferencesPeekWidget::show_status(
 ///|
 fn ReferencesPeekWidget::set_result_count(
   self : ReferencesPeekWidget,
-  count : Int,
+  count : Int32,
 ) -> Unit {
   self.title_meta.set_inner_html("")
   if count > 0 {
@@ -397,9 +421,22 @@ fn ReferencesPeekWidget::set_result_count(
       @rdom.document()
       .create_text_node(
         if count == 1 {
-          "1 result"
+          match self.localization.language() {
+            SimplifiedChinese => "1 个结果"
+            TraditionalChinese => "1 個結果"
+            Japanese => "1 件の結果"
+            English => "1 result"
+            Spanish => "1 resultado"
+          }
         } else {
-          count.to_string() + " results"
+          count.to_string() +
+          (match self.localization.language() {
+            SimplifiedChinese => " 个结果"
+            TraditionalChinese => " 個結果"
+            Japanese => " 件の結果"
+            English => " results"
+            Spanish => " resultados"
+          })
         },
       )
       .as_node(),
@@ -408,49 +445,56 @@ fn ReferencesPeekWidget::set_result_count(
 }
 
 ///|
-fn references_peek_title(mode : @references.ReferencesPeekMode) -> String {
+fn references_peek_title(
+  localization~ : @localization.Localization = Localization(),
+  mode : @references.ReferencesPeekMode,
+) -> String {
   match mode {
-    Definitions => "Definitions"
-    References => "References"
+    Definitions => localization.text(DefinitionsLabel)
+    References => localization.text(ReferencesLabel)
   }
 }
 
 ///|
 fn references_peek_dialog_label(
+  localization~ : @localization.Localization = Localization(),
   mode : @references.ReferencesPeekMode,
 ) -> String {
   match mode {
-    Definitions => "Peek Definition"
-    References => "Peek References"
+    Definitions => localization.text(PeekDefinition)
+    References => localization.text(PeekReferences)
   }
 }
 
 ///|
 fn references_peek_preview_label(
+  localization~ : @localization.Localization = Localization(),
   mode : @references.ReferencesPeekMode,
 ) -> String {
   match mode {
-    Definitions => "Definition preview"
-    References => "Reference preview"
+    Definitions => localization.text(DefinitionPreview)
+    References => localization.text(ReferencePreview)
   }
 }
 
 ///|
 fn references_peek_loading_message(
+  localization~ : @localization.Localization = Localization(),
   mode : @references.ReferencesPeekMode,
 ) -> String {
   match mode {
-    Definitions => "Loading definitions\u{2026}"
-    References => "Loading references\u{2026}"
+    Definitions => localization.text(LoadingDefinitions)
+    References => localization.text(LoadingReferences)
   }
 }
 
 ///|
 fn references_peek_empty_message(
+  localization~ : @localization.Localization = Localization(),
   mode : @references.ReferencesPeekMode,
 ) -> String {
   match mode {
-    Definitions => "No definitions found"
-    References => "No references found"
+    Definitions => localization.text(NoDefinitions)
+    References => localization.text(NoReferences)
   }
 }

@@ -1,52 +1,42 @@
 ///|
-pub(all) struct Id {
-  source : String
-  channel : String
-} derive(Debug, Eq, Hash)
-
-///|
-pub fn Id::Id(source~ : String, channel~ : String) -> Id {
-  { source, channel, }
-}
-
-///|
-pub fn Id::source(self : Id) -> String {
-  self.source
-}
-
-///|
-pub fn Id::channel(self : Id) -> String {
-  self.channel
-}
-
-///|
-/// The DOM child key for this section's heading inside the sidebar's one
-/// keyed container.
-pub fn Id::key(self : Id) -> String {
-  "section:\{self.source}:\{self.channel}"
-}
-
-///|
+#derive(Debug, Eq)
 pub(all) struct Placeholder {
   id : String
   label : String
   class_name : String
   nested : Bool
-  openable : Bool
-} derive(Debug, Eq)
+  action : Action?
+}
 
 ///|
+#derive(Debug, Eq)
+pub(all) struct ConversationGroup {
+  id : String
+  label : String
+  action : Action?
+  conversations : Array[@conversation.Input]
+}
+
+///|
+fn ConversationGroup::key(self : ConversationGroup) -> String {
+  "section:\{self.id}:group"
+}
+
+///|
+#derive(Debug, Eq)
 pub(all) enum Entry {
   Project(@project.Input)
   Conversation(@conversation.Input)
+  ConversationGroup(ConversationGroup)
   Placeholder(Placeholder)
-} derive(Debug, Eq)
+}
 
 ///|
 fn Entry::key(self : Entry) -> String {
   match self {
     Project(project) => project.id().key()
     Conversation(conversation) => conversation.id().key()
+    ConversationGroup(group) => group.key()
     Placeholder(row) => "placeholder:\{row.id}"
   }
 }
@@ -56,76 +46,115 @@ fn Entry::kind(self : Entry) -> String {
   match self {
     Project(_) => "project"
     Conversation(_) => "conversation"
+    ConversationGroup(_) => "conversation-group"
     Placeholder(_) => "placeholder"
   }
 }
 
 ///|
+pub fn Entry::conversations(self : Entry) -> Array[@conversation.Input] {
+  match self {
+    Project(project) => project.conversations
+    Conversation(row) => [row]
+    ConversationGroup(group) => group.conversations
+    Placeholder(_) => []
+  }
+}
+
+///|
+#derive(Debug, Eq)
+pub(all) enum Intent {
+  PickProject(@interop.ChannelId)
+  NewWorkConversation
+  NewCloudConversation
+  ImportCloudConversation
+  CloudSignIn
+  CancelCloudSignIn
+  RefreshCloudConversations
+}
+
+///|
+#derive(Debug, Eq)
 pub(all) struct Action {
   title : String
   disabled : Bool
-} derive(Debug, Eq)
+  intent : Intent
+}
 
 ///|
+#derive(Debug, Eq)
+pub(all) enum SecondaryAction {
+  ImportConversation(disabled~ : Bool)
+}
+
+///|
+fn Action::tool_button(
+  self : Action,
+  id : String,
+  icon : @html.Html,
+  actions : Actions,
+) -> @html.Html {
+  @html.button(
+    id~,
+    class="sidebar-button sidebar-tool-button",
+    type_="button",
+    title=self.title,
+    disabled=self.disabled,
+    attrs=@html.Attrs::build().aria_label(self.title),
+    on_click=(actions.run)(self.intent),
+    [
+      @html.span(class="sidebar-icon", icon),
+      @html.span(class="sidebar-label", self.title),
+    ],
+  )
+}
+
+///|
+fn SecondaryAction::button(
+  self : SecondaryAction,
+  key : String,
+  actions : Actions,
+  locale : @i18n.Locale,
+) -> @html.Html {
+  match self {
+    ImportConversation(disabled~) => {
+      let action : Action = {
+        title: @messages.text(locale, Import),
+        disabled,
+        intent: ImportCloudConversation,
+      }
+      action.tool_button(
+        key + ":import",
+        @icons.icon(@icons.icon_chat_import),
+        actions,
+      )
+    }
+  }
+}
+
+///|
+#derive(Debug, Eq)
 pub(all) struct Input {
-  id : Id
-  label : String
-  initially_collapsed : Bool
-  // The active conversation's session id while this section holds the
-  // focused chat; `None` otherwise. Same contract as
-  // `@project.Input.activation`.
-  activation : String?
+  id : String
+  // In project focus, the recent list owns the unscoped keyboard search IDs.
+  project_row_scope : String?
   action : Action?
+  secondary_actions : Array[SecondaryAction]
   entries : Array[Entry]
-} derive(Debug, Eq)
-
-///|
-pub fn Input::id(self : Input) -> Id {
-  self.id
 }
 
 ///|
 pub(all) struct Actions {
-  primary : (Id) -> @cmd.Cmd
-  placeholder : (String) -> @cmd.Cmd
+  run : (Intent) -> @cmd.Cmd
   project : @project.Actions
   conversation : @conversation.Actions
-}
-
-///|
-priv enum Msg {
-  Toggle
-}
-
-///|
-/// A fold is stamped with the activation it was made under, so revealing is
-/// edge-triggered without watching input transitions: only an activation
-/// different from the stamped one forces the section open.
-priv enum Fold {
-  Open
-  Folded(during~ : String?)
-} derive(Eq)
-
-///|
-priv struct State {
-  fold : Fold
-} derive(Eq)
-
-///|
-/// Whether the section renders folded. A stored fold holds — including while
-/// its own activation stays current, so the heading's toggle works inside
-/// the selected section — and only a new activation reveals it: jumping into
-/// a folded section opens it to show where you are.
-fn State::folded(self : State, input : Input) -> Bool {
-  guard self.fold is Folded(during~) else { return false }
-  input.activation is None || input.activation == during
 }
 
 ///|
 fn Actions::placeholder_component(
   self : Actions,
   input : @rabbita.Val[Placeholder],
-) -> @rabbita.Val[Array[(String, @html.Html)]] {
+) -> @rabbita.Val[(String, @html.Html)] {
   input.map(row => {
     let mut class = "conversation-row placeholder"
     if row.nested {
@@ -135,33 +164,102 @@ fn Actions::placeholder_component(
       class = class + " " + row.class_name
     }
     let children : Array[@html.Html] = []
-    if row.nested {
-      children.push(@html.span(class="row-twisty spacer", ""))
-    }
-    children.push(@html.span(class="sidebar-label", row.label))
-    [
-      (
-        "placeholder:\{row.id}",
-        @html.div(
-          class~,
-          on_click=if row.openable {
-            (self.placeholder)(row.id)
-          } else {
-            @cmd.none
-          },
-          children,
-        ),
+    children.push(
+      @html.span(
+        class=if row.action is Some(_) {
+          "sidebar-label sidebar-notice"
+        } else {
+          "sidebar-label"
+        },
+        row.label,
       ),
-    ]
+    )
+    if row.action is Some(action) {
+      children.push(
+        @html.button(
+          class="console-account-action",
+          disabled=action.disabled,
+          on_click=(self.run)(action.intent),
+          action.title,
+        ),
+      )
+    }
+    ("placeholder:\{row.id}", @html.div(class~, children))
+  })
+}
+
+///|
+fn Actions::conversation_group_component(
+  self : Actions,
+  input : @rabbita.Val[ConversationGroup],
+  locale : @rabbita.Val[@i18n.Locale],
+  search : @rabbita.Val[@conversation.Search],
+) -> @rabbita.Val[(String, @html.Html)] {
+  let rows = input
+    .map3(locale, search, (group, locale, search) => {
+      @vector.from_array(group.conversations.map(row => (locale, row, search)))
+    })
+    .assoc_by(
+      (_, row) => {
+        @conversation.component(
+          row.map(parts => parts.0),
+          row.map(parts => parts.1),
+          self.conversation,
+          row.map(parts => parts.2),
+        )
+      },
+      by=row => row.1.id(),
+    )
+  let (folded, toggle) = @rabbita.create_state_with_init(
+    init=_ => (false, @cmd.none),
+    update=(folded, _ : Unit, _) => (!folded, @cmd.none),
+  )
+  input.map4(rows, search, folded, (group, rows, search, folded) => {
+    let key = group.key()
+    let collapsed = folded && search.query.is_blank()
+    let label = @project.disclosure_label(
+      key,
+      group.label,
+      group.label,
+      collapsed~,
+      toggle(()),
+    )
+    let trailing = match group.action {
+      Some(action) =>
+        [
+          @html.div(
+            class="workspace-actions",
+            @project.new_conversation_button(
+              action.title,
+              (self.run)(action.intent),
+              disabled=action.disabled,
+            ),
+          ),
+        ]
+      None => []
+    }
+    (
+      key,
+      @project.disclosure_branch(
+        key,
+        group.label,
+        label,
+        trailing,
+        Map::from_iter(rows.iter()),
+        collapsed~,
+      ),
+    )
   })
 }
 
 ///|
 fn Actions::entry_component(
   self : Actions,
-  _key : String,
+  focus : @project.Focus?,
   input : @rabbita.Val[Entry],
-) -> @rabbita.Val[Array[(String, @html.Html)]] {
+  locale : @rabbita.Val[@i18n.Locale],
+  search : @rabbita.Val[@conversation.Search],
+) -> @rabbita.Val[(String, @html.Html)] {
   input.switch_by(
     entry => {
       match entry {
@@ -172,7 +270,13 @@ fn Actions::entry_component(
               _ => initial
             }
           })
-          @project.component(project_input, self.project)
+          @project.component(
+            project_input,
+            self.project,
+            locale,
+            search,
+            focus?,
+          )
         }
         Conversation(initial) => {
           let conversation_input = input.map(entry => {
@@ -181,7 +285,21 @@ fn Actions::entry_component(
               _ => initial
             }
           })
-          @conversation.component(conversation_input, self.conversation)
+          @conversation.component(
+            locale,
+            conversation_input,
+            self.conversation,
+            search,
+          )
+        }
+        ConversationGroup(initial) => {
+          let group = input.map(entry => {
+            match entry {
+              ConversationGroup(value) => value
+              _ => initial
+            }
+          })
+          self.conversation_group_component(group, locale, search)
         }
         Placeholder(initial) => {
           let placeholder_input = input.map(entry => {
@@ -199,97 +317,82 @@ fn Actions::entry_component(
 }
 
 ///|
-/// A Section is a keyed Rabbita component, not an array fragment rebuilt by
-/// the root view. Its disclosure state survives entry insertion and reorder.
-/// Rows are (key, node) pairs for the sidebar's one keyed container.
+#derive(Eq)
+pub(all) struct RenderedSection {
+  tools : @html.Html
+  row : (String, @html.Html)
+}
+
+///|
+/// Keyed entries retain their component state across insertion and reorder.
 pub fn component(
   input : @rabbita.Val[Input],
   actions : Actions,
-) -> @rabbita.Val[Array[(String, @html.Html)]] {
-  let (state, emit) = @rabbita.create_state_with_input(
-    input~,
-    // A section born collapsed is stamped with the activation current at
-    // birth, so the initial fold is not instantly revealed by it.
-    init=(_, input) => {
-      (
-        {
-          fold: if input.initially_collapsed {
-            Folded(during=input.activation)
-          } else {
-            Open
+  locale : @rabbita.Val[@i18n.Locale],
+  search : @rabbita.Val[@conversation.Search],
+) -> @rabbita.Val[RenderedSection] {
+  let entry_inputs = input.map3(locale, search, (input, locale, search) => {
+    @vector.from_array(input.entries.map(entry => (locale, entry, search)))
+  })
+  let entry_rows = input
+    .map(input => input.project_row_scope)
+    .switch_by(
+      scope => {
+        let focus = scope.map(scope => {
+          let (folded, update) = @rabbita.create_variable(false)
+          @project.Focus::{ scope, folded, toggle: update(folded => !folded), }
+        })
+        entry_inputs.assoc_by(
+          (_, entry) => {
+            actions.entry_component(
+              focus,
+              entry.map(pair => pair.1),
+              entry.map(pair => pair.0),
+              entry.map(parts => parts.2),
+            )
           },
-        },
-        @cmd.none,
-      )
-    },
-    update=(state, input, msg, _) => {
-      match msg {
-        // Toggle the fold the user sees: a stored fold currently overridden
-        // by an activation reveal must fold on click, not silently flip to
-        // open.
-        Toggle =>
-          (
-            {
-              fold: if state.folded(input) {
-                Open
-              } else {
-                Folded(during=input.activation)
-              },
-            },
-            @cmd.none,
-          )
-      }
-    },
-  )
-  let entry_inputs = input.map(input => @vector.from_array(input.entries))
-  let entry_rows = entry_inputs.assoc_by(
-    (key, entry) => actions.entry_component(key, entry),
-    by=entry => entry.key(),
-  )
-  state.map3(input, entry_rows, (state, input, entry_rows) => {
-    let collapsed = state.folded(input)
-    let mut class = if collapsed {
-      "sidebar-heading section-heading collapsible collapsed"
-    } else {
-      "sidebar-heading section-heading collapsible"
-    }
-    if input.activation is Some(_) {
-      class += " active"
-    }
-    let heading : Array[@html.Html] = [
-      @html.span(class="sidebar-label", input.label),
-    ]
-    let rows : Array[(String, @html.Html)] = [
-      (input.id.key(), @html.div(class~, on_click=emit(Toggle), heading)),
-    ]
+          by=entry => entry.1.key(),
+        )
+      },
+      by=scope => {
+        match scope {
+          Some(scope) => "focus:\{scope}"
+          None => "overview"
+        }
+      },
+    )
+  input.map3(entry_rows, locale, (input, entry_rows, locale) => {
+    // The shipped iPhone shell uses the legacy class and `section:<id>:` prefix.
+    let key = "section:\{input.id}:group"
+    let tools : Array[@html.Html] = []
     if input.action is Some(action) {
-      rows.push(
-        (
-          "\{input.id.key()}:action",
-          @html.button(
-            class="section-primary-action",
-            type_="button",
-            title=action.title,
-            disabled=action.disabled,
-            on_click=(actions.primary)(input.id),
-            [
-              @html.span(class="sidebar-icon", @icons.icon(@icons.icon_add)),
-              @html.span(class="sidebar-label", action.title),
-            ],
-          ),
+      tools.push(
+        action.tool_button(
+          key + ":primary",
+          @icons.icon(@icons.icon_add),
+          actions,
         ),
       )
     }
-    if !collapsed {
-      for group in entry_rows {
-        for row in group {
-          rows.push(row)
-        }
-      }
+    for action in input.secondary_actions {
+      tools.push(action.button(key, actions, locale))
     }
-    rows
+    {
+      tools: @html.fragment(tools),
+      row: (
+        key,
+        @html.div(
+          id=key + ":content",
+          class="sidebar-group-content sidebar-section-entries",
+          Map::from_iter(entry_rows.iter()),
+        ),
+      ),
+    }
   })
 }
+
+///|
+pub extend RenderedSection with Eq::{equal, not_equal}
 
 ///|
 pub extend Action with Debug::{to_repr}
@@ -304,19 +407,28 @@ pub extend Entry with Debug::{to_repr}
 pub extend Entry with Eq::{equal, not_equal}
 
 ///|
-pub extend Id with Debug::{to_repr}
+pub extend ConversationGroup with Debug::{to_repr}
 
 ///|
-pub extend Id with Eq::{equal, not_equal}
+pub extend ConversationGroup with Eq::{equal, not_equal}
 
 ///|
-pub extend Id with Hash::{hash, hash_combine}
+pub extend Intent with Debug::{to_repr}
+
+///|
+pub extend Intent with Eq::{equal, not_equal}
 
 ///|
 pub extend Input with Debug::{to_repr}
 
 ///|
 pub extend Input with Eq::{equal, not_equal}
+
+///|
+pub extend SecondaryAction with Debug::{to_repr}
+
+///|
+pub extend SecondaryAction with Eq::{equal, not_equal}
 
 ///|
 pub extend Placeholder with Debug::{to_repr}

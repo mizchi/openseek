@@ -30,15 +30,15 @@ struct DesktopFeedbackService {
   items_by_resource : Map[String, Array[@agent_feedback_api.AgentFeedback]]
   navigation_anchor_by_resource : Map[String, String]
   enabled_resources : Map[String, Bool]
-  mut next_feedback_handle : Int
+  mut next_feedback_handle : Int32
 }
 
 ///|
 pub fn DesktopFeedbackService::DesktopFeedbackService() -> DesktopFeedbackService {
   {
-    did_change_feedback: @common.Emitter(),
-    did_change_navigation: @common.Emitter(),
-    did_add_feedback: @common.Emitter(),
+    did_change_feedback: Emitter(),
+    did_change_navigation: Emitter(),
+    did_add_feedback: Emitter(),
     did_submit_feedback: Emitter(),
     items_by_resource: Map([]),
     navigation_anchor_by_resource: Map([]),
@@ -52,7 +52,7 @@ pub fn DesktopFeedbackService::DesktopFeedbackService() -> DesktopFeedbackServic
 pub fn DesktopFeedbackService::agent_feedback_handle(
   self : DesktopFeedbackService,
 ) -> @agent_feedback_api.AgentFeedbackHandle {
-  @agent_feedback_api.AgentFeedbackHandle(
+  AgentFeedbackHandle(
     on_did_change_feedback=listener => self.did_change_feedback.event(listener),
     on_did_change_navigation=listener => {
       self.did_change_navigation.event(listener)
@@ -62,8 +62,8 @@ pub fn DesktopFeedbackService::agent_feedback_handle(
     get_navigation_bearing=(resource, item_ids) => {
       self.get_navigation_bearing(resource, item_ids)
     },
-    add_feedback=(resource, range, text, kind, state) => {
-      self.add_feedback(resource, range, text, kind?, state?)
+    add_feedback=(resource, range, text, kind, state, selected_text) => {
+      self.add_feedback(resource, range, text, kind?, state?, selected_text?)
     },
     mark_feedback_submitted=resource => self.mark_feedback_submitted(resource),
     remove_feedback=(resource, feedback_id) => {
@@ -197,14 +197,16 @@ pub fn DesktopFeedbackService::add_feedback(
   resource : @common.Uri,
   range : @common.Range,
   text : String,
-  kind? : @agent_feedback_api.AgentFeedbackKind = @agent_feedback_api.UserReview,
-  state? : @agent_feedback_api.AgentFeedbackState = @agent_feedback_api.Accepted,
+  kind~ : @agent_feedback_api.AgentFeedbackKind = UserReview,
+  state~ : @agent_feedback_api.AgentFeedbackState = Accepted,
+  selected_text? : String,
 ) -> @agent_feedback_api.AgentFeedback {
   let feedback : @agent_feedback_api.AgentFeedback = {
-    id: "viewer-feedback-" + self.next_feedback_handle.to_string(),
+    id: "viewer-feedback-\{self.next_feedback_handle}",
     text,
     resource,
     range,
+    selected_text,
     kind,
     replies: [],
     state,
@@ -214,7 +216,7 @@ pub fn DesktopFeedbackService::add_feedback(
   let has_existing_for_file = !items.is_empty()
   items.push(feedback)
   self.handle_items_changed(resource)
-  if state == @agent_feedback_api.Accepted {
+  if state == Accepted {
     self.did_add_feedback.fire({
       feedback,
       has_existing_feedback_for_file: has_existing_for_file,
@@ -233,10 +235,10 @@ fn DesktopFeedbackService::accept_feedback(
   guard self.feedback_by_id(resource, feedback_id) is Some(existing) else {
     return
   }
-  guard existing.state == @agent_feedback_api.Created else { return }
+  guard existing.state == Created else { return }
   let updated : @agent_feedback_api.AgentFeedback = {
     ..existing,
-    state: @agent_feedback_api.Accepted,
+    state: Accepted,
   }
   self.replace_item(resource, updated)
 }
@@ -250,7 +252,7 @@ pub fn DesktopFeedbackService::remove_feedback(
 ) -> Unit {
   let key = resource.to_string()
   if self.navigation_anchor_by_resource.get(key) is Some(anchor) &&
-    (anchor == feedback_id || anchor == "agentFeedback:" + feedback_id) {
+    (anchor == feedback_id || anchor == "agentFeedback:\{feedback_id}") {
     self.navigation_anchor_by_resource.remove(key)
   }
   let items = self.items_for(resource)
@@ -305,8 +307,7 @@ fn DesktopFeedbackService::mark_feedback_submitted(
   let mut user_count = 0
   let mut agent_review_count = 0
   let mut reply_count = 0
-  for index in 0..<items.length() {
-    let item = items[index]
+  for index, item in items {
     guard item.state == Accepted else { continue }
     match item.kind {
       UserReview => user_count += 1

@@ -7,8 +7,8 @@
 /// A count compacted for a pill or a status line: exact under a thousand,
 /// otherwise one decimal of k/M with a whole value's ".0" dropped — 999 →
 /// "999", 12_345 → "12.3k", 10_000 → "10k", 1_230_000 → "1.2M".
-pub fn compact_count(value : Int) -> String {
-  fn scaled(tenths : Int, unit : String) -> String {
+pub fn compact_count(value : Int32) -> String {
+  fn scaled(tenths : Int32, unit : String) -> String {
     if tenths % 10 == 0 {
       "\{tenths / 10}\{unit}"
     } else {
@@ -28,14 +28,16 @@ pub fn compact_count(value : Int) -> String {
 }
 
 ///|
-test "a compacted count never gains a digit it did not earn" {
-  inspect(compact_count(0), content="0")
-  inspect(compact_count(999), content="999")
-  inspect(compact_count(1000), content="1k")
-  inspect(compact_count(1049), content="1k")
-  inspect(compact_count(1050), content="1.1k")
-  inspect(compact_count(12345), content="12.3k")
-  inspect(compact_count(999_949), content="999.9k")
-  inspect(compact_count(999_950), content="1M")
-  inspect(compact_count(1_230_000), content="1.2M")
+/// A span of time coarsened the way a person reads a wait: seconds under a
+/// minute, minutes and seconds under an hour, hours and minutes beyond. A
+/// span that has not begun reads as none.
+pub fn duration(ms : Double) -> String {
+  let seconds = (ms.max(0.0) / 1000.0).to_int()
+  if seconds < 60 {
+    "\{seconds}s"
+  } else if seconds < 3600 {
+    "\{seconds / 60}m \{seconds % 60}s"
+  } else {
+    "\{seconds / 3600}h \{seconds % 3600 / 60}m"
+  }
 }

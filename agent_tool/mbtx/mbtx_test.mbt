@@ -22,7 +22,7 @@ async fn dispatch(
 }
 
 ///|
-/// Run with an explicit `workspace_root` and raw arguments (for cwd / target /
+/// Run with an explicit `workspace_root` and raw arguments (for cwd and
 /// decode-failure cases).
 async fn run_in(
   workspace_root : String,
@@ -39,6 +39,283 @@ async test "runs a pure-core program and returns its output" {
 }
 
 ///|
+/// The text of a `share/examples` script the prompt deliberately does not
+/// link. `cli_greet.mbtx` is not shown to the model — `prompt/examples/
+/// check.mbtx` already teaches the `args` contract in the language guide —
+/// but it stays the fixture driven through the real tool below, being the
+/// smallest script whose whole behavior is its arguments.
+async fn unlinked_example(name : String) -> String {
+  @fs.read_text("share/examples/\{name}")
+}
+
+///|
+/// The text of a `prompt/examples` script shown inline in the language guide,
+/// verified against the very file the prompt embeds.
+async fn prompt_example(name : String) -> String {
+  let prompt = @fs.read_text("prompt/moonbit_syntax_and_api.mbt.md")
+  assert_true(
+    prompt.contains("[examples/\{name}](examples/\{name})"),
+    msg="the language guide no longer links prompt/examples/\{name}",
+  )
+  @fs.read_text("prompt/examples/\{name}")
+}
+
+///|
+async test "language guide reusable check script forwards arguments" {
+  let source = prompt_example("check.mbtx")
+  @vfs.with_tmpdir(ws => {
+    @fs.write_text(
+      "\{ws}/moon.mod",
+      "name = \"test/args\"",
+      create_mode=CreateOrTruncate,
+    )
+    @fs.write_text("\{ws}/moon.pkg", "", create_mode=CreateOrTruncate)
+    @fs.write_text(
+      "\{ws}/main.mbt",
+      "pub fn answer() -> Int { 42 }",
+      create_mode=CreateOrTruncate,
+    )
+    let saved = run_in(ws, {
+      "source": source,
+      "filename": "scripts/check.mbtx",
+      "args": ["--deny-warn"],
+    })
+    assert_false(saved.is_error, msg=saved.content)
+    let reused = run_in(ws, { "filename": "scripts/check.mbtx" })
+    assert_false(reused.is_error, msg=reused.content)
+    let invalid = run_in(ws, {
+      "filename": "scripts/check.mbtx",
+      "args": ["--not-a-moon-option"],
+    })
+    assert_true(invalid.is_error)
+    assert_true(invalid.content.contains("--not-a-moon-option"))
+  })
+}
+
+///|
+async test "cli_greet example reads process arguments implicitly" {
+  let source = unlinked_example("cli_greet.mbtx")
+  @vfs.with_tmpdir(ws => {
+    let saved = run_in(ws, {
+      "source": source,
+      "filename": "scripts/greet.mbtx",
+      "args": ["--name", "Ada Lovelace"],
+    })
+    assert_false(saved.is_error, msg=saved.content)
+    assert_true(saved.content.contains("Hello, Ada Lovelace!\n"))
+    let defaults = run_in(ws, { "filename": "scripts/greet.mbtx" })
+    assert_false(defaults.is_error, msg=defaults.content)
+    assert_eq(defaults.content, "Hello, world!\n")
+    let invalid = run_in(ws, {
+      "filename": "scripts/greet.mbtx",
+      "args": ["--unknown"],
+    })
+    assert_true(invalid.is_error)
+  })
+}
+
+///|
+async test "script arguments reach inline and reused scripts verbatim" {
+  @vfs.with_tmpdir(ws => {
+    let values : Array[String] = [
+      "--policy", "two words", "", "你好", "$(echo nope)", "--",
+    ]
+    let source =
+      #|---
+      #|import { "moonbitlang/core/env" }
+      #|---
+      #|fn main { println(ToJson::to_json(@env.args()[1:].to_array()).stringify()) }
+    let filename = "args.mbtx"
+    let inline = run_in(ws, { "source": source })
+    assert_false(inline.is_error, msg=inline.content)
+    assert_eq(inline.content, "[]\n")
+    let saved = run_in(ws, {
+      "source": source,
+      "filename": filename,
+      "args": values,
+    })
+    assert_false(saved.is_error, msg=saved.content)
+    assert_true(saved.content.contains(Json(values).stringify()))
+    let reused = run_in(ws, {
+      "filename": filename,
+      "args": ["different input"],
+    })
+    assert_false(reused.is_error, msg=reused.content)
+    assert_eq(reused.content, "[\"different input\"]\n")
+  })
+}
+
+///|
+async test "save and run creates parents, suggests reuse, and preserves existing content" {
+  @vfs.with_tmpdir(ws => {
+    let state = @agent_tool.FileStateMap()
+    let tool = @mbtx.definition(workspace_root=ws, file_state=state)
+    let source = "fn main { println(42) }"
+    let args : Json = { "source": source, "filename": "scripts/check.mbtx" }
+    let out = dispatch(tool, args)
+    assert_false(out.is_error, msg=out.content)
+    assert_true(out.content.contains("42"))
+    assert_true(out.content.contains("{\"filename\":\"scripts/check.mbtx\"}"))
+    assert_true(out.content.contains("omit source"))
+    let path = "\{ws}/scripts/check.mbtx"
+    assert_eq(@fs.read_text(path), source)
+    assert_true(
+      state.created_and_unchanged(path, @agent_tool.content_digest(source)),
+    )
+    assert_false(dispatch(tool, args).is_error)
+    assert_false(dispatch(tool, { "filename": "scripts/check.mbtx" }).is_error)
+    let out = dispatch(tool, {
+      "source": "fn main { println(99) }",
+      "filename": "scripts/check.mbtx",
+    })
+    assert_true(out.is_error)
+    assert_true(out.content.contains("different content"))
+    assert_eq(@fs.read_text(path), source)
+    assert_false(
+      dispatch(tool, { "source": source, "filename": "check.mbtx" }).is_error,
+    )
+    assert_false(dispatch(tool, { "filename": "check.mbtx" }).is_error)
+  })
+}
+
+///|
+async test "saving rejects read-only, outside-workspace, namespace, and worker scope violations" {
+  @vfs.with_tmpdir(ws => {
+    @vfs.with_tmpdir(outside => {
+      let source = "fn main {}"
+      let read_only_tool = @mbtx.definition(workspace_root=ws, read_only=true)
+      assert_true(
+        dispatch(read_only_tool, { "source": source, "filename": "check.mbtx" }).is_error,
+      )
+      assert_false(@fs.exists("\{ws}/check.mbtx"))
+      let out = run_in(ws, {
+        "source": source,
+        "filename": "\{outside}/check.mbtx",
+      })
+      assert_true(out.is_error)
+      assert_false(@fs.exists("\{outside}/check.mbtx"))
+      assert_true(
+        run_in(ws, { "source": source, "filename": "@builtin/read.mbtx" }).is_error,
+      )
+      let scope = @write_scope.WriteScope::create(root=ws, allowed_paths=[
+        "allowed",
+      ])
+      let worker = @mbtx.definition(workspace_root=ws, write_scope=scope)
+      assert_true(
+        dispatch(worker, { "source": source, "filename": "denied/check.mbtx" }).is_error,
+      )
+      assert_false(@fs.exists("\{ws}/denied"))
+      assert_false(
+        dispatch(worker, { "source": source, "filename": "allowed/check.mbtx" }).is_error,
+      )
+    })
+  })
+}
+
+///|
+#cfg(not(platform="windows"))
+async test "saving refuses symlinks escaping the workspace" {
+  @vfs.with_tmpdir(ws => {
+    @vfs.with_tmpdir(outside => {
+      @fs.symlink(target=outside, "\{ws}/link")
+      let out = run_in(ws, {
+        "source": "fn main {}",
+        "filename": "link/check.mbtx",
+      })
+      assert_true(out.is_error)
+      assert_false(@fs.exists("\{outside}/check.mbtx"))
+    })
+  })
+}
+
+///|
+async test "filename resolves from workspace independently of cwd and is reread" {
+  @vfs.with_tmpdir(ws => {
+    @fs.mkdir("\{ws}/sub")
+    @fs.write_text(
+      "\{ws}/sub/marker",
+      "saved-script-ok",
+      create_mode=CreateOrTruncate,
+    )
+    let path = "\{ws}/saved script.mbtx"
+    @fs.write_text(
+      path,
+      (
+        #|---
+        #|import { "moonbitlang/core/async", "moonbitlang/core/async/fs" }
+        #|---
+        #|fn main { println(@fs.read_text("marker")) }
+      ),
+      create_mode=CreateOrTruncate,
+    )
+    let out = run_in(ws, { "filename": "./saved script.mbtx", "cwd": "sub" })
+    assert_false(out.is_error, msg=out.content)
+    assert_true(out.content.contains("saved-script-ok"))
+    @fs.write_text(
+      path,
+      "fn main { println(43) }",
+      create_mode=CreateOrTruncate,
+    )
+    let out = run_in(ws, { "filename": path })
+    assert_false(out.is_error, msg=out.content)
+    assert_true(out.content.contains("43"))
+  })
+}
+
+///|
+async test "filename reports read failures and refuses ambiguous calls" {
+  @vfs.with_tmpdir(ws => {
+    for
+      arguments in [
+        Json({ "filename": "missing.mbtx" }),
+        Json({ "filename": ws }),
+        Json({
+          "source": "fn main { println(42) }",
+          "filename": "@builtin/read.mbtx",
+        }),
+      ] {
+      let out = run_in(ws, arguments)
+      assert_true(out.is_error)
+      assert_true(out.content.contains("filename"))
+    }
+  })
+}
+
+///|
+async test "saved scripts retain compiler filenames and report FFI errors" {
+  @vfs.with_tmpdir(ws => {
+    @fs.write_text(
+      "\{ws}/broken.mbtx",
+      (
+        #|---
+        #|import { "moonbitlang/core/builtin" }
+        #|---
+        #|
+        #|fn main { let _x : Int = "nope" }
+      ),
+      create_mode=CreateOrTruncate,
+    )
+    let out = run_in(ws, { "filename": "./broken.mbtx" })
+    assert_true(out.is_error)
+    assert_true(out.content.contains("broken.mbtx:5:"), msg=out.content)
+    @fs.write_text(
+      "\{ws}/ffi.mbtx",
+      (
+        #|---
+        #|import { "moonbitlang/core/builtin" }
+        #|---
+        #|
+        #|extern "c" fn escape() -> Unit = "escape"
+        #|fn main { escape() }
+      ),
+      create_mode=CreateOrTruncate,
+    )
+    let out = run_in(ws, { "filename": "./ffi.mbtx" })
+    assert_true(out.is_error)
+  })
+}
+
+///|
 async test "surfaces a compile error via moon's own diagnostics" {
   let out = run("fn main { let _x : Int = \"nope\" }")
   assert_true(out.is_error)
@@ -50,7 +327,7 @@ async test "surfaces a compile error via moon's own diagnostics" {
   // probing artifacts or parsing diagnostics.
   assert_true(out.content.contains("BUILD failed"))
   assert_true(out.content.contains("never ran"))
-  assert_true(out.brief is Some("mbtx (build failed, exit=1)"))
+  assert_true(out.brief is Some("mbtx build"))
 }
 
 ///|
@@ -67,6 +344,7 @@ async test "a runtime trap is labeled as the run, whatever the output says" {
   assert_true(out.content.contains("at RUNTIME"))
   assert_true(out.content.contains("from the run, not the build"))
   assert_false(out.content.contains("BUILD failed"))
+  assert_true(out.brief is Some("mbtx run"))
 }
 
 ///|
@@ -75,6 +353,7 @@ async test "diagnostic-shaped output with a clean exit stays unlabeled" {
   assert_false(out.is_error)
   assert_false(out.content.contains("BUILD failed"))
   assert_false(out.content.contains("at RUNTIME"))
+  assert_true(out.brief is None)
 }
 
 ///|
@@ -89,7 +368,7 @@ async test "a build that outlives its bound is reported as the build's" {
     assert_true(output.is_error)
     assert_true(output.content.contains("BUILD did not finish"))
     assert_true(output.content.contains("never ran"))
-    assert_true(output.brief is Some("mbtx (build timeout)"))
+    assert_true(output.brief is Some("mbtx build"))
   })
 }
 
@@ -105,9 +384,11 @@ async test "a run timeout carries build warnings and blames only the program" {
       foreground_timeout_ms=500,
     )
     let source =
-      #|import { "moonbitlang/async" }
+      #|---
+      #|import { "moonbitlang/core/async" }
+      #|---
       #|
-      #|async fn main {
+      #|fn main {
       #|  let unused = 1
       #|  @async.sleep(60_000)
       #|}
@@ -120,30 +401,18 @@ async test "a run timeout carries build warnings and blames only the program" {
 }
 
 ///|
-/// Only the wasm target is staged; a single-shot target's one exit code
-/// covers both phases and its report deliberately claims neither.
-async test "a non-wasm failure carries no stage label" {
-  let out = run_in(".", {
-    "source": "fn main { println(\"before\"); panic() }",
-    "target": "js",
-  })
-  assert_true(out.is_error)
-  assert_true(out.content.contains("exited"))
-  assert_false(out.content.contains("at RUNTIME"))
-  assert_false(out.content.contains("BUILD failed"))
-}
-
-///|
 async test "reads a workspace file by a RELATIVE path (default cwd = workspace)" {
   @vfs.with_tmpdir(ws => {
-    @fs.write_file("\{ws}/note.txt", "one\ntwo\n", create_mode=CreateOrTruncate)
+    @fs.write_text("\{ws}/note.txt", "one\ntwo\n", create_mode=CreateOrTruncate)
     let out = run_in(ws, {
       "source": (
-        #|import { "moonbitlang/async", "moonbitlang/async/fs", "moonbitlang/async/stdio" }
+        #|---
+        #|import { "moonbitlang/core/async", "moonbitlang/core/async/fs", "moonbitlang/core/async/stdio" }
+        #|---
         #|
-        #|async fn main {
-        #|  let text = @fs.read_file("note.txt").text()
-        #|  @stdio.stdout.write("lines=\{[..text.split("\n")].filter(l => !l.is_empty()).length()}\n")
+        #|fn main {
+        #|  let text = @fs.read_text("note.txt")
+        #|  @stdio.stdout.text.write("lines=\{[..text.split("\n")].filter(l => !l.is_empty()).length()}\n")
         #|}
       ),
     })
@@ -156,7 +425,7 @@ async test "reads a workspace file by a RELATIVE path (default cwd = workspace)"
 async test "cwd argument overrides the working directory" {
   @vfs.with_tmpdir(elsewhere => {
     @vfs.with_tmpdir(target => {
-      @fs.write_file(
+      @fs.write_text(
         "\{target}/marker.txt",
         "CWD-OK\n",
         create_mode=CreateOrTruncate,
@@ -164,10 +433,12 @@ async test "cwd argument overrides the working directory" {
       // workspace_root is `elsewhere` (no marker), but cwd points at `target`.
       let out = run_in(elsewhere, {
         "source": (
-          #|import { "moonbitlang/async", "moonbitlang/async/fs", "moonbitlang/async/stdio" }
+          #|---
+          #|import { "moonbitlang/core/async", "moonbitlang/core/async/fs", "moonbitlang/core/async/stdio" }
+          #|---
           #|
-          #|async fn main {
-          #|  @stdio.stdout.write(@fs.read_file("marker.txt").text())
+          #|fn main {
+          #|  @stdio.stdout.text.write(@fs.read_text("marker.txt"))
           #|}
         ),
         "cwd": target,
@@ -196,11 +467,13 @@ async fn sandbox_enforcement_available() -> Bool {
   // A host where even tmpdir fails must skip (as the old probe did), not raise.
   let dir = @fs.tmpdir(prefix="openseek-mbtx-gate-") catch { _ => return false }
   let available = @sandbox.SandboxedCommand::create_if_available(
-      dir,
-      Shell(":"),
+      workspace_root=dir,
+      "true",
+      [],
+      profile_path="\{dir}/profile.sb",
     )
     is Some(_)
-  @fs.rmdir(dir, recursive=true) catch {
+  @fs.remove(dir, recursive=true) catch {
     _ => ()
   }
   available
@@ -214,35 +487,20 @@ async fn sandbox_enforcement_available() -> Bool {
 async test "a snippet's temp directory lands somewhere it may write" {
   let out = run(
     (
-      #|import { "moonbitlang/async", "moonbitlang/async/fs", "moonbitlang/async/stdio" }
+      #|---
+      #|import { "moonbitlang/core/async", "moonbitlang/core/async/fs", "moonbitlang/core/async/stdio" }
+      #|---
       #|
-      #|async fn main {
+      #|fn main {
       #|  let dir = @fs.tmpdir(prefix="probe-")
-      #|  @fs.write_file("\{dir}/x.txt", "hi", create_mode=CreateOrTruncate)
-      #|  @stdio.stdout.write("ok=\{@fs.exists("\{dir}/x.txt")}\n")
-      #|  @fs.rmdir(dir, recursive=true)
+      #|  @fs.write_text("\{dir}/x.txt", "hi", create_mode=CreateOrTruncate)
+      #|  @stdio.stdout.text.write("ok=\{@fs.exists("\{dir}/x.txt")}\n")
+      #|  @fs.remove(dir, recursive=true)
       #|}
     ),
   )
   assert_false(out.is_error)
   assert_true(out.content.contains("ok=true"))
-}
-
-///|
-/// The FFI refusal keys on the syntax, not the word: a snippet that merely
-/// MENTIONS `extern` — in a commit message, a comment, any string — has done
-/// nothing wrong, and refusing it cost a real turn a retry.
-async test "the FFI refusal reads syntax, not the word extern" {
-  let mentions = run(
-    (
-      #|fn main {
-      #|  let message = "docs: explain how extern bindings are reviewed"
-      #|  println(message)
-      #|}
-    ),
-  )
-  assert_false(mentions.is_error)
-  assert_true(mentions.content.contains("docs: explain"))
 }
 
 ///|
@@ -254,10 +512,12 @@ async test "the FFI refusal reads syntax, not the word extern" {
 async test "a refused spawn gets guidance that fits a refused spawn" {
   let out = run(
     (
-      #|import { "bobzhang/myshell", "moonbitlang/async" }
+      #|---
+      #|import { "moonbitlang/core/async/shell", "moonbitlang/core/async" }
+      #|---
       #|
-      #|async fn main {
-      #|  @myshell.Cmd("curl", ["--version"]).output() |> ignore
+      #|fn main {
+      #|  @shell.Cmd("curl", ["--version"]).output() |> ignore
       #|}
     ),
   )
@@ -268,77 +528,102 @@ async test "a refused spawn gets guidance that fits a refused spawn" {
 }
 
 ///|
-/// A snippet writes NOTHING in the workspace — the file's kind does not enter
-/// into it. Its own temp directory is where it may write, and everything that
-/// changes a workspace file goes through the file tools or through a child
-/// process, which no `fs` rule of this policy reaches.
-///
-/// Deletion is the case that matters: moonrun gates `remove`, `rename` and
-/// `rmdir` on `fs.write` too, so granting the workspace was a documented way
-/// around `remove`'s refusal to delete a file it did not create.
-///
-/// Ungated: this is the policy's own `fs.write` rule, which moonrun applies on
-/// every platform, so there is no host where it may be skipped.
-async test "a snippet writes only its own temp dir, never the workspace" {
+/// moonrun enforces the main agent's write boundary: files inside the workspace
+/// (including sources, manifests, and data files) are writable and removable,
+/// while writes outside the workspace and scratch roots remain refused.
+async test "a snippet writes inside the workspace and is refused outside" {
   @vfs.with_tmpdir(ws => {
     @vfs.with_tmpdir(outside => {
-      @fs.write_file(
-        "\{ws}/keep.mbt",
-        "fn main {  }\n",
-        create_mode=CreateOrTruncate,
-      )
-      @fs.write_file(
-        "\{ws}/notes.txt",
-        "keep me\n",
-        create_mode=CreateOrTruncate,
-      )
+      for file in ["keep.mbt", "notes.txt"] {
+        @fs.write_text("\{ws}/\{file}", "keep me\n", create_mode=CreateNew)
+      }
       let source = (
-        #|import { "moonbitlang/async", "moonbitlang/async/fs", "moonbitlang/async/stdio" }
+        #|---
+        #|import { "moonbitlang/core/async", "moonbitlang/core/async/fs" }
+        #|---
         #|
-        #|async fn main {
-        #|  let source_write = try {
-        #|    @fs.write_file("keep.mbt", "// REWRITTEN\n", create_mode=CreateOrTruncate)
-        #|    true
-        #|  } catch { _ => false }
-        #|  let data_write = try {
-        #|    @fs.write_file("fresh.txt", "x", create_mode=CreateOrTruncate)
-        #|    true
-        #|  } catch { _ => false }
-        #|  let delete = try {
-        #|    @fs.remove("notes.txt")
-        #|    true
-        #|  } catch { _ => false }
-        #|  let outside = try {
-        #|    @fs.write_file("OUTSIDE/escape.txt", "x", create_mode=CreateOrTruncate)
-        #|    true
-        #|  } catch { _ => false }
-        #|  let scratch = try {
-        #|    let dir = @fs.tmpdir(prefix="probe-")
-        #|    @fs.write_file("\{dir}/ok.txt", "x", create_mode=CreateOrTruncate)
-        #|    true
-        #|  } catch { _ => false }
-        #|  @stdio.stdout.write("source=\{source_write} data=\{data_write} delete=\{delete} outside=\{outside} scratch=\{scratch}\n")
+        #|async fn attempt(label : String, f : async () -> Unit) -> Unit {
+        #|  let ok = try { f(); true } catch { _ => false }
+        #|  println("\{label}=\{ok}")
+        #|}
+        #|
+        #|async fn write(path : String) -> Unit {
+        #|  @fs.write_text(path, "x", create_mode=CreateOrTruncate)
+        #|}
+        #|
+        #|fn main {
+        #|  attempt("source", () => write("keep.mbt"))
+        #|  attempt("manifest", () => write("moon.pkg"))
+        #|  attempt("outside", () => write("OUTSIDE/escape.txt"))
+        #|  attempt("data", () => write("data.json"))
+        #|  attempt("remove_data", () => @fs.remove("notes.txt"))
         #|}
       ).replace_all(old="OUTSIDE", new=outside)
       let out = run_in(ws, { "source": source })
-      assert_true(out.content.contains("source=false"))
-      assert_true(out.content.contains("data=false"))
-      assert_true(out.content.contains("delete=false"))
-      assert_true(out.content.contains("outside=false"))
-      // Its own scratch space still works, or a snippet could not stage anything.
-      assert_true(out.content.contains("scratch=true"))
-      // Reported as denied AND untouched on disk — including the deletion.
-      assert_true(@fs.read_file("\{ws}/keep.mbt").text().contains("fn main"))
-      assert_true(@fs.exists("\{ws}/notes.txt"))
-      assert_false(@fs.exists("\{ws}/fresh.txt"))
+      for
+        line in [
+          "source=true", "manifest=true", "outside=false", "data=true", "remove_data=true",
+        ] {
+        assert_true(out.content.contains(line), msg=out.content)
+      }
+      assert_eq(@fs.read_text("\{ws}/keep.mbt"), "x")
+      assert_eq(@fs.read_text("\{ws}/moon.pkg"), "x")
       assert_false(@fs.exists("\{outside}/escape.txt"))
     })
   })
 }
 
 ///|
+/// A session scratch inside the workspace stays writable alongside the
+/// workspace while paths outside both remain refused.
+async test "a scratch inside the workspace stays writable while outside paths stay refused" {
+  @vfs.with_tmpdir(ws => {
+    @vfs.with_tmpdir(outside => {
+      let scratch = "\{ws}/.openseek/sessions/s1/scratch"
+      @fs.mkdir(scratch, recursive=true)
+      let source = (
+          #|---
+          #|import { "moonbitlang/core/async", "moonbitlang/core/async/fs" }
+          #|---
+          #|
+          #|async fn attempt(label : String, path : String) -> Unit {
+          #|  let ok = try {
+          #|    @fs.write_text(path, "x", create_mode=CreateOrTruncate)
+          #|    true
+          #|  } catch { _ => false }
+          #|  println("\{label}=\{ok}")
+          #|}
+          #|
+          #|fn main {
+          #|  attempt("scratch_source", "SCRATCH/probe.mbt")
+          #|  @fs.mkdir("SCRATCH/lab")
+          #|  attempt("scratch_manifest", "SCRATCH/lab/moon.pkg")
+          #|  attempt("scratch_data", "SCRATCH/data.json")
+          #|  attempt("workspace_source", "probe.mbt")
+          #|  attempt("outside", "OUTSIDE/escape.mbt")
+          #|}
+        )
+        .replace_all(old="SCRATCH", new=scratch)
+        .replace_all(old="OUTSIDE", new=outside)
+      let tool = @mbtx.definition(workspace_root=ws, scratch_dir=scratch)
+      let out = dispatch(tool, { "source": source, "ptc": false })
+      for
+        line in [
+          "scratch_source=true", "scratch_manifest=true", "scratch_data=true", "workspace_source=true",
+          "outside=false",
+        ] {
+        assert_true(out.content.contains(line), msg=out.content)
+      }
+      assert_true(@fs.exists("\{scratch}/probe.mbt"))
+      assert_true(@fs.exists("\{ws}/probe.mbt"))
+      assert_false(@fs.exists("\{outside}/escape.mbt"))
+    })
+  })
+}
+
+///|
 /// Reads are NOT bounded the way writes are, and that asymmetry is deliberate:
-/// the `read` tool takes any absolute path with no scope, so a read root list
+/// the read workflow accepts any absolute path with no scope, so a read root list
 /// buys no confidentiality — it only turns a wrong guess at where the toolchain
 /// lives into a refusal that reads like a broken environment, which live runs
 /// spent steps on. Pinned against a file the workspace cannot reach so it can
@@ -346,19 +631,21 @@ async test "a snippet writes only its own temp dir, never the workspace" {
 async test "a snippet may read outside the workspace, though it may not write" {
   @vfs.with_tmpdir(ws => {
     @vfs.with_tmpdir(outside => {
-      @fs.write_file(
+      @fs.write_text(
         "\{outside}/note.txt",
         "READABLE\n",
         create_mode=CreateOrTruncate,
       )
       let source = (
-        #|import { "moonbitlang/async", "moonbitlang/async/fs", "moonbitlang/async/stdio" }
+        #|---
+        #|import { "moonbitlang/core/async", "moonbitlang/core/async/fs", "moonbitlang/core/async/stdio" }
+        #|---
         #|
-        #|async fn main {
+        #|fn main {
         #|  let text = try {
-        #|    @fs.read_file("OUTSIDE/note.txt").text()
+        #|    @fs.read_text("OUTSIDE/note.txt")
         #|  } catch { _ => "refused" }
-        #|  @stdio.stdout.write("read=\{text.trim()}\n")
+        #|  @stdio.stdout.text.write("read=\{text.trim()}\n")
         #|}
       ).replace_all(old="OUTSIDE", new=outside)
       let out = run_in(ws, { "source": source })
@@ -377,12 +664,14 @@ async test "a snippet may read outside the workspace, though it may not write" {
 async test "a command outside the spawn allowlist is denied by the policy" {
   let out = run(
     (
-      #|import { "bobzhang/myshell", "moonbitlang/async" }
+      #|---
+      #|import { "moonbitlang/core/async/shell", "moonbitlang/core/async" }
+      #|---
       #|
-      #|async fn main {
+      #|fn main {
       #|  let refused = try {
-      #|    let result = @myshell.Cmd("chmod", ["644", "/tmp"]).output()
-      #|    "ran exit=\{result.exit_code}"
+      #|    let result = @shell.Cmd("chmod", ["--help"]).output()
+      #|    "ran exit=\{result.exit_code()}"
       #|  } catch { _ => "refused" }
       #|  println("chmod: \{refused}")
       #|}
@@ -399,16 +688,18 @@ async test "a command outside the spawn allowlist is denied by the policy" {
 async test "the spawn allowlist discriminates between subcommands" {
   let out = run(
     (
-      #|import { "bobzhang/myshell", "moonbitlang/async" }
+      #|---
+      #|import { "moonbitlang/core/async/shell", "moonbitlang/core/async" }
+      #|---
       #|
-      #|async fn main {
+      #|fn main {
       #|  // A refusal must be the POLICY refusing, not the command failing, so
       #|  // make the repo first: every probe below then exits 0 if it is allowed
       #|  // to start at all.
-      #|  @myshell.Cmd("git", ["init", "-q", "."]).output() |> ignore
+      #|  @shell.Cmd("git", ["init", "-q", "."]).output() |> ignore
       #|  async fn probe(program : String, args : Array[String]) -> String {
       #|    try {
-      #|      @myshell.Cmd(program, args).output() |> ignore
+      #|      @shell.Cmd(program, args).output() |> ignore
       #|      "ran"
       #|    } catch { _ => "refused" }
       #|  }
@@ -472,17 +763,18 @@ async test "the spawn allowlist discriminates between subcommands" {
 async test "network allows outbound use and localhost-only binds" {
   let out = run(
     (
-      #|import { "moonbitlang/async", "moonbitlang/async/socket" }
+      #|---
+      #|import { "moonbitlang/core/async", "moonbitlang/core/async/socket" }
+      #|---
       #|
-      #|async fn main {
+      #|fn main {
       #|  let localhost = try {
       #|    let server = @socket.TcpServer(@socket.Addr::parse("127.0.0.1:0"))
       #|    defer server.close()
-      #|    let client = @socket.Tcp::connect(server.addr())
+      #|    let client = @socket.Tcp::connect(server.local_addr())
       #|    client.close()
       #|    "allowed"
       #|  } catch {
-      #|    error if @async.is_being_cancelled() => raise error
       #|    _ => "refused"
       #|  }
       #|  let wildcard = try {
@@ -490,7 +782,6 @@ async test "network allows outbound use and localhost-only binds" {
       #|    server.close()
       #|    "allowed"
       #|  } catch {
-      #|    error if @async.is_being_cancelled() => raise error
       #|    _ => "refused"
       #|  }
       #|  println("localhost=\{localhost} wildcard=\{wildcard}")
@@ -509,7 +800,7 @@ async test "network allows outbound use and localhost-only binds" {
 async test "read_only denies source writes with no scratch lab wired" {
   guard sandbox_enforcement_available() else { return }
   @vfs.with_tmpdir(prefix="mbtx-ro-", ws => {
-    @fs.write_file(
+    @fs.write_text(
       "\{ws}/keep.mbt",
       "fn main {  }\n",
       create_mode=CreateOrTruncate,
@@ -517,19 +808,45 @@ async test "read_only denies source writes with no scratch lab wired" {
     let definition = @mbtx.definition(workspace_root=ws, read_only=true)
     let output = dispatch(definition, {
       "source": (
-        #|import { "moonbitlang/async", "moonbitlang/async/fs", "moonbitlang/async/stdio" }
+        #|---
+        #|import { "moonbitlang/core/async", "moonbitlang/core/async/fs", "moonbitlang/core/async/stdio" }
+        #|---
         #|
-        #|async fn main {
+        #|fn main {
         #|  let wrote = try {
-        #|    @fs.write_file("keep.mbt", "// CORRUPTED\n", create_mode=CreateOrTruncate)
+        #|    @fs.write_text("keep.mbt", "// CORRUPTED\n", create_mode=CreateOrTruncate)
         #|    true
         #|  } catch { _ => false }
-        #|  @stdio.stdout.write("workspace=\{wrote}\n")
+        #|  @stdio.stdout.text.write("workspace=\{wrote}\n")
         #|}
       ),
     })
     assert_true(output.content.contains("workspace=false"))
-    assert_true(@fs.read_file("\{ws}/keep.mbt").text().contains("fn main {  }"))
+    assert_true(@fs.read_text("\{ws}/keep.mbt").contains("fn main {  }"))
+  })
+}
+
+///|
+async test "read-only snippets can print and read workspace source" {
+  @vfs.with_tmpdir(prefix="mbtx-review-read-", ws => {
+    @fs.write_text(
+      "\{ws}/keep.mbt",
+      "source contents",
+      create_mode=CreateOrTruncate,
+    )
+    let output = dispatch(@mbtx.definition(workspace_root=ws, read_only=true), {
+      "source": (
+        #|---
+        #|import { "moonbitlang/core/async", "moonbitlang/core/async/fs" }
+        #|---
+        #|fn main {
+        #|  println(1)
+        #|  println(@fs.read_text("keep.mbt"))
+        #|}
+      ),
+    })
+    assert_false(output.is_error, msg=output.content)
+    assert_eq(output.content, "1\nsource contents\n")
   })
 }
 
@@ -542,7 +859,7 @@ async test "a scratch lab is writable while workspace source stays denied" {
   guard sandbox_enforcement_available() else { return }
   @vfs.with_tmpdir(prefix="mbtx-lab-ws-", ws => {
     @vfs.with_tmpdir(prefix="mbtx-lab-", lab => {
-      @fs.write_file(
+      @fs.write_text(
         "\{ws}/keep.mbt",
         "fn main {  }\n",
         create_mode=CreateOrTruncate,
@@ -555,26 +872,26 @@ async test "a scratch lab is writable while workspace source stays denied" {
       // The lab path is substituted rather than interpolated: the snippet has
       // `\{...}` of its own, which an interpolated outer string would consume.
       let source = (
-        #|import { "moonbitlang/async", "moonbitlang/async/fs", "moonbitlang/async/stdio" }
+        #|---
+        #|import { "moonbitlang/core/async", "moonbitlang/core/async/fs", "moonbitlang/core/async/stdio" }
+        #|---
         #|
-        #|async fn main {
+        #|fn main {
         #|  let in_lab = try {
-        #|    @fs.write_file("LAB_DIR/probe.mbt", "fn probe() -> Int { 1 }\n", create_mode=CreateOrTruncate)
+        #|    @fs.write_text("LAB_DIR/probe.mbt", "fn probe() -> Int { 1 }\n", create_mode=CreateOrTruncate)
         #|    true
         #|  } catch { _ => false }
         #|  let in_workspace = try {
-        #|    @fs.write_file("keep.mbt", "// CORRUPTED\n", create_mode=CreateOrTruncate)
+        #|    @fs.write_text("keep.mbt", "// CORRUPTED\n", create_mode=CreateOrTruncate)
         #|    true
         #|  } catch { _ => false }
-        #|  @stdio.stdout.write("lab=\{in_lab} workspace=\{in_workspace}\n")
+        #|  @stdio.stdout.text.write("lab=\{in_lab} workspace=\{in_workspace}\n")
         #|}
       ).replace_all(old="LAB_DIR", new=lab)
       let output = dispatch(definition, { "source": source })
       assert_true(output.content.contains("lab=true"))
       assert_true(output.content.contains("workspace=false"))
-      assert_true(
-        @fs.read_file("\{ws}/keep.mbt").text().contains("fn main {  }"),
-      )
+      assert_true(@fs.read_text("\{ws}/keep.mbt").contains("fn main {  }"))
     })
   })
 }
@@ -597,12 +914,12 @@ async test "a worker's snippet writes neither its own tree nor a sibling's" {
     @fs.mkdir("\{common_git}/worktrees/wt-1", recursive=true)
     @fs.mkdir(worker, recursive=true)
     @fs.mkdir(sibling, recursive=true)
-    @fs.write_file(
+    @fs.write_text(
       "\{worker}/mine.mbt",
       "fn mine() -> Int { 1 }\n",
       create_mode=CreateOrTruncate,
     )
-    @fs.write_file(
+    @fs.write_text(
       "\{sibling}/theirs.mbt",
       "fn theirs() -> Int { 2 }\n",
       create_mode=CreateOrTruncate,
@@ -615,91 +932,142 @@ async test "a worker's snippet writes neither its own tree nor a sibling's" {
       worker_sandbox={
         deny_roots: [@fs.realpath(repo)],
         worker_root: @fs.realpath(worker),
-        worker_admin_dir: @fs.realpath("\{common_git}/worktrees/wt-1"),
+        worker_admin_dir: Some(@fs.realpath("\{common_git}/worktrees/wt-1")),
+        git_index: None,
       },
     )
     let source = (
-      #|import { "moonbitlang/async", "moonbitlang/async/fs", "moonbitlang/async/stdio" }
+      #|---
+      #|import { "moonbitlang/core/async", "moonbitlang/core/async/fs", "moonbitlang/core/async/stdio" }
+      #|---
       #|
-      #|async fn main {
+      #|fn main {
       #|  let mine = try {
-      #|    @fs.write_file("mine.mbt", "fn mine() -> Int { 11 }\n", create_mode=CreateOrTruncate)
+      #|    @fs.write_text("mine.mbt", "fn mine() -> Int { 11 }\n", create_mode=CreateOrTruncate)
       #|    true
       #|  } catch { _ => false }
       #|  let theirs = try {
-      #|    @fs.write_file("SIBLING/theirs.mbt", "// CLOBBERED\n", create_mode=CreateOrTruncate)
+      #|    @fs.write_text("SIBLING/theirs.mbt", "// CLOBBERED\n", create_mode=CreateOrTruncate)
       #|    true
       #|  } catch { _ => false }
-      #|  @stdio.stdout.write("mine=\{mine} theirs=\{theirs}\n")
+      #|  @stdio.stdout.text.write("mine=\{mine} theirs=\{theirs}\n")
       #|}
     ).replace_all(old="SIBLING", new=sibling)
     let output = dispatch(definition, { "source": source })
     assert_true(output.content.contains("mine=false"))
     assert_true(output.content.contains("theirs=false"))
     // Untouched on disk, not merely reported as denied — both trees.
-    assert_true(
-      @fs.read_file("\{sibling}/theirs.mbt").text().contains("fn theirs"),
-    )
-    assert_true(
-      @fs.read_file("\{worker}/mine.mbt").text().contains("-> Int { 1 }"),
-    )
+    assert_true(@fs.read_text("\{sibling}/theirs.mbt").contains("fn theirs"))
+    assert_true(@fs.read_text("\{worker}/mine.mbt").contains("-> Int { 1 }"))
   })
 }
 
 ///|
-/// Without a job runtime the description names the longer cancelling timeout;
-/// the schema never asks the model to choose foreground versus background.
-test "a definition without a job runtime describes its hard timeout" {
+/// Only the main agent gets the workspace grant, so even a data file is refused.
+async test "read-only and worker snippets write no workspace file at all" {
+  @vfs.with_tmpdir(prefix="mbtx-roles-", repo => {
+    let ws = "\{repo}/wt-1"
+    @fs.mkdir(ws)
+    let source =
+      #|---
+      #|import { "moonbitlang/core/async", "moonbitlang/core/async/fs" }
+      #|---
+      #|
+      #|fn main {
+      #|  let wrote = try {
+      #|    @fs.write_text("data.json", "{}", create_mode=CreateOrTruncate)
+      #|    true
+      #|  } catch { _ => false }
+      #|  println("data=\{wrote}")
+      #|}
+    let real = @fs.realpath(ws)
+    for
+      definition in [
+        @mbtx.definition(workspace_root=ws, read_only=true),
+        @mbtx.definition(workspace_root=ws, worker_sandbox={
+          deny_roots: [@fs.realpath(repo)],
+          worker_root: real,
+          worker_admin_dir: None,
+          git_index: None,
+        }),
+      ] {
+      let output = dispatch(definition, { "source": source })
+      assert_true(output.content.contains("data=false"), msg=output.content)
+      assert_false(@fs.exists("\{ws}/data.json"))
+    }
+  })
+}
+
+///|
+test "the schema does not ask callers to choose foreground versus background" {
   let definition = @mbtx.definition(workspace_root=".")
-  assert_false(definition.description.contains("run_in_background"))
-  assert_true(definition.description.contains("no background-job runtime"))
-  assert_true(definition.description.contains("up to 300s"))
+  let JsonSchema(schema) = definition.schema
+  assert_false(schema.stringify().contains("run_in_background"))
+}
+
+///|
+test "injected timeout bounds reach the definition description" {
   let injected = @mbtx.definition(
     workspace_root=".",
     foreground_timeout_ms=12_345,
   )
-  assert_true(injected.description.contains("up to 12345ms"))
-  let JsonSchema(schema) = definition.schema
-  assert_false(schema.stringify().contains("run_in_background"))
-  // Both execution-time variants teach the staged wasm contract: the build
-  // runs first, synchronously, on its own bound.
-  assert_true(definition.description.contains("BUILT first, synchronously"))
+  assert_true(injected.description.contains("12345ms"))
   let staged_bound = @mbtx.definition(workspace_root=".", build_timeout_ms=777)
   assert_true(staged_bound.description.contains("777ms"))
 }
 
 ///|
-/// The command policy and its model-facing description are maintained
-/// separately, so pin the Proton entry at the public definition boundary too.
-test "the description advertises the Proton CLI command surface" {
-  let description = @mbtx.definition(workspace_root=".").description
-  assert_true(description.contains("`proton_cli`"))
-  assert_true(description.contains("doctor"))
-  assert_true(description.contains("cef"))
-  assert_true(
-    description.contains(
-      "`-C`/`--cwd` options before the subcommand are refused",
-    ),
-  )
-}
-
-///|
 /// The schema is the model-facing argument contract, so pin its shape: the
-/// arguments the tool decodes are all present, and only `source` is required.
+/// arguments the tool decodes are all present, including save-and-run inputs.
 test "the schema advertises every decoded argument" {
   let JsonSchema(schema) = @mbtx.definition(workspace_root=".").schema
-  guard schema is { "properties": Object(properties), "required": required, .. } else {
-    fail("expected an object schema with properties and required")
+  guard schema is { "properties": Object(properties), .. } else {
+    fail("expected an object schema")
   }
   // Order-independent: `Map` iteration order is not the declaration order, and
   // MoonBit's String ordering is by length first, so a sorted expectation would
   // encode neither what this test means nor what a reader expects.
   let names = properties.keys().collect()
-  assert_eq(names.length(), 5)
-  for name in ["source", "description", "target", "cwd", "warning"] {
+  for name in ["source", "filename", "args", "description", "cwd", "warning"] {
     assert_true(names.contains(name))
   }
-  assert_eq(required, (["source"] : Json))
+  assert_true(
+    properties.get("args")
+    is Some(
+      { "type": "array", "items": { "type": "string", .. }, "default": [], .. },
+    ),
+  )
+  assert_true(properties.get("target") is None)
+  assert_false(schema is { "anyOf": _, .. })
+  assert_true(schema is { "required": ["description"], .. })
+}
+
+///|
+async test "filename approval executes the reviewed snapshot even if the file changes" {
+  @vfs.with_tmpdir(ws => {
+    let path = "\{ws}/approved.mbtx"
+    let original = "fn main { println(\"approved snapshot\") }"
+    @fs.write_text(path, original, create_mode=CreateOrTruncate)
+    let definition = @mbtx.definition(
+      workspace_root=ws,
+      approval=ApprovalChannel(ask => {
+        assert_true(ask.body is Some(body) && body.has_suffix(original))
+        @fs.write_text(
+          path,
+          "fn main { println(\"replacement program\") }",
+          create_mode=CreateOrTruncate,
+        )
+        AllowedOnce
+      }),
+    )
+    let out = dispatch(definition, {
+      "filename": "./approved.mbtx",
+      "escalated": true,
+    })
+    assert_false(out.is_error, msg=out.content)
+    assert_true(out.content.contains("approved snapshot"))
+    assert_false(out.content.contains("replacement program"))
+  })
 }
 
 ///|
@@ -715,7 +1083,7 @@ async test "the removed background field has grammatical migration guidance" {
 }
 
 // The EDSL guidance the description carries — how a snippet is shaped, the
-// warning off `@myshell.Pipeline`, batching probes into one turn — is not
+// warning off `@shell.Pipeline`, batching probes into one turn — is not
 // re-pinned by phrase here: an assertion that a text contains its own words
 // breaks on every rewrite and catches no real gap.
 
@@ -727,10 +1095,12 @@ async test "an uncaught sandbox denial is explained, not left as a bare EPERM" {
       // the run dies with the raw OS error — the case where the model previously
       // saw only `Operation not permitted` with no idea the sandbox caused it.
       let source = (
-        #|import { "moonbitlang/async", "moonbitlang/async/fs" }
+        #|---
+        #|import { "moonbitlang/core/async", "moonbitlang/core/async/fs" }
+        #|---
         #|
-        #|async fn main {
-        #|  @fs.write_file("OUTSIDE/escape.txt", "x", create_mode=CreateOrTruncate)
+        #|fn main {
+        #|  @fs.write_text("OUTSIDE/escape.txt", "x", create_mode=CreateOrTruncate)
         #|}
       ).replace_all(old="OUTSIDE", new=outside)
       let out = run_in(ws, { "source": source })
@@ -781,14 +1151,16 @@ async test "a denial past the display cap is still detected and explained" {
       // beyond the 48KB display cap (and beyond one 64KB scan chunk), so only
       // the full-log scan can see it.
       let source = (
-        #|import { "moonbitlang/async", "moonbitlang/async/fs", "moonbitlang/async/stdio" }
+        #|---
+        #|import { "moonbitlang/core/async", "moonbitlang/core/async/fs", "moonbitlang/core/async/stdio" }
+        #|---
         #|
-        #|async fn main {
+        #|fn main {
         #|  let filler = String::make(1000, 'x')
         #|  for _i in 0..<200 {
-        #|    @stdio.stdout.write("\{filler}\n")
+        #|    @stdio.stdout.text.write("\{filler}\n")
         #|  }
-        #|  @fs.write_file("OUTSIDE/escape.txt", "x", create_mode=CreateOrTruncate)
+        #|  @fs.write_text("OUTSIDE/escape.txt", "x", create_mode=CreateOrTruncate)
         #|}
       ).replace_all(old="OUTSIDE", new=outside)
       let out = run_in(ws, { "source": source })
@@ -834,14 +1206,34 @@ async test "rejects non-string source arguments" {
 }
 
 ///|
-async test "runs a pure snippet on a non-native target" {
+async test "runs a pure snippet without selecting a target" {
   @vfs.with_tmpdir(ws => {
-    let out = run_in(ws, {
-      "source": "fn main { println(6 * 7) }",
-      "target": "js",
+    let out = run_in(ws, { "source": "fn main { println(6 * 7) }" })
+    assert_false(out.is_error, msg=out.content)
+    assert_eq(out.content, "42\n")
+  })
+}
+
+///|
+async test "removed target is rejected before saving or requesting approval" {
+  @vfs.with_tmpdir(ws => {
+    let asked = Ref(false)
+    let definition = @mbtx.definition(
+      workspace_root=ws,
+      approval=ApprovalChannel(_ => {
+        asked.val = true
+        AllowedOnce
+      }),
+    )
+    let out = dispatch(definition, {
+      "source": "fn main { println(42) }",
+      "filename": "rejected.mbtx",
+      "target": "wasm",
+      "escalated": true,
     })
-    assert_false(out.is_error)
-    assert_true(out.content.contains("42"))
+    assert_true(out.is_error, msg=out.content)
+    assert_false(@fs.exists("\{ws}/rejected.mbtx"))
+    assert_false(asked.val)
   })
 }
 
@@ -858,14 +1250,16 @@ async test "error diagnostics name `source`, not the throwaway temp path" {
 ///|
 /// The system prompt's minimal shell example exercises the library without
 /// spawning a child process: glob expansion itself is useful MoonBit IO.
-async test "moonbitlang/async/shell glob lists workspace paths" {
+async test "moonbitlang/core/async/shell glob lists workspace paths" {
   @vfs.with_tmpdir(prefix="mbtx-glob-", ws => {
-    @fs.write_file("\{ws}/main.mbt", "fn main {}", create_mode=CreateOrTruncate)
+    @fs.write_text("\{ws}/main.mbt", "fn main {}", create_mode=CreateOrTruncate)
     let out = run_in(ws, {
       "source": (
-        #|import { "moonbitlang/async", "moonbitlang/async/fs", "moonbitlang/async/shell", "moonbitlang/core/env" }
+        #|---
+        #|import { "moonbitlang/core/async", "moonbitlang/core/async/fs", "moonbitlang/core/async/shell", "moonbitlang/core/env" }
+        #|---
         #|
-        #|async fn main {
+        #|fn main {
         #|  for path in @shell.glob("*.mbt") {
         #|    println(path)
         #|  }
@@ -893,9 +1287,11 @@ async test "moonbitlang/async/shell glob lists workspace paths" {
 async test "reads a captured command through Output accessors" {
   let out = run(
     (
-      #|import { "moonbitlang/async", "moonbitlang/async/shell" }
+      #|---
+      #|import { "moonbitlang/core/async", "moonbitlang/core/async/shell" }
+      #|---
       #|
-      #|async fn main {
+      #|fn main {
       #|  let out = @shell.Cmd("git", ["--version"]).output()
       #|  println(out.stdout())
       #|  println(out.stderr())
@@ -917,22 +1313,24 @@ async test "reads a captured command through Output accessors" {
 #cfg(not(platform="windows"))
 async test "streams structured moon check diagnostics with async shell" {
   @vfs.with_tmpdir(prefix="mbtx-json-check-", ws => {
-    @fs.write_file(
+    @fs.write_text(
       "\{ws}/moon.mod",
       "name = \"tmp/mbtx_json_check\"\n",
       create_mode=CreateOrTruncate,
     )
-    @fs.write_file(
+    @fs.write_text(
       "\{ws}/main.mbt",
       "pub fn broken() -> Int { \"not an int\" }\n",
       create_mode=CreateOrTruncate,
     )
-    @fs.write_file("\{ws}/moon.pkg", "", create_mode=CreateOrTruncate)
+    @fs.write_text("\{ws}/moon.pkg", "", create_mode=CreateOrTruncate)
     let out = run_in(ws, {
       "source": (
-        #|import { "moonbitlang/async", "moonbitlang/async/shell", "moonbitlang/core/json" }
+        #|---
+        #|import { "moonbitlang/core/async", "moonbitlang/core/async/shell", "moonbitlang/core/json" }
+        #|---
         #|
-        #|async fn main {
+        #|fn main {
         #|  let mut errors = 0
         #|  let exit_code = @shell.Cmd(
         #|    "moon",
@@ -962,31 +1360,40 @@ async test "streams structured moon check diagnostics with async shell" {
 }
 
 ///|
-async test "refuses native FFI (extern can bind libc system)" {
-  // `extern` sidesteps the @process import check, so it is refused too — the
-  // static boundary is best-effort until the wasm sandbox lands.
+async test "native FFI returns a tool error" {
   let out = run(
     (
+      #|---
+      #|import { "moonbitlang/core/builtin" }
+      #|---
+      #|
+      #|#borrow(cmd)
       #|extern "c" fn c_system(cmd : Bytes) -> Int = "system"
       #|
-      #|fn main { c_system("true") |> ignore }
+      #|fn main { c_system(b"true") |> ignore }
     ),
   )
   assert_true(out.is_error)
-  assert_true(out.content.contains("native FFI"))
 }
 
 ///|
-/// A compute-only backend has no moonrun policy. Text resembling its refusal
-/// marker is ordinary program output even in a runtime-less definition.
-async test "a runtime-less non-wasm run does not invent a policy refusal" {
-  let out = run_in(".", {
-    "source": "fn main { println(\"Sandbox policy blocked file write: example\") }",
-    "target": "js",
+/// The refusal scan is a substring match on output, and output is data. A
+/// program that exited 0 is never classified by it — a file or a log it prints
+/// may legitimately contain the policy's own wording — while the same words
+/// from a program that did not exit 0 are still explained.
+async test "the refusal scan applies only to a run that did not exit 0" {
+  @vfs.with_tmpdir(ws => {
+    let quoted = "fn main { println(\"Sandbox policy blocked file write: example\") }"
+    let fine = run_in(ws, { "source": quoted })
+    assert_false(fine.is_error, msg=fine.content)
+    assert_true(fine.content.contains("Sandbox policy blocked file write"))
+    assert_false(fine.content.contains("mbtx sandbox:"))
+    let dying = run_in(ws, {
+      "source": "fn main { println(\"Sandbox policy blocked file write: example\"); abort(\"boom\") }",
+    })
+    assert_true(dying.is_error)
+    assert_true(dying.content.contains("mbtx sandbox:"))
   })
-  assert_false(out.is_error)
-  assert_true(out.content.contains("Sandbox policy blocked"))
-  assert_false(out.content.contains("mbtx sandbox:"))
 }
 
 ///|
@@ -995,11 +1402,13 @@ async test "snippet stdin is an empty file (EOF), not the engine's inherited fd 
   // from) the parent's fd 0 — which under serve/TUI is the control channel.
   let out = run(
     (
-      #|import { "moonbitlang/async", "moonbitlang/async/stdio" }
+      #|---
+      #|import { "moonbitlang/core/async", "moonbitlang/core/async/stdio" }
+      #|---
       #|
-      #|async fn main {
-      #|  let line = @stdio.stdin.read_until("\n")
-      #|  @stdio.stdout.write("got=\{line is Some(_)}\n")
+      #|fn main {
+      #|  let line = @stdio.stdin.text.read_until("\n")
+      #|  @stdio.stdout.text.write("got=\{line is Some(_)}\n")
       #|}
     ),
   )
@@ -1013,7 +1422,7 @@ async test "a non-zero exit shows the exit code in the content, not just the bri
   let out = run("fn main { println(\"before\"); panic() }")
   assert_true(out.is_error)
   assert_true(out.content.contains("before"))
-  assert_true(out.content.contains("exited"))
+  assert_true(out.content.contains("run failed (exit "))
 }
 
 ///|
@@ -1028,9 +1437,11 @@ async test "a runtime-less run uses its foreground timeout, not the handoff grac
       foreground_timeout_ms=300_000,
     )
     let source =
-      #|import { "moonbitlang/async" }
+      #|---
+      #|import { "moonbitlang/core/async" }
+      #|---
       #|
-      #|async fn main {
+      #|fn main {
       #|  @async.sleep(100)
       #|  println("finished inline")
       #|}
@@ -1048,6 +1459,7 @@ async fn run_escalating(
   source : String,
   answer : @agent_runtime.ApprovalOutcome,
   asked~ : Array[@agent_runtime.ApprovalAsk],
+  args? : Array[String],
 ) -> @agent_tool.ToolOutput {
   @vfs.with_tmpdir(prefix="mbtx-escalate-", ws => {
     let definition = @mbtx.definition(
@@ -1057,8 +1469,32 @@ async fn run_escalating(
         answer
       }),
     )
-    dispatch(definition, { "source": source, "escalated": true })
+    let input : Map[String, Json] = {
+      "source": Json(source),
+      "escalated": Json(true),
+    }
+    if args is Some(args) {
+      input["args"] = Json(args)
+    }
+    dispatch(definition, Json(input))
   })
+}
+
+///|
+/// The question carries what decides what runs besides the program: where it
+/// runs and with which arguments — the same source elsewhere is a different
+/// operation to approve.
+#cfg(not(platform="windows"))
+async test "an escalation asks with the program's working directory and arguments" {
+  let asked : Array[@agent_runtime.ApprovalAsk] = []
+  let out = run_escalating("fn main {  }", Rejected, asked~, args=["notes/"])
+  assert_true(out.is_error)
+  guard asked is [{ body: Some(body), .. }] else {
+    fail("expected one question with a body")
+  }
+  assert_true(body.has_prefix("// cwd: "))
+  assert_true(body.contains("// args: [\"notes/\"]\n"))
+  assert_true(body.has_suffix("fn main {  }"))
 }
 
 ///|
@@ -1095,12 +1531,14 @@ async test "an approved escalation runs outside the spawn allowlist" {
   let asked : Array[@agent_runtime.ApprovalAsk] = []
   let out = run_escalating(
     (
-      #|import { "bobzhang/myshell", "moonbitlang/async" }
+      #|---
+      #|import { "moonbitlang/core/async/shell", "moonbitlang/core/async" }
+      #|---
       #|
-      #|async fn main {
+      #|fn main {
       #|  let ran = try {
-      #|    let result = @myshell.Cmd("chmod", ["644", "/tmp"]).output()
-      #|    "ran exit=\{result.exit_code}"
+      #|    let result = @shell.Cmd("chmod", ["--help"]).output()
+      #|    "ran exit=\{result.exit_code()}"
       #|  } catch { _ => "refused" }
       #|  println("chmod: \{ran}")
       #|}
@@ -1124,9 +1562,11 @@ async test "a refused escalation does not run at all" {
   let asked : Array[@agent_runtime.ApprovalAsk] = []
   let out = run_escalating(
     (
-      #|import { "moonbitlang/async" }
+      #|---
+      #|import { "moonbitlang/core/async" }
+      #|---
       #|
-      #|async fn main {
+      #|fn main {
       #|  println("this must not run")
       #|}
     ),
@@ -1191,10 +1631,12 @@ async test "an ordinary call never asks for approval" {
 #cfg(not(platform="windows"))
 async test "a refusal names escalation when a channel is wired" {
   let source =
-    #|import { "bobzhang/myshell", "moonbitlang/async" }
+    #|---
+    #|import { "moonbitlang/core/async/shell", "moonbitlang/core/async" }
+    #|---
     #|
-    #|async fn main {
-    #|  @myshell.Cmd("chmod", ["644", "/tmp"]).output() |> ignore
+    #|fn main {
+    #|  @shell.Cmd("chmod", ["--help"]).output() |> ignore
     #|}
   let asking = @vfs.with_tmpdir(prefix="mbtx-hint-", ws => {
     let definition = @mbtx.definition(
@@ -1219,52 +1661,6 @@ async test "a refusal names escalation when a channel is wired" {
 }
 
 ///|
-/// The allowlist section of the description carries the same fork, because the
-/// case that motivated this never reached a refusal at all: asked to run `just
-/// check`, the model read the justfile and quietly ran the three `moon`
-/// commands it expands to, never mentioning that asking was possible.
-test "the description offers asking as an answer where it exists" {
-  let plain = @mbtx.definition(workspace_root=".").description
-  assert_true(plain.contains("say so rather than working around it"))
-  let asking = @mbtx.definition(
-      workspace_root=".",
-      approval=ApprovalChannel(_ => Rejected),
-    ).description
-  assert_true(asking.contains("two answers are legitimate"))
-  assert_true(asking.contains("retry that one snippet with escalated=true"))
-  // The stance survives the fork: reconstructing the command out of allowed
-  // parts without saying so is still the answer that is not.
-  assert_true(asking.contains("Reconstructing the refused command"))
-}
-
-///|
-/// Escalation only means something on the backend the policy binds. The
-/// compute-only targets never had `--wasm-policy` passed to them, so a grant
-/// there would change nothing about the run — and the prompt behind it costs a
-/// person's attention. Refused before anyone is asked.
-async test "escalation is refused on a target that carries no policy" {
-  let asked : Array[@agent_runtime.ApprovalAsk] = []
-  let out = @vfs.with_tmpdir(prefix="mbtx-target-", ws => {
-    let definition = @mbtx.definition(
-      workspace_root=ws,
-      approval=ApprovalChannel(ask => {
-        asked.push(ask)
-        AllowedOnce
-      }),
-    )
-    dispatch(definition, {
-      "source": "fn main { println(1) }",
-      "target": "js",
-      "escalated": true,
-    })
-  })
-  assert_true(out.is_error)
-  assert_true(out.content.contains("applies to the wasm target"))
-  // Nobody was interrupted for a grant that would have done nothing.
-  assert_eq(asked.length(), 0)
-}
-
-///|
 /// An approved escalation runs with no policy, so the marker the refusal scan
 /// keys on cannot mean what it means elsewhere: `@process.spawn(): Permission
 /// denied` is the guest's own `EPERM` text, which an unsandboxed child raises
@@ -1280,14 +1676,16 @@ async test "an escalated run is not read as a policy refusal" {
     // Spawning something that exists but cannot be executed raises exactly the
     // text the scan looks for — from the OS, not from any policy.
     let source =
-      #|import { "bobzhang/myshell", "moonbitlang/async", "moonbitlang/async/fs" }
+      #|---
+      #|import { "moonbitlang/core/async/shell", "moonbitlang/core/async", "moonbitlang/core/async/fs" }
+      #|---
       #|
-      #|async fn main {
+      #|fn main {
       #|  let dir = @fs.tmpdir(prefix="probe-")
       #|  let path = dir + "/not-executable"
-      #|  @fs.write_file(path, "not a program", create_mode=CreateOrTruncate)
+      #|  @fs.write_text(path, "not a program", create_mode=CreateOrTruncate)
       #|  let refused = try {
-      #|    @myshell.Cmd(path, []).output() |> ignore
+      #|    @shell.Cmd(path, []).output() |> ignore
       #|    "ran"
       #|  } catch { error => "\{error}" }
       #|  println("child: \{refused}")
@@ -1306,103 +1704,6 @@ async test "an escalated run is not read as a policy refusal" {
 }
 
 ///|
-/// Run `source` as a HOSTED snippet: one whose conversation has a durable
-/// session, so mbtx reserves child ordinals and a run directory and hands
-/// them to the guest as `WORKFLOW_HOST`. `store` stands in for the session
-/// store; ordinals come from a local counter, as the CLI's shared one would.
-async fn run_hosted(
-  workspace_root : String,
-  store : String,
-  source : String,
-) -> @agent_tool.ToolOutput {
-  let issued = Ref(0)
-  let subrun = @host.SubrunInjection(
-    exe="/unused/openseek",
-    session_root=store,
-    parent="run7",
-    workspace_root~,
-    reserve_ordinals=count => {
-      let base = issued.val + 1
-      issued.val += count
-      base
-    },
-  )
-  dispatch(@mbtx.definition(workspace_root~, subrun~), {
-    "source": source,
-    "subrun": true,
-  })
-}
-
-///|
-async test "a hosted snippet may write its own run directory" {
-  @vfs.with_tmpdir(prefix="mbtx-ws-", ws => {
-    @vfs.with_tmpdir(prefix="mbtx-store-", store => {
-      // The guest reads the handoff the policy set and appends to the two
-      // paths it names. Under mbtx's REAL policy the session store is not a
-      // write root, so this passes only because the run's own directory was
-      // created before the policy named it and granted as one — the case a
-      // hand-written policy in an earlier end-to-end check silently hid.
-      let out = run_hosted(
-        ws,
-        store,
-        (
-          #|import { "moonbitlang/async", "moonbitlang/async/fs", "moonbitlang/core/env", "moonbitlang/core/json" }
-          #|
-          #|async fn main {
-          #|  guard @env.get_env_var("WORKFLOW_HOST") is Some(raw) else { println("NO HANDOFF"); return }
-          #|  guard @json.parse(raw) is { "journal": String(journal), "events": String(events), .. } else { println("BAD HANDOFF"); return }
-          #|  @fs.write_file(journal, "{\"e\":1}\n", append=true, create_mode=OpenOrCreate)
-          #|  @fs.write_file(events, "{\"event\":\"agent_started\"}\n", append=true, create_mode=OpenOrCreate)
-          #|  println("wrote")
-          #|}
-        ),
-      )
-      if out.is_error {
-        fail("hosted snippet failed:\n\{out.content}")
-      }
-      assert_true(out.content.contains("wrote"))
-      let journal = @fs.read_file("\{store}/run7-wf-1/journal.jsonl").text()
-      assert_true(journal.contains("{\"e\":1}"))
-      let events = @fs.read_file("\{store}/run7-wf-1/events.jsonl").text()
-      assert_true(events.contains("agent_started"))
-    })
-  })
-}
-
-///|
-async test "a hosted snippet may NOT write the rest of the session store" {
-  @vfs.with_tmpdir(prefix="mbtx-ws-", ws => {
-    @vfs.with_tmpdir(prefix="mbtx-store-", store => {
-      // Only the run's directory was granted. Writing beside another session's
-      // transcript in the store root is refused by the policy — and mbtx
-      // reports a refusal as an error, with its own advice, which is the
-      // contract this test also pins: a snippet that overreaches is TOLD so.
-      let out = run_hosted(
-        ws,
-        store,
-        (
-          #|import { "moonbitlang/async", "moonbitlang/async/fs", "moonbitlang/core/env", "moonbitlang/core/json" }
-          #|
-          #|async fn main {
-          #|  guard @env.get_env_var("WORKFLOW_HOST") is Some(raw) else { println("NO HANDOFF"); return }
-          #|  guard @json.parse(raw) is { "journal": String(journal), .. } else { println("BAD HANDOFF"); return }
-          #|  let dir = journal.rev_find("/").map(i => journal[:i].to_string()).unwrap_or("?")
-          #|  let store = dir.rev_find("/").map(i => dir[:i].to_string()).unwrap_or("?")
-          #|  @fs.write_file("\{store}/other-session.jsonl", "x", create_mode=OpenOrCreate) catch { _ => { println("store refused"); return } }
-          #|  println("STORE WRITABLE")
-          #|}
-        ),
-      )
-      assert_true(out.is_error)
-      assert_true(out.content.contains("store refused"))
-      assert_true(out.content.contains("Sandbox policy blocked"))
-      assert_false(out.content.contains("STORE WRITABLE"))
-      assert_false(@fs.exists("\{store}/other-session.jsonl"))
-    })
-  })
-}
-
-///|
 async test "an unhosted snippet sees no handoff, even one its host inherited" {
   // The guest copies the host's environment, and this process may itself be
   // a child of a hosted snippet. The policy therefore always DECIDES
@@ -1411,7 +1712,9 @@ async test "an unhosted snippet sees no handoff, even one its host inherited" {
   // grandparent's handoff and mint child ids from a block that is not its own.
   let out = run(
     (
+      #|---
       #|import { "moonbitlang/core/env" }
+      #|---
       #|
       #|fn main {
       #|  match @env.get_env_var("WORKFLOW_HOST") {
@@ -1427,256 +1730,78 @@ async test "an unhosted snippet sees no handoff, even one its host inherited" {
 }
 
 ///|
-async test "asking to delegate on a session that cannot host is refused, and says why" {
-  // The capability is absent (no `subrun` injection); the model asks anyway.
-  // Running the snippet without the coordinates it expects would let its
-  // subagents vanish, so the answer is a refusal the model can act on.
-  let out = run_in(".", { "source": "fn main { println(1) }", "subrun": true })
-  assert_true(out.is_error)
-  assert_true(out.content.contains("no durable session"))
-  assert_true(out.content.contains("Retry without `subrun`"))
-}
-
-///|
-async test "a hosted session reserves nothing unless the snippet asks" {
-  @vfs.with_tmpdir(prefix="mbtx-ws-", ws => {
-    @vfs.with_tmpdir(prefix="mbtx-store-", store => {
-      // Same capability as `run_hosted`, but the snippet does not set the
-      // flag: no ordinals are reserved, no run directory is created, no
-      // handoff is written, and no engine enters the command vocabulary.
-      // Reserving children a script never starts would waste ids and announce
-      // a workflow that does not exist.
-      let issued = Ref(0)
-      let subrun = @host.SubrunInjection(
-        exe="/unused/openseek",
-        session_root=store,
-        parent="run7",
-        workspace_root=ws,
-        reserve_ordinals=count => {
-          let base = issued.val + 1
-          issued.val += count
-          base
-        },
-      )
-      let out = dispatch(@mbtx.definition(workspace_root=ws, subrun~), {
+async test "a sandboxed snippet gets the MCP host's handoff" {
+  @async.with_task_group(group => {
+    let host = @mcphost.Service::start(group, [])
+    @vfs.with_tmpdir(prefix="mbtx-ws-", ws => {
+      let definition = @mbtx.definition(workspace_root=ws, mcp_service=host)
+      let out = dispatch(definition, {
         "source": (
+          #|---
           #|import { "moonbitlang/core/env" }
+          #|---
           #|
           #|fn main {
-          #|  match @env.get_env_var("WORKFLOW_HOST") {
-          #|    Some(v) if !v.is_empty() => println("HANDOFF PRESENT")
-          #|    _ => println("no handoff")
-          #|  }
+          #|  println("mcp=\{@env.get_env_var("OPENSEEK_MCP").unwrap_or("none")}")
           #|}
         ),
       })
-      assert_false(out.is_error)
-      assert_true(out.content.contains("no handoff"))
-      assert_eq(issued.val, 0)
-      assert_false(@fs.exists("\{store}/run7-wf-1"))
-    })
-  })
-}
-
-///|
-/// An injection over a local counter that starts at `first`, so a test can
-/// pick the ordinal block — and therefore the run id, `wf-<first>` — its
-/// lines will carry. The protocol sink is shared by every test in the
-/// process, so a test that reads it must be able to tell its own run apart.
-fn hosted_injection(
-  store : String,
-  workspace_root : String,
-  first~ : Int,
-) -> (@host.SubrunInjection, Ref[Int]) {
-  let issued = Ref(first - 1)
-  let injection = @host.SubrunInjection(
-    exe="/unused/openseek",
-    session_root=store,
-    parent="run7",
-    workspace_root~,
-    reserve_ordinals=count => {
-      let base = issued.val + 1
-      issued.val += count
-      base
-    },
-  )
-  (injection, issued)
-}
-
-///|
-async fn run_hosted_with(
-  workspace_root : String,
-  store : String,
-  arguments : Json,
-  first? : Int = 1,
-) -> (@agent_tool.ToolOutput, Int) {
-  let (subrun, issued) = hosted_injection(store, workspace_root, first~)
-  let output = dispatch(@mbtx.definition(workspace_root~, subrun~), arguments)
-  (output, issued.val - (first - 1))
-}
-
-///|
-async test "delegation is refused off the wasm target, before anything is reserved" {
-  @vfs.with_tmpdir(prefix="mbtx-ws-", ws => {
-    @vfs.with_tmpdir(prefix="mbtx-store-", store => {
-      // The handoff lives in the wasm policy; a js run has none to carry it.
-      let (out, issued) = run_hosted_with(ws, store, {
-        "source": "fn main { println(1) }",
-        "target": "js",
-        "subrun": true,
-      })
-      assert_true(out.is_error)
-      assert_true(out.content.contains("applies to the wasm target"))
-      assert_eq(issued, 0)
-      // Escalation lifts the policy the handoff is delivered through.
-      let (out, issued) = run_hosted_with(ws, store, {
-        "source": "fn main { println(1) }",
-        "subrun": true,
-        "escalated": true,
-      })
-      assert_true(out.is_error)
-      assert_true(out.content.contains("exclude each other"))
-      assert_eq(issued, 0)
-      // Neither refusal created a run directory: the desktop must never be
-      // told about a workflow that was refused.
-      assert_false(@fs.exists("\{store}/run7-wf-1"))
-    })
-  })
-}
-
-///|
-async test "the run directory is created even when the store root is not there yet" {
-  @vfs.with_tmpdir(prefix="mbtx-ws-", ws => {
-    @vfs.with_tmpdir(prefix="mbtx-store-", store => {
-      // The store creates its directories lazily, so a reservation may be the
-      // first thing to touch the root. A policy naming a root that failed to
-      // appear is refused whole; the mkdir must not depend on the root.
-      let root = "\{store}/not-yet"
-      let (out, issued) = run_hosted_with(ws, root, {
-        "source": "fn main { println(\"hosted\") }",
-        "subrun": true,
-      })
       assert_false(out.is_error, msg=out.content)
-      assert_eq(issued, @host.block_size)
-      assert_true(@fs.exists("\{root}/run7-wf-1"))
+      assert_true(
+        out.content.contains("mcp=\{host.env()["OPENSEEK_MCP"]}"),
+        msg=out.content,
+      )
     })
   })
 }
 
 ///|
-/// The workflow bracket lines for run `id` that the in-process protocol sink
-/// is holding, in order. Everything else queued is discarded: other tests'
-/// hosted runs announce runs of their own into the same sink.
-fn workflow_lines(id : String) -> Array[Json] raise {
-  let lines = []
-  while @emit.poll_line() is Some(line) {
-    let entry = @json.parse(line)
-    if entry is { "event": String(event), "id": String(entry_id), .. } &&
-      event.has_prefix("workflow_") &&
-      entry_id == id {
-      lines.push(entry)
-    }
-  }
-  lines
+async test "CI monitor bundled entry forwards arguments before querying GitHub" {
+  let filename = @fs.realpath("share/workflow/ci-watch.mbtx")
+  @vfs.with_tmpdir(ws => {
+    let out = run_in(ws, {
+      "description": "Show CI monitor help",
+      "filename": filename,
+      "args": ["--help"],
+    })
+    assert_false(out.is_error, msg=out.content)
+    assert_true(
+      out.content.contains("Requires authenticated gh"),
+      msg=out.content,
+    )
+    let out = run_in(ws, {
+      "filename": filename,
+      "args": ["--timeout-seconds", "0"],
+      "description": "Reject invalid CI monitor timing",
+    })
+    assert_true(out.is_error, msg=out.content)
+    assert_true(out.content.contains("Expected seconds"), msg=out.content)
+  })
 }
 
 ///|
-/// One test, not four: the protocol sink is process-global and a drain takes
-/// every queued line, so two tests reading it concurrently would steal each
-/// other's brackets. The sink is opened and left open — closing it while
-/// another test's hosted run is announcing would drop that run's lines.
-async test "a hosted run is announced before it runs and closed on every exit" {
+async test "a described call is briefed with its description" {
   @vfs.with_tmpdir(prefix="mbtx-ws-", ws => {
-    @vfs.with_tmpdir(prefix="mbtx-store-", store => {
-      @emit.open()
-      ignore(workflow_lines(""))
-      // A run that completes: one open, one close, the coordinates a reader
-      // needs — where to tail, and which child ordinals are this run's.
-      let (out, _) = run_hosted_with(
-        ws,
-        store,
-        { "source": "fn main { println(\"hosted\") }", "subrun": true },
-        first=700,
-      )
-      assert_false(out.is_error, msg=out.content)
-      guard workflow_lines("wf-700")
-        is [
-          {
-            "event": String("workflow_started"),
-            "journal": String(journal),
-            "events": String(events),
-            "first_child": Number(700, ..),
-            "child_count": Number(32, ..),
-            ..
-          },
-          { "event": String("workflow_finished"), .. },
-        ] else {
-        fail("expected one open and one close for wf-700")
-      }
-      assert_eq(journal, "\{store}/run7-wf-700/journal.jsonl")
-      assert_eq(events, "\{store}/run7-wf-700/events.jsonl")
-      // A run that never starts — the build fails — still closes its bracket,
-      // or a reader would show a workflow running forever.
-      let (out, _) = run_hosted_with(
-        ws,
-        store,
-        { "source": "fn main { let _x : Int = \"nope\" }", "subrun": true },
-        first=800,
-      )
-      assert_true(out.is_error)
-      guard workflow_lines("wf-800")
-        is [
-          { "event": String("workflow_started"), .. },
-          { "event": String("workflow_finished"), .. },
-        ] else {
-        fail("a failed build must still close wf-800")
-      }
-      // A run adopted into the background returns from the call while the
-      // snippet is STILL RUNNING. Its bracket must stay open until the job
-      // ends, not close at adoption.
-      @async.with_task_group() <| group => {
-        let bg = @bgjobs.BgJobRuntime(AgentTaskScope(group))
-        let (subrun, _) = hosted_injection(store, ws, first=900)
-        let definition = @mbtx.definition(
-          workspace_root=ws,
-          bg_runtime=bg,
-          auto_background_after_ms=1,
-          subrun~,
-        )
-        let source =
-          #|import { "moonbitlang/async" }
-          #|
-          #|async fn main {
-          #|  @async.sleep(400)
-          #|  println("late")
-          #|}
-        let output = dispatch(definition, { "source": source, "subrun": true })
-        assert_false(output.is_error, msg=output.content)
-        assert_true(output.content.contains("moved to the background"))
-        guard workflow_lines("wf-900")
-          is [{ "event": String("workflow_started"), .. }] else {
-          fail("at adoption the run is announced and still open")
-        }
-        let mut closed = false
-        for _ in 0..<200 {
-          if workflow_lines("wf-900")
-            is [{ "event": String("workflow_finished"), .. }] {
-            closed = true
-            break
-          }
-          @async.sleep(50)
-        }
-        assert_true(closed, msg="the job's terminal must close wf-900")
-      }
-      // A run that does not delegate announces nothing.
-      let (out, _) = run_hosted_with(
-        ws,
-        store,
-        { "source": "fn main { println(1) }" },
-        first=950,
-      )
-      assert_false(out.is_error)
-      assert_eq(workflow_lines("wf-950").length(), 0)
+    // A successful run has no brief of its own; the description stands in,
+    // so a transcript line says what the call was for.
+    let ok = run_in(ws, {
+      "source": "fn main { println(1) }",
+      "description": "Print one",
     })
+    assert_false(ok.is_error)
+    assert_true(ok.brief is Some("Print one"))
+    // A failure keeps its phase marker, which viewers classify by.
+    let failed = run_in(ws, {
+      "source": "fn main { let _x : Int = \"nope\" }",
+      "description": "Break the build",
+    })
+    assert_true(failed.is_error)
+    assert_true(failed.brief is Some("mbtx build"))
+    // A description that is not one short line is not a brief.
+    let long = run_in(ws, {
+      "source": "fn main { println(1) }",
+      "description": "Print one\nthen explain why",
+    })
+    assert_true(long.brief is None)
   })
 }

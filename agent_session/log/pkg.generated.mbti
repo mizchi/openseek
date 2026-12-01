@@ -1,13 +1,14 @@
 // Generated using `moon info`, DON'T EDIT IT
-package "bobzhang/openseek/agent_session/log"
+package "moonbitlang/openseek/agent_session/log"
 
 import {
-  "bobzhang/openseek/agent_session",
   "moonbitlang/core/debug",
+  "moonbitlang/core/json",
+  "moonbitlang/openseek/agent_session",
 }
 
 // Values
-pub fn classify_header(Json) -> HeaderParse
+pub fn classify_header(@json.Json) -> HeaderParse
 
 pub fn parse_events(String) -> ParsedLog
 
@@ -16,41 +17,34 @@ pub fn session_from_parse(ParsedLog, id~ : String, system_prompt~ : String) -> @
 // Errors
 
 // Types and methods
+#derive(@debug.Debug)
 pub enum HeaderParse {
   Header(SessionFileHeader)
-  UnsupportedVersion(Int)
+  UnsupportedVersion(Int32)
   NotHeader
-} derive(@debug.Debug)
-pub fn HeaderParse::to_repr(Self) -> @debug.Repr
+}
 
+#derive(Eq, @debug.Debug)
 pub struct LineError {
-  line_number : Int
+  line_number : Int32
   content : String
   message : String
-} derive(Eq, @debug.Debug)
-pub fn LineError::equal(Self, Self) -> Bool
-pub fn LineError::not_equal(Self, Self) -> Bool
-pub fn LineError::to_repr(Self) -> @debug.Repr
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct ParsedLog {
   header : SessionFileHeader?
   events : Array[@agent_session.SessionEvent]
   errors : Array[LineError]
   partial_tail : Bool
-} derive(Eq, @debug.Debug)
-pub fn ParsedLog::equal(Self, Self) -> Bool
-pub fn ParsedLog::not_equal(Self, Self) -> Bool
-pub fn ParsedLog::to_repr(Self) -> @debug.Repr
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) struct SessionFileHeader {
   id : String
   system_prompt : String
-} derive(Eq, @debug.Debug)
-pub fn SessionFileHeader::equal(Self, Self) -> Bool
-pub fn SessionFileHeader::not_equal(Self, Self) -> Bool
-pub fn SessionFileHeader::to_json(Self) -> Json
-pub fn SessionFileHeader::to_repr(Self) -> @debug.Repr
-pub impl ToJson for SessionFileHeader
+}
+pub impl @json.ToJson for SessionFileHeader
 
 // Type aliases
 

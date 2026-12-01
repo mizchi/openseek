@@ -6,18 +6,20 @@
 ///|
 /// A rectangle in CSS pixels — the browser pane's placement, which at 100%
 /// zoom equals the window-logical bounds a native view takes.
+#derive(Eq)
 pub(all) struct Rect {
-  x : Int
-  y : Int
-  width : Int
-  height : Int
-} derive(Eq)
+  x : Int32
+  y : Int32
+  width : Int32
+  height : Int32
+}
 
 ///|
 /// One browser page's state. `url` is `None` until the first navigation —
 /// a blank tab has no native view yet (the host creates it on the first
 /// `browser.open`), so nothing covers the pane while the address bar waits
 /// for input.
+#derive(Eq)
 pub(all) struct PageState {
   // The last URL this page was sent to (optimistic) or reported at (from a
   // `Navigated` event). `None` = blank tab, no native view exists.
@@ -31,26 +33,33 @@ pub(all) struct PageState {
   loading : Bool
   // The last load failure's description, cleared by the next navigation.
   failure : String?
-} derive(Eq)
+  cloud_preview : Bool
+}
 
 ///|
 /// The browser subsystem's state: every live page keyed by its dock tab id.
 /// Ids are page-global (never per conversation) so parked strips can keep
 /// referring to their pages, and only ever grow.
+#derive(Eq)
 pub(all) struct State {
-  pages : Map[Int, PageState]
-  next_id : Int
-} derive(Eq)
+  pages : Map[Int32, PageState]
+  next_id : Int32
+  files : Map[Int32, FileObservation]
+}
 
 ///|
 pub fn State::empty() -> State {
-  { pages: Map([]), next_id: 1, }
+  { pages: Map([]), next_id: 1, files: Map([]), }
 }
 
 ///|
 /// Allocate a page. A blank tab starts without a URL; a routed link opens
 /// with one (the caller also asks the host to create the native view then).
-pub fn open_page(state : State, url? : String) -> (State, Int) {
+pub fn open_page(
+  state : State,
+  url? : String,
+  cloud_preview~ : Bool = false,
+) -> (State, Int32) {
   let id = state.next_id
   let pages = state.pages.copy()
   pages[id] = {
@@ -59,19 +68,22 @@ pub fn open_page(state : State, url? : String) -> (State, Int) {
     title: "",
     loading: url is Some(_),
     failure: None,
+    cloud_preview,
   }
-  ({ pages, next_id: id + 1, }, id)
+  ({ ..state, pages, next_id: id + 1, }, id)
 }
 
 ///|
-pub fn close_page(state : State, id : Int) -> State {
+pub fn close_page(state : State, id : Int32) -> State {
   let pages = state.pages.copy()
   pages.remove(id)
-  { ..state, pages, }
+  let files = state.files.copy()
+  files.remove(id)
+  { ..state, pages, files, }
 }
 
 ///|
-pub fn page(state : State, id : Int) -> PageState? {
+pub fn page(state : State, id : Int32) -> PageState? {
   state.pages.get(id)
 }
 
@@ -96,23 +108,28 @@ fn PageState::commit_url(self : PageState, url : String) -> PageState {
 ///|
 /// Commit a navigation optimistically. The caller sends the matching
 /// `browser.open`/`browser.navigate` to the host.
-pub fn navigate(state : State, id : Int, url : String) -> State {
+pub fn navigate(state : State, id : Int32, url : String) -> State {
   guard state.pages.get(id) is Some(previous) else { return state }
-  let pages = state.pages.copy()
-  pages[id] = { ..previous.commit_url(url), loading: true, }
-  { ..state, pages, }
+  state.with_page(id, { ..previous.commit_url(url), loading: true, })
 }
 
 ///|
 /// The tab chip's label: the page title once one arrived, else the URL's
 /// host, else a blank-tab placeholder.
-pub fn page_label(page : PageState) -> String {
+pub fn page_label(page : PageState, locale~ : @i18n.Locale = English) -> String {
   if !page.title.is_empty() {
     return page.title
   }
   match page.url {
     Some(url) => host_of(url).unwrap_or(url)
-    None => "New Tab"
+    None =>
+      match locale {
+        SimplifiedChinese => "新标签页"
+        TraditionalChinese => "新標籤頁"
+        Japanese => "新しいタブ"
+        English => "New Tab"
+        Spanish => "Nueva pestaña"
+      }
   }
 }
 

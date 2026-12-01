@@ -15,7 +15,7 @@ priv struct MarkerDecorations {
   model : @model.TextModel
   mut entries : Array[(Marker, String)]
   mut disposed : Bool
-  mut generation : Int
+  mut generation : Int32
 }
 
 ///|
@@ -80,8 +80,8 @@ fn MarkerDecorations::update(
   let matched_entries = Array::make(self.entries.length(), false)
   let added : Array[Marker] = []
   for marker in markers {
-    let matched_index = for index in 0..<self.entries.length() {
-      if !matched_entries[index] && self.entries[index].0 == marker {
+    let matched_index = for index, entry in self.entries {
+      if !matched_entries[index] && entry.0 == marker {
         break index
       }
     } nobreak {
@@ -115,8 +115,8 @@ fn MarkerDecorations::update(
     return false
   }
   self.entries = retained
-  for index in 0..<ids.length() {
-    self.entries.push((added[index], ids[index]))
+  for index, id in ids {
+    self.entries.push((added[index], id))
   }
   true
 }
@@ -128,8 +128,7 @@ fn MarkerDecorations::get_markers(
   self : MarkerDecorations,
 ) -> Array[(@base_common.Range, Marker)] {
   let res : Array[(@base_common.Range, Marker)] = []
-  for entry in self.entries {
-    let (marker, id) = entry
+  for (marker, id) in self.entries {
     if self.model.get_decoration_range(id) is Some(range) {
       res.push((range, marker))
     }

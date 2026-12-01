@@ -6,10 +6,10 @@ async test "native host reads root-relative text files" {
   @async.with_task_group() <| group => {
     let root = @fs.tmpdir(prefix="openseek-native-host-read")
     group.add_defer() <| () => {
-      @async.protect_from_cancel(() => @fs.rmdir(root, recursive=true))
+      @async.protect_from_cancel(() => @fs.remove(root, recursive=true))
     }
     @fs.mkdir("\{root}/src", recursive=true)
-    @fs.write_file(
+    @fs.write_text(
       "\{root}/src/main.mbt",
       "pub fn main {}\n",
       create_mode=CreateOrTruncate,
@@ -40,21 +40,21 @@ async test "native host resolves one directory level with minted uris" {
   @async.with_task_group() <| group => {
     let root = @fs.tmpdir(prefix="openseek-native-host-resolve")
     group.add_defer() <| () => {
-      @async.protect_from_cancel(() => @fs.rmdir(root, recursive=true))
+      @async.protect_from_cancel(() => @fs.remove(root, recursive=true))
     }
     @fs.mkdir("\{root}/src/lib", recursive=true)
     @fs.mkdir("\{root}/_build", recursive=true)
-    @fs.write_file(
+    @fs.write_text(
       "\{root}/moon.mod",
       "name = \"fixture\"\n",
       create_mode=CreateOrTruncate,
     )
-    @fs.write_file(
+    @fs.write_text(
       "\{root}/src/main.mbt",
       "pub fn main {}\n",
       create_mode=CreateOrTruncate,
     )
-    @fs.write_file(
+    @fs.write_text(
       "\{root}/src/lib/util.mbt",
       "pub fn util {}\n",
       create_mode=CreateOrTruncate,
@@ -123,9 +123,9 @@ async test "native host polling watch emits changed and deleted" {
   @async.with_task_group() <| group => {
     let root = @fs.tmpdir(prefix="openseek-native-host-watch")
     group.add_defer() <| () => {
-      @async.protect_from_cancel(() => @fs.rmdir(root, recursive=true))
+      @async.protect_from_cancel(() => @fs.remove(root, recursive=true))
     }
-    @fs.write_file(
+    @fs.write_text(
       "\{root}/watched.mbt",
       "pub fn watched { 1 }\n",
       create_mode=CreateOrTruncate,
@@ -142,11 +142,14 @@ async test "native host polling watch emits changed and deleted" {
       task => group.spawn_bg(task, no_wait=true, allow_failure=true),
     )
     @async.sleep(30)
-    @fs.write_file(
-      "\{root}/watched.mbt",
+    // Publish one change atomically: an in-place truncate followed by a write
+    // can legitimately produce two Changed events before the later deletion.
+    @fs.write_text(
+      "\{root}/replacement.mbt",
       "pub fn watched { 2 }\n",
       create_mode=CreateOrTruncate,
     )
+    @fs.rename("\{root}/replacement.mbt", "\{root}/watched.mbt")
     wait_for_events(events, 1)
     @fs.remove("\{root}/watched.mbt")
     wait_for_events(events, 2)
@@ -159,7 +162,7 @@ async test "native host polling watch emits changed and deleted" {
 ///|
 async fn wait_for_events(
   events : Array[@workspace.FileChangeType],
-  count : Int,
+  count : Int32,
 ) -> Unit {
   let mut remaining = 50
   while events.length() < count && remaining > 0 {
@@ -214,7 +217,7 @@ test "parses ordered moon definition results and rejects unsafe entries" {
   let raw =
     #|[
     #|  {"path":"/workspace/demo/src/first.mbt","range":"2:3-2:9"},
-    #|  {"path":"src/second.mbt","range":"8:1-9:4"},
+    #|  {"path":"src/second.mbt","range":"8:1-9:4","is_test":true},
     #|  {"path":"/workspace/other/outside.mbt","range":"1:1-1:2"},
     #|  {"path":"/workspace/demo/../outside.mbt","range":"1:1-1:2"},
     #|  {"path":"/workspace/demo/src/zero.mbt","range":"0:1-1:2"},
@@ -234,6 +237,7 @@ test "parses ordered moon definition results and rejects unsafe entries" {
     "readonly-remote://workspace/src/second.mbt",
   )
   assert_true(locations[1].range == Range(8, 1, 9, 4))
+  assert_eq(locations[1].is_test, Some(true))
   assert_eq(
     @host.parse_moon_definition_output(
       "/workspace/demo", "{\"path\":\"src/main.mbt\",\"range\":\"1:1-1:2\"}",

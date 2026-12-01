@@ -1,17 +1,4 @@
 ///|
-/// How a mid-turn steer reaches the model.
-///
-/// The wire spells these `"prompt"` and `"command"`. `Notice` is deliberately
-/// absent: the engine synthesizes notices for itself (a background job
-/// finishing), and reports them back as `steer_applied` with `kind: "notice"`,
-/// but no controller may send one — `decode` has always rejected an unknown
-/// kind, and a notice is not a thing a client has to say.
-pub(all) enum SteerKind {
-  Prompt
-  Command
-} derive(Eq, Debug)
-
-///|
 /// One command a controller writes to `openseek serve`'s stdin.
 ///
 /// The other half of the serve protocol: `Event` is what the engine reports,
@@ -20,22 +7,28 @@ pub(all) enum SteerKind {
 /// decoder and two encoders that had already drifted apart:
 ///
 /// - the TUI sent `steer` with a `kind`; the desktop sent it without one, and
-///   worked only because `parse` falls back to `Prompt`. Neither end wrote that
+///   worked only because `parse` read that as user text. Neither end wrote that
 ///   rule down.
 /// - the desktop had no `goal` at all, so the same protocol meant different
 ///   things to its two clients, and nothing said whether that was a decision.
 ///
 /// One type, one encoder, one decoder — the same shape the event direction now
 /// has.
+#derive(Eq, Debug)
 pub(all) enum Command {
   /// `submission_id` is the submitting controller's tag for this prompt. The
   /// engine records it on the turn's durable `User` item, so a delivery can
   /// later be reconciled by exact id rather than by matching text. Controllers
   /// that do not reconcile deliveries (the TUI) send none.
-  Prompt(text~ : String, submission_id~ : String?)
-  Steer(kind~ : SteerKind, text~ : String)
+  Prompt(content~ : Content, submission_id~ : String?)
+  /// User text for the turn in progress, folded in at its next step boundary.
+  /// The tag follows steering through the runtime queue, durable User item,
+  /// and applied/dropped receipt. Untagged controllers send none.
+  Steer(content~ : Content, submission_id~ : String?)
   Compact
   Cancel
+  JobsSnapshot(request_id~ : String)
+  JobStop(request_id~ : String, generation~ : String, job_id~ : String)
   /// `auto` arms autonomous continuation toward the goal. No in-repo client
   /// sends it — the TUI's `/goal` always sets a manual goal — but `serve` is a
   /// protocol, not a private channel, and an external controller drives this.
@@ -52,29 +45,32 @@ pub(all) enum Command {
   /// commands like this one") would have to say what the grant's equivalence
   /// class is, which nothing on either end of this wire can currently define.
   ApprovalDecision(id~ : String, allow~ : Bool)
-} derive(Eq, Debug)
+}
 
 ///|
 /// The command as the line a controller writes.
 pub fn Command::to_json(self : Command) -> Json {
   match self {
-    // Like `auto` below, the tag is written only when present: omission is
-    // what an untagged prompt has always looked like on this wire, so the
-    // common line stays byte for byte what every controller has written.
-    Prompt(text~, submission_id~) =>
+    Prompt(content~, submission_id~) =>
       if submission_id is Some(id) {
-        { "command": "prompt", "text": text, "submission_id": id }
+        { "command": "prompt", "content": content, "submission_id": id }
       } else {
-        { "command": "prompt", "text": text }
+        { "command": "prompt", "content": content }
       }
-    Steer(kind~, text~) =>
+    Steer(content~, submission_id~) =>
+      if submission_id is Some(id) {
+        { "command": "steer", "content": content, "submission_id": id }
+      } else {
+        { "command": "steer", "content": content }
+      }
+    JobsSnapshot(request_id~) =>
+      { "command": "jobs_snapshot", "request_id": request_id }
+    JobStop(request_id~, generation~, job_id~) =>
       {
-        "command": "steer",
-        "kind": match kind {
-          Prompt => "prompt"
-          Command => "command"
-        },
-        "text": text,
+        "command": "job_stop",
+        "request_id": request_id,
+        "generation": generation,
+        "job_id": job_id,
       }
     Compact => { "command": "compact" }
     Cancel => { "command": "cancel" }
@@ -117,37 +113,51 @@ pub fn Command::to_json(self : Command) -> Json {
 /// one field each, verified against `git log -S` for the field versus its
 /// command's introducing commit:
 ///
-/// 1. **Added after its command existed.** `steer`'s `kind` arrived in
-///    9b2f6c43; `steer` itself in 17562cc1. An engine from between them is sent
-///    a `kind` it ignores, and a controller older than the field sends none —
-///    so absent means `Prompt`, which is what every controller meant before
-///    there was a choice. The desktop was still sending exactly that.
-///    `prompt`'s `submission_id` is the same case: it arrived long after
-///    `prompt` itself, an engine older than the field ignores the key, and a
-///    controller that does not tag its submissions sends none — absent means
-///    untagged, which is what every prompt was before there was a tag.
+/// 1. **Added after its command existed.** `prompt`'s `submission_id` arrived
+///    long after `prompt` itself: an engine older than the field ignores the
+///    key, and a controller that does not tag its submissions sends none — so
+///    absent means untagged, which is what every prompt was before there was a
+///    tag. `steer`'s `kind` was the same case while it had two values (it
+///    arrived in 9b2f6c43, `steer` itself in 17562cc1); with one left, absent
+///    and `"prompt"` both read as the only steer there is.
 /// 2. **Optional since the command shipped.** `goal`'s `auto` arrived *with*
 ///    `goal` (c8cc6ad7), so case (1) does not cover it — but the engine has
 ///    read `auto` as absent-means-false from the first line it ever decoded.
 ///    It is a flag with a default, not a value that can go missing.
 ///
 /// The distinction matters because only (1) is about talking to an old
-/// binary. A field that is merely unread — `text` on a command nobody
-/// inspects — is still required: its absence means the line is not what it
-/// claims.
+/// binary. Message commands require `content`; the legacy `text` field is
+/// accepted at the decoding boundary for existing controllers.
 pub fn Command::parse(line : Json) -> Result[Command, String] {
   match line {
-    { "command": "prompt", "text": String(text), .. } =>
-      match line {
-        { "submission_id": String(id), .. } =>
-          Ok(Prompt(text~, submission_id=Some(id)))
-        { "submission_id": _, .. } =>
-          Err("expected a string \"submission_id\" field")
-        // An untagged prompt: see the absence rule above.
-        _ => Ok(Prompt(text~, submission_id=None))
+    { "command": "prompt", .. } => {
+      let content = match parse_command_content(line) {
+        Ok(content) => content
+        Err(error) => return Err(error)
       }
+      let submission_id = match line {
+        { "submission_id": String(id), .. } => Some(id)
+        { "submission_id": _, .. } =>
+          return Err("expected a string \"submission_id\" field")
+        _ => None
+      }
+      Ok(Prompt(content~, submission_id~))
+    }
     { "command": "steer", .. } => parse_steer(line)
-    { "command": "prompt", .. } => Err("expected a string \"text\" field")
+    { "command": "jobs_snapshot", "request_id": String(request_id), .. } if !request_id.is_empty() =>
+      Ok(JobsSnapshot(request_id~))
+    {
+      "command": "job_stop",
+      "request_id": String(request_id),
+      "generation": String(generation),
+      "job_id": String(job_id),
+      ..
+    } if !request_id.is_empty() &&
+      valid_job_component(generation) &&
+      valid_job_component(job_id) =>
+      Ok(JobStop(request_id~, generation~, job_id~))
+    { "command": "jobs_snapshot" | "job_stop", .. } =>
+      Err("invalid background job command")
     { "command": "compact", .. } => Ok(Compact)
     { "command": "cancel", .. } => Ok(Cancel)
     // A blank goal decodes: `{"action":"set","text":"  "}` is a well-formed
@@ -156,8 +166,18 @@ pub fn Command::parse(line : Json) -> Result[Command, String] {
     // can hold, `to_json` can write, and `parse` then rejects — a round-trip
     // the type advertises and would not have. `serve` rejects it, in the same
     // words, where the policy lives.
+    // The armed line is its own static arm: absent and non-true `auto` both
+    // mean false (its default since goal shipped — see the absence rule above),
+    // so the two shapes are described rather than tested for twice.
+    {
+      "command": "goal",
+      "action": "set",
+      "text": String(text),
+      "auto": true,
+      ..
+    } => Ok(GoalSet(text~, auto=true))
     { "command": "goal", "action": "set", "text": String(text), .. } =>
-      Ok(GoalSet(text~, auto=line is { "auto": True, .. }))
+      Ok(GoalSet(text~, auto=false))
     { "command": "goal", "action": "clear", .. } => Ok(GoalClear)
     { "command": "goal", .. } =>
       Err(
@@ -167,9 +187,9 @@ pub fn Command::parse(line : Json) -> Result[Command, String] {
     // with no `id` answers no particular question, and one with no `allow` is
     // a decision that did not decide — silently reading either as absent would
     // settle a permission prompt on a guess.
-    { "command": "approval", "id": String(id), "allow": True, .. } =>
+    { "command": "approval", "id": String(id), "allow": true, .. } =>
       Ok(ApprovalDecision(id~, allow=true))
-    { "command": "approval", "id": String(id), "allow": False, .. } =>
+    { "command": "approval", "id": String(id), "allow": false, .. } =>
       Ok(ApprovalDecision(id~, allow=false))
     { "command": "approval", "id": String(_), .. } =>
       Err("expected a boolean \"allow\" field")
@@ -181,19 +201,60 @@ pub fn Command::parse(line : Json) -> Result[Command, String] {
 
 ///|
 fn parse_steer(line : Json) -> Result[Command, String] {
-  // `text` is required whatever the kind says, so it is checked once here
-  // rather than restated in three arms, where the precedence between "no text"
-  // and "bad kind" was emergent from their order.
-  guard line is { "text": String(text), .. } else {
-    return Err("expected a string \"text\" field")
+  let submission_id = match line {
+    { "submission_id": String(id), .. } => Some(id)
+    { "submission_id": _, .. } =>
+      return Err("expected a string \"submission_id\" field")
+    _ => None
   }
+  let content = match parse_command_content(line) {
+    Ok(content) => content
+    Err(error) => return Err(error)
+  }
+  // `kind` once chose between user text and `"command"`, a `!` shell result
+  // the engine stored without answering. That second kind is gone — a shell
+  // result is an ordinary message its client formats — so the field has one
+  // value left and `to_json` no longer writes it. It is still read: a
+  // controller that sends the retired kind must be told, not have its shell
+  // output steered as if the user had typed it.
   match line {
-    { "kind": String("prompt"), .. } => Ok(Steer(kind=Prompt, text~))
-    { "kind": String("command"), .. } => Ok(Steer(kind=Command, text~))
+    { "kind": "prompt", .. } => Ok(Steer(content~, submission_id~))
     { "kind": String(other), .. } => Err("unknown steer kind: \{other}")
     { "kind": _, .. } => Err("expected a string \"kind\" field")
-    // A steer with no kind at all is a prompt steer: see the rule above.
-    _ => Ok(Steer(kind=Prompt, text~))
+    _ => Ok(Steer(content~, submission_id~))
+  }
+}
+
+///|
+/// Current commands carry content directly. Legacy text and image URL fields
+/// are accepted only at this boundary; a malformed content field never falls
+/// back to the old representation.
+fn parse_command_content(line : Json) -> Result[Content, String] {
+  match line {
+    { "content": value, .. } => {
+      let content : Content = @json.from_json(value) catch {
+        error => return Err("invalid content: \{error}")
+      }
+      Ok(content)
+    }
+    { "text": String(text), .. } => {
+      let urls : Array[String] = match line {
+        { "images": value, .. } =>
+          @json.from_json(value) catch {
+            _ => return Err("expected an array of image URLs")
+          }
+        _ => []
+      }
+      let parts : Array[ContentPart] = [Text(text)]
+      for url in urls {
+        let image = Image::from_data_url(url) catch {
+          error => return Err("\{error}")
+        }
+        parts.push(Image(image))
+      }
+      Ok(Content(parts))
+    }
+    _ => Err("expected a string \"text\" field")
   }
 }
 
@@ -202,9 +263,3 @@ pub extend Command with Debug::{to_repr}
 
 ///|
 pub extend Command with Eq::{equal, not_equal}
-
-///|
-pub extend SteerKind with Debug::{to_repr}
-
-///|
-pub extend SteerKind with Eq::{equal, not_equal}

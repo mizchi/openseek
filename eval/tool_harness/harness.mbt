@@ -1,9 +1,8 @@
 ///|
 async fn run_harness_with_runtime(
   runtime : @agent_runtime.AgentRuntime,
-  scope : @agent_runtime.AgentTaskScope[@report.Report],
 ) -> @report.Report {
-  let tools = tool_definitions(runtime, scope) catch {
+  let tools = tool_definitions(runtime) catch {
     error =>
       return build_report([
         row(
@@ -20,7 +19,7 @@ async fn run_harness_with_runtime(
     run_write_case(2, tools),
     run_edit_case(3, tools),
     run_multi_edit_case(4, tools),
-    run_shell_case(5, tools),
+    run_mbtx_case(5, tools),
     run_plan_case(6, tools),
     run_finish_case(7, tools),
   ]
@@ -30,19 +29,12 @@ async fn run_harness_with_runtime(
 ///|
 fn tool_definitions(
   runtime : @agent_runtime.AgentRuntime,
-  scope : @agent_runtime.AgentTaskScope[@report.Report],
 ) -> @agent_tool.Tools raise {
-  // No harness tool needs the runtime or task scope now that the moon_check
-  // watcher is gone; the parameters stay so the registry shape still mirrors
-  // the agent's build_tools.
-  ignore(runtime)
-  ignore(scope)
   Tools([
-    @read.definition(),
     @write.definition(),
     @edit.definition(),
     @multi_edit.definition(),
-    @shell.definition(),
+    @mbtx.definition(workspace_root=runtime.workspace_root()),
     @plan.definition(),
     @finish.definition(),
   ])
@@ -50,7 +42,7 @@ fn tool_definitions(
 
 ///|
 async fn run_read_case(
-  index : Int,
+  index : Int32,
   tools : @agent_tool.Tools,
 ) -> @report.ReportRow {
   let root = @fs.tmpdir(prefix="openseek-tool-read-")
@@ -61,19 +53,24 @@ async fn run_read_case(
       #|
     ),
   }).write_to(root)
-  let action = dispatch(tools, "read", {
-    "path": "\{root}/src/read.txt",
-    "start_line": 1,
-    "max_lines": 1,
+  let action = dispatch(tools, "mbtx", {
+    "filename": @fs.realpath("share/workflow/read.mbtx"),
+    "args": ["\{root}/src/read.txt:1:1"],
   })
   let reason = expect_respond(action, contains=["hello read"], error=false)
-  @fs.rmdir(root, recursive=true)
-  row(index~, name="read", mode="filesystem", action="range read", reason~)
+  @fs.remove(root, recursive=true)
+  row(
+    index~,
+    name="mbtx",
+    mode="filesystem",
+    action="read workflow range",
+    reason~,
+  )
 }
 
 ///|
 async fn run_write_case(
-  index : Int,
+  index : Int32,
   tools : @agent_tool.Tools,
 ) -> @report.ReportRow {
   let root = @fs.tmpdir(prefix="openseek-tool-write-")
@@ -89,7 +86,7 @@ async fn run_write_case(
   if reason == "" {
     reason = @vfs.FileSystem({ "created.txt": content }).mismatch_on_disk(root)
   }
-  @fs.rmdir(root, recursive=true)
+  @fs.remove(root, recursive=true)
   row(
     index~,
     name="write",
@@ -101,7 +98,7 @@ async fn run_write_case(
 
 ///|
 async fn run_edit_case(
-  index : Int,
+  index : Int32,
   tools : @agent_tool.Tools,
 ) -> @report.ReportRow {
   let root = @fs.tmpdir(prefix="openseek-tool-edit-")
@@ -134,7 +131,7 @@ async fn run_edit_case(
       ),
     }).mismatch_on_disk(root)
   }
-  @fs.rmdir(root, recursive=true)
+  @fs.remove(root, recursive=true)
   row(
     index~,
     name="edit",
@@ -146,7 +143,7 @@ async fn run_edit_case(
 
 ///|
 async fn run_multi_edit_case(
-  index : Int,
+  index : Int32,
   tools : @agent_tool.Tools,
 ) -> @report.ReportRow {
   let root = @fs.tmpdir(prefix="openseek-tool-multi-edit-")
@@ -190,7 +187,7 @@ async fn run_multi_edit_case(
       ),
     }).mismatch_on_disk(root)
   }
-  @fs.rmdir(root, recursive=true)
+  @fs.remove(root, recursive=true)
   row(
     index~,
     name="multi_edit",
@@ -201,31 +198,30 @@ async fn run_multi_edit_case(
 }
 
 ///|
-async fn run_shell_case(
-  index : Int,
+async fn run_mbtx_case(
+  index : Int32,
   tools : @agent_tool.Tools,
 ) -> @report.ReportRow {
-  let action = dispatch(tools, "shell", {
-    "cmd": "printf tool-harness-shell",
-    "max_output_chars": 2000,
+  let action = dispatch(tools, "mbtx", {
+    "source": "fn main { println(\"tool-harness-mbtx\") }",
   })
   let reason = expect_respond(
     action,
-    contains=["exit=0", "tool-harness-shell"],
+    contains=["tool-harness-mbtx"],
     error=false,
   )
   row(
     index~,
-    name="shell",
+    name="mbtx",
     mode="process",
-    action="run harmless command",
+    action="compile and run a MoonBit snippet",
     reason~,
   )
 }
 
 ///|
 async fn run_plan_case(
-  index : Int,
+  index : Int32,
   tools : @agent_tool.Tools,
 ) -> @report.ReportRow {
   let action = dispatch(tools, "plan", {
@@ -257,7 +253,7 @@ async fn run_plan_case(
 
 ///|
 async fn run_finish_case(
-  index : Int,
+  index : Int32,
   tools : @agent_tool.Tools,
 ) -> @report.ReportRow {
   let action = dispatch(tools, "finish", { "answer": "tool harness complete" })
@@ -311,12 +307,8 @@ fn expect_respond(
 ///|
 fn expect_finish(action : @agent_tool.ToolAction, expected : String) -> String {
   match action {
-    Control(Finish(answer)) =>
-      if answer == expected {
-        ""
-      } else {
-        "finish answer mismatch: \{short_text(answer)}"
-      }
+    Control(Finish(answer)) if answer == expected => ""
+    Control(Finish(answer)) => "finish answer mismatch: \{short_text(answer)}"
     Control(WaitJobs(_)) => "expected Finish, got WaitJobs"
     Control(Abort(reason)) =>
       "expected Finish, got Abort: \{short_text(reason)}"
@@ -341,7 +333,7 @@ fn build_report(rows : Array[@report.ReportRow]) -> @report.Report {
 
 ///|
 fn row(
-  index~ : Int,
+  index~ : Int32,
   name~ : String,
   mode~ : String,
   action~ : String,
@@ -365,7 +357,7 @@ fn short_text(text : String) -> String {
   if squashed.length() <= 160 {
     squashed
   } else {
-    "\{squashed.clamped_view(end=160)}..."
+    "\{squashed[:160]}..."
   }
 }
 

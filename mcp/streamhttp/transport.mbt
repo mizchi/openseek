@@ -11,13 +11,16 @@
 // error reply whenever its POST errors, so callers never wait out an outer
 // timeout on a dead exchange.
 //
-// Scope: the POST flow of the Streamable HTTP spec, including session ids
+// Modern requests carry their own version and mirrored headers, with no MCP
+// session. Cancelling one closes only its own POST. Legacy requests retain
+// the POST flow of the Streamable HTTP spec, including session ids
 // (`Mcp-Session-Id`) and the negotiated `MCP-Protocol-Version` header. The
 // optional standing GET stream (server-initiated messages between requests) and
 // SSE resumability are not implemented: openseek only issues requests and reads
 // their (possibly streamed) replies. A server that expires the session answers
-// 404; that fails the in-flight call with a clear error (reinitialization is
-// not attempted — reconnect by restarting the engine).
+// 404; that fails the in-flight call with a clear error and ends the
+// connection, since reinitialization is not attempted — reconnect by
+// restarting the engine.
 
 ///|
 /// Cap on concurrently running POST exchanges. A legitimate agent workload
@@ -25,18 +28,18 @@
 /// (each answered by a POST) or stalling response streams cannot grow tasks and
 /// connections without bound. At the cap, a client request fails fast with a
 /// synthesized error and a server-bound reply/notification is dropped.
-const MaxInFlightExchanges : Int = 32
+const MaxInFlightExchanges : Int32 = 32
 
 ///|
 /// Deadline for one whole POST exchange, with margin over the bridge's 120s
 /// per-call timeout: when a caller has long since timed out, the exchange must
 /// not keep holding a socket and a cap slot on an endpoint that never closes
 /// its response.
-const ExchangeTimeoutMs : Int = 150000
+const ExchangeTimeoutMs : Int32 = 150000
 
 ///|
 /// Deadline for the best-effort session DELETE sent at close.
-const SessionDeleteTimeoutMs : Int = 5000
+const SessionDeleteTimeoutMs : Int32 = 5000
 
 ///|
 /// A `@jsonrpc.Transport` speaking MCP Streamable HTTP against `url`.
@@ -50,8 +53,8 @@ priv struct HttpTransport {
   // In-flight POST tasks by ticket, so `close` can cancel a connecting or
   // streaming exchange instead of leaving its socket alive on the agent scope.
   // Each task removes itself on exit, keeping the map bounded.
-  pending_posts : Map[Int, @async.Task[Unit]]
-  mut next_post : Int
+  pending_posts : Map[Int32, @async.Task[Unit]]
+  mut next_post : Int32
   // Messages parsed out of POST responses, awaiting the reader.
   inbound : @async.Queue[Json]
   // Fed exactly once, when the `notifications/initialized` POST completes.
@@ -68,6 +71,10 @@ priv struct HttpTransport {
   // The negotiated protocol version, sent as `MCP-Protocol-Version` on every
   // request after initialization.
   mut protocol_version : String?
+  // Set only by an HTTP discovery response that identifies a legacy peer.
+  mut legacy_probe : Bool
+  modern_requests : Map[String, Int32]
+  tool_schemas : Map[String, Json]
   mut closed : Bool
 }
 
@@ -92,6 +99,9 @@ fn HttpTransport::HttpTransport(
     session_id: None,
     initialize_id: None,
     protocol_version: None,
+    legacy_probe: false,
+    modern_requests: Map([]),
+    tool_schemas: Map([]),
     closed: false,
   }
 }
@@ -100,23 +110,44 @@ fn HttpTransport::HttpTransport(
 /// The headers for one POST: the MCP-required set, the session/version state,
 /// and the user's extras. `Accept-Encoding: identity` keeps an intermediary from
 /// re-buffering the event stream (same pitfall the DeepSeek client pins).
-fn HttpTransport::request_headers(self : HttpTransport) -> @http.Headers {
+fn HttpTransport::request_headers(
+  self : HttpTransport,
+  message : Json,
+) -> @http.Headers raise {
   let headers : @http.Headers = {
     "Content-Type": "application/json",
     "Accept": "application/json, text/event-stream",
     "Accept-Encoding": "identity",
   }
-  if self.session_id is Some(session_id) {
+  if @wire.request_version(message) is Some(version) {
+    headers["MCP-Protocol-Version"] = version
+    if message is { "method": String(method_), .. } {
+      headers["Mcp-Method"] = method_
+    }
+    if message
+      is {
+        "method": "tools/call",
+        "params": { "name": String(name), "arguments": arguments, .. },
+        ..
+      } {
+      headers["Mcp-Name"] = @wire.encode_header(name)
+      if self.tool_schemas.get(name) is Some(schema) {
+        for key, value in @wire.parameter_headers(schema, arguments) {
+          headers[CaseInsensitiveString(key)] = value
+        }
+      }
+    }
+  } else if self.session_id is Some(session_id) {
     headers["Mcp-Session-Id"] = session_id
   }
-  if self.protocol_version is Some(version) {
+  if @wire.request_version(message) is None &&
+    self.protocol_version is Some(version) {
     headers["MCP-Protocol-Version"] = version
   }
-  for key, value in self.extra_headers {
-    if !reserved_header(key) {
-      headers[key] = value
-    }
-  }
+  self.add_extra_headers(
+    headers,
+    modern=@wire.request_version(message) is Some(_),
+  )
   headers
 }
 
@@ -125,8 +156,13 @@ fn HttpTransport::request_headers(self : HttpTransport) -> @http.Headers {
 /// replace: the protocol-managed set plus the message-framing headers the HTTP
 /// layer computes. Case-insensitive (differently cased user keys would
 /// otherwise emit conflicting duplicates on the wire).
-fn reserved_header(name : String) -> Bool {
-  name.to_lower()
+fn reserved_header(name : String, modern : Bool) -> Bool {
+  let lower = name.to_lower()
+  (
+    modern &&
+    (lower.has_prefix("mcp-param-") || lower is ("mcp-method" | "mcp-name"))
+  ) ||
+  lower
   is ("content-type"
   | "accept"
   | "accept-encoding"
@@ -135,6 +171,22 @@ fn reserved_header(name : String) -> Bool {
   | "content-length"
   | "transfer-encoding"
   | "host")
+}
+
+///|
+/// Merge the configured extras into `headers`, skipping every transport-owned
+/// name (see `reserved_header`). The POST and the teardown DELETE must apply
+/// exactly this policy, so both call it.
+fn HttpTransport::add_extra_headers(
+  self : HttpTransport,
+  headers : @http.Headers,
+  modern~ : Bool = false,
+) -> Unit {
+  for key, value in self.extra_headers {
+    if !reserved_header(key, modern) {
+      headers[key] = value
+    }
+  }
 }
 
 ///|
@@ -147,17 +199,20 @@ fn feed_gate(completion : @async.Queue[Unit]?) -> Unit {
 }
 
 ///|
-/// Case-insensitive response-header lookup (header names are case-insensitive
-/// on the wire and servers vary).
-fn header_value(headers : @http.Headers, name : String) -> String? {
-  // `Headers` keys are case-insensitive, so a direct lookup covers the
-  // differently-cased wire spellings this scan used to handle manually.
-  headers.get(name)
-}
-
-///|
 impl @jsonrpc.Transport for HttpTransport with fn send(self, message) {
   guard !self.closed else { fail("transport closed") }
+  if message
+    is {
+      "method": "notifications/cancelled",
+      "params": { "requestId": id, .. },
+      ..
+    } {
+    if self.modern_requests.get(id.stringify()) is Some(ticket) &&
+      self.pending_posts.get(ticket) is Some(task) {
+      task.cancel()
+    }
+    return
+  }
   // The id this POST must answer (None for a notification or a reply): if the
   // exchange fails before delivering that reply, a synthesized error fails the
   // pending request fast instead of leaving it to an outer timeout.
@@ -198,20 +253,22 @@ impl @jsonrpc.Transport for HttpTransport with fn send(self, message) {
   // Whether the exchange task already ran to completion: TaskGroup::spawn's
   // start timing is undefined, so registration below must not resurrect a
   // ticket whose task finished before `spawn` returned.
-  let done : Ref[Bool] = { val: false, }
+  let mut done : Bool = false
   let task = (self.spawn)(() => {
     // All defers sit at the task-body scope (a defer inside an `if` block
     // would fire at that block's end — i.e. immediately), so they run when the
     // task exits: feeding the gate however this exchange ends means a failed
     // lifecycle notification cannot wedge every later request.
     defer {
-      done.val = true
+      done = true
     }
     defer self.pending_posts.remove(ticket)
+    defer (if request_id is Some(id) {
+      self.modern_requests.remove(id.stringify())
+    })
     defer feed_gate(completion)
     if gate is Some(gate) {
       gate.get() catch {
-        error if @async.is_being_cancelled() => raise error
         // Gate closed with the transport: proceed to fail normally below.
         _ => ()
       }
@@ -222,15 +279,17 @@ impl @jsonrpc.Transport for HttpTransport with fn send(self, message) {
   // Register only if the task has not already finished (spawn's start timing is
   // undefined): inserting a completed task would strand its ticket and consume
   // the exchange cap forever.
-  if !done.val {
+  if !done {
     self.pending_posts[ticket] = task
+    if @wire.request_version(message) is Some(_) && request_id is Some(id) {
+      self.modern_requests[id.stringify()] = ticket
+    }
   }
 }
 
 ///|
 impl @jsonrpc.Transport for HttpTransport with fn recv(self) {
   Some(self.inbound.get()) catch {
-    error if @async.is_being_cancelled() => raise error
     _ => None
   }
 }
@@ -261,11 +320,7 @@ impl @jsonrpc.Transport for HttpTransport with fn close(self) {
     if self.protocol_version is Some(version) {
       headers["MCP-Protocol-Version"] = version
     }
-    for key, value in self.extra_headers {
-      if !reserved_header(key) {
-        headers[key] = value
-      }
-    }
+    self.add_extra_headers(headers)
     (self.spawn)(() => {
       @async.with_timeout_opt(SessionDeleteTimeoutMs, () => {
         delete_session(url, headers)
@@ -282,33 +337,26 @@ impl @jsonrpc.Transport for HttpTransport with fn close(self) {
 /// client-initiated termination — is swallowed.
 async fn delete_session(url : String, headers : @http.Headers) -> Unit {
   // Split the MCP URL into origin (scheme + host[:port]) and path.
-  guard url.find("://") is Some(scheme_end) else { return }
-  let host_start = scheme_end + 3
-  let (origin, path) = match url[host_start:].find("/") {
-    Some(slash) => {
-      let cut = host_start + slash
-      (url[:cut].to_owned(), url[cut:].to_owned())
-    }
+  guard url.split_once("://") is Some((scheme, rest)) else { return }
+  let (origin, path) = match rest.split_once("/") {
+    Some((host, path)) => ("\{scheme}://\{host}", "/\{path}")
     None => (url, "/")
   }
-  let client = @http.Client(origin) catch {
-    error if @async.is_being_cancelled() => raise error
-    _ => return
-  }
+  let client = @http.ClientConnection(origin) catch { _ => return }
   defer client.close()
   client.request(Delete, path, extra_headers=headers) catch {
-    error if @async.is_being_cancelled() => raise error
     _ => return
   }
-  let _ = client.end_request() catch {
-    error if @async.is_being_cancelled() => raise error
-    _ => return
-  }
+  let _ = client.end_request() catch { _ => return }
   client.skip_response_body() catch {
-    error if @async.is_being_cancelled() => raise error
     _ => ()
   }
 }
+
+///|
+/// The server no longer knows this connection's legacy session: it answered
+/// HTTP 404 to a request carrying the session id.
+priv suberror SessionExpired
 
 ///|
 /// One POST exchange: send `message`, parse the response (single JSON body or
@@ -322,6 +370,12 @@ async fn HttpTransport::run_post(
 ) -> Unit {
   let mut answered = false
   let deliver = (inbound : Json) => {
+    if @wire.request_version(message) is Some(_) &&
+      inbound is ({ "id": id, "result": _, .. } | { "id": id, "error": _, .. }) &&
+      request_id != Some(id) {
+      // A modern HTTP response stream belongs only to its originating request.
+      return
+    }
     // Only a reply (result/error) counts as the answer — a server-initiated
     // request whose id happens to collide (both sides number from 1) must not
     // suppress the fail-fast synthesized error.
@@ -330,12 +384,54 @@ async fn HttpTransport::run_post(
       id == expected {
       answered = true
     }
+    if @wire.request_version(message) is Some(_) &&
+      inbound is { "method": _, "id": _, .. } {
+      // Stateless MCP forbids independent server requests on either transport.
+      return
+    }
+    let inbound = if @wire.request_version(message) is Some(_) &&
+      message is { "method": "tools/list", .. } &&
+      inbound is Object(envelope) &&
+      envelope.get("result") is Some(Object(result)) &&
+      result.get("tools") is Some(Array(entries)) {
+      let tools = entries.filter(entry => {
+        guard entry is { "name": String(name), "inputSchema": schema, .. } else {
+          return true
+        }
+        if !@wire.valid_header_schema(schema) {
+          return false
+        }
+        self.tool_schemas[name] = schema
+        true
+      })
+      let result = result.copy()
+      result["tools"] = Json(tools)
+      let envelope = envelope.copy()
+      envelope["result"] = Json(result)
+      Json(envelope)
+    } else {
+      inbound
+    }
     self.deliver(inbound)
   }
   let bounded = @async.with_timeout_opt(ExchangeTimeoutMs, () => {
     self.exchange(message, deliver, answered=() => answered)
   }) catch {
-    error if @async.is_being_cancelled() => raise error
+    // Every later request would be refused the same way, and nothing here
+    // reinitializes, so the connection is over: answer the request, then end
+    // the inbound stream so the client closes and its owner sees the loss.
+    // The session is already gone on the server, so closing deletes nothing.
+    SessionExpired => {
+      if request_id is Some(id) && !answered {
+        answered = true
+        self.deliver_error(
+          id, "MCP session expired (HTTP 404); reconnect to reinitialize",
+        )
+      }
+      self.session_id = None
+      self.inbound.close()
+      return
+    }
     error => {
       // Fail the pending request fast (the exchange is dead); a notification
       // has nothing to answer.
@@ -375,34 +471,63 @@ async fn HttpTransport::exchange(
   deliver : (Json) -> Unit,
   answered~ : () -> Bool,
 ) -> Unit {
-  let client = @http.post_stream(self.url, headers=self.request_headers())
+  let client = @http.post_stream(
+    self.url,
+    headers=self.request_headers(message),
+  )
   defer client.close()
-  client.write(message.stringify())
+  client.text.write(message.stringify())
   let response = client.end_request()
   // The spec assigns the session id on the initialize response only; capturing
   // it elsewhere would let a later (or misbehaving) response rebind the session.
   if message is { "method": "initialize", .. } &&
-    header_value(response.headers, "Mcp-Session-Id") is Some(session_id) {
+    response.headers.get("Mcp-Session-Id") is Some(session_id) {
     self.session_id = Some(session_id)
   }
-  // < 300: @http follows no redirects, so a 3xx answer is also a dead exchange —
-  // name its status rather than reporting a generic unanswered response.
-  guard response.code < 300 else {
-    // 404 with a session marks an expired session per the spec; name it.
-    if response.code == 404 && self.session_id is Some(_) {
-      fail("MCP session expired (HTTP 404); reconnect to reinitialize")
+  if response.code >= 300 {
+    if @wire.request_version(message) is None {
+      if response.code == 404 && self.session_id is Some(_) {
+        raise SessionExpired
+      }
+      fail("MCP endpoint answered HTTP \{response.code}")
+    }
+    let body = client.text.read_all()
+    let parsed = @json.parse(body) catch { _ => Json::null() }
+    let modern_error = parsed
+      is { "error": { "code": Number(code, ..), .. }, .. } &&
+      (
+        @wire.modern_error(code.to_int()) ||
+        (response.code == 404 && code == -32601)
+      )
+    if message is { "method": "server/discover", .. } &&
+      response.code is (400 | 404 | 405) &&
+      !modern_error {
+      self.legacy_probe = true
+    }
+    if parsed is { "error": _, "id": _, .. } {
+      deliver(parsed)
+      return
     }
     fail("MCP endpoint answered HTTP \{response.code}")
   }
   // Media types are case-insensitive on the wire.
-  let content_type = header_value(response.headers, "Content-Type")
+  let content_type = response.headers
+    .get("Content-Type")
     .unwrap_or("")
     .to_lower()
+  let deliver_success = (parsed : Json) => {
+    if message is { "method": "server/discover", .. } &&
+      parsed is { "error": { "code": Number(code, ..), .. }, .. } &&
+      !@wire.modern_error(code.to_int()) {
+      self.legacy_probe = true
+    }
+    deliver(parsed)
+  }
   if content_type.contains("text/event-stream") {
-    read_sse_stream(client, deliver, answered~)
+    read_sse_stream(client, deliver_success, answered~)
   } else if content_type.contains("application/json") {
-    let text = client.read_all().text()
-    deliver(@json.parse(text))
+    let text = client.text.read_all()
+    deliver_success(@json.parse(text))
   } else {
     // 202 Accepted (a notification/response was consumed) or an empty body.
     client.skip_response_body()
@@ -415,7 +540,7 @@ async fn HttpTransport::exchange(
 /// `event:`/`id:`/comment lines are ignored. Raises on a read failure (which
 /// fails the owning request) rather than masking it as a clean end of stream.
 async fn read_sse_stream(
-  client : @http.Client,
+  client : @http.ClientConnection,
   deliver : (Json) -> Unit,
   answered~ : () -> Bool,
 ) -> Unit {
@@ -443,8 +568,8 @@ async fn read_sse_stream(
       }
       continue
     }
-    if line.has_prefix("data:") {
-      let payload = line[5:].trim(chars=" ").to_owned()
+    if line.strip_prefix("data:") is Some(content) {
+      let payload = content.trim(chars=" ").to_owned()
       if has_data {
         data.write_string("\n")
       }
@@ -461,28 +586,30 @@ async fn read_sse_stream(
 }
 
 ///|
-/// Incremental SSE line reader over `read_some`, recognizing all three
+/// Incremental SSE line reader over `read`, recognizing all three
 /// terminators the SSE grammar allows — LF, CRLF, and lone CR — without
 /// waiting for an LF (a `read_until("\n")` on a held-open CR-only stream
 /// would stall until EOF). The buffer grows with unterminated input, matching
 /// `read_until`; the exchange deadline bounds a hostile stream.
 priv struct SseLineReader {
-  client : @http.Client
+  client : @http.ClientConnection
   buf : Array[Byte]
-  mut start : Int
+  mut start : Int32
   // Bytes in [start, scan) are known terminator-free, so a line spanning many
   // network chunks is scanned once, not re-scanned per chunk.
-  mut scan : Int
+  mut scan : Int32
   mut eof : Bool
 }
 
 ///|
 /// Compaction threshold: once this many consumed bytes accumulate, shift the
 /// live tail down so a long-lived stream retains only the current line.
-const SseCompactAt : Int = 4096
+const SseCompactAt : Int32 = 4096
 
 ///|
-fn SseLineReader::SseLineReader(client : @http.Client) -> SseLineReader {
+fn SseLineReader::SseLineReader(
+  client : @http.ClientConnection,
+) -> SseLineReader {
   { client, buf: [], start: 0, scan: 0, eof: false, }
 }
 
@@ -532,7 +659,7 @@ async fn SseLineReader::next_line(self : SseLineReader) -> String? {
       }
       return None
     }
-    match self.client.read_some() {
+    match self.client.read() {
       None => self.eof = true
       Some(chunk) => self.buf.push_iter(chunk.iter())
     }
@@ -545,8 +672,8 @@ async fn SseLineReader::next_line(self : SseLineReader) -> String? {
 /// decoding is strict (malformed UTF-8 raises, failing the exchange).
 fn SseLineReader::take(
   self : SseLineReader,
-  until : Int,
-  consumed : Int,
+  until : Int32,
+  consumed : Int32,
 ) -> String raise {
   let bytes = Bytes::makei(until - self.start, i => self.buf[self.start + i])
   self.start = consumed

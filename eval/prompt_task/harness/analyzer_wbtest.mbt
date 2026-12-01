@@ -11,13 +11,13 @@ fn session_events(session : @agent_session.Session) -> String {
 ///|
 fn sample_events() -> String {
   let session = @agent_session.Session(SessionId("trial-01"), system_prompt="")
-    .append(User(UserMessage("build a toml cli")))
+    .append(User(UserMessage(Content([Text("build a toml cli")]))))
     .append(
       Assistant(
         AssistantMessage("I will run moon check", tool_calls=[
           ToolCall(
             id="call_1",
-            name="moon_cmd",
+            name="mbtx",
             arguments="{\"command\":\"moon check\"}",
           ),
         ]),
@@ -25,11 +25,9 @@ fn sample_events() -> String {
     )
     .append(
       Tool(
-        ToolResult(
-          tool_call_id="call_1",
-          tool_name="moon_cmd",
-          content="moon check passed",
-        ),
+        ToolResult(tool_call_id="call_1", tool_name="mbtx", content=[
+          Text("moon check passed"),
+        ]),
       ),
     )
     .append(Assistant(AssistantMessage("done")))
@@ -40,7 +38,13 @@ fn sample_events() -> String {
 ///|
 fn assistant_events(session_id : String, content : String) -> String {
   let session = @agent_session.Session(SessionId(session_id), system_prompt="")
-    .append(User(UserMessage("run moon check and moon test before finishing")))
+    .append(
+      User(
+        UserMessage(
+          Content([Text("run moon check and moon test before finishing")]),
+        ),
+      ),
+    )
     .append(Assistant(AssistantMessage(content)))
     .append(Terminal(Finished("done")))
   session_events(session)
@@ -90,7 +94,6 @@ test "session summary counts typed events" {
   assert_eq(result.steps, 2)
   assert_eq(result.tool_results, 1)
   assert_eq(result.tool_errors, 0)
-  assert_eq(result.shell_uses, 0)
   assert_eq(result.runtime_notices, 0)
   assert_eq(result.moon_check_uses, 3)
 }
@@ -103,6 +106,14 @@ test "eval session produces standalone result" {
   assert_eq(result.steps, 2)
   assert_false(result.validation.ran)
   assert_true(result.markdown().contains("Prompt Task Eval Result"))
+  // Every column named in the header must be one a row actually produces.
+  assert_true(
+    result
+    .markdown()
+    .contains(
+      "| # | Case | Result | Steps | Tool Results | Tool Errors | Finished | Validation | Exit Code | Reason | Warnings |",
+    ),
+  )
   assert_true(result.html().contains("<html"))
 }
 
@@ -115,7 +126,11 @@ test "behavior counters ignore user task prompt" {
     .append(
       User(
         UserMessage(
-          "run moon check and moon test with @string.from_str and @argparse.command try?",
+          Content([
+            Text(
+              "run moon check and moon test with @string.from_str and @argparse.command try?",
+            ),
+          ]),
         ),
       ),
     )
@@ -127,25 +142,6 @@ test "behavior counters ignore user task prompt" {
   assert_eq(result.from_str_mentions, 0)
   assert_eq(result.old_argparse_mentions, 0)
   assert_eq(result.try_mentions, 0)
-}
-
-///|
-test "line counter documents all-match behavior" {
-  let text =
-    #|assistant: moon run -e fn main {}
-    #|assistant: moon run -c fn main {}
-    #|assistant: moon test
-    #|user: mention moon run only
-  debug_inspect(
-    [
-      @metrics.count_lines_containing_all(text, ["assistant:"]),
-      @metrics.count_lines_containing_all(text, ["moon run", " -e"]),
-      @metrics.count_lines_containing_all(text, ["moon run", " -c"]),
-      @metrics.count_lines_containing_all(text, ["assistant:", "missing"]),
-      @metrics.count_lines_containing_all("a\nb\n", []),
-    ],
-    content="[3, 1, 1, 0, 3]",
-  )
 }
 
 ///|
@@ -199,12 +195,12 @@ async test "analyze run writes reports to caller output directory" {
       stale_dir + "/workspaces/01/.openseek/sessions/trial-01",
       recursive=true,
     )
-    @fs.write_file(
+    @fs.write_text(
       actual_events_path,
       assistant_events("trial-01", "I used @string.parse_int"),
       create_mode=CreateOrTruncate,
     )
-    @fs.write_file(
+    @fs.write_text(
       stale_events_path,
       assistant_events("trial-01", "I only used moon test"),
       create_mode=CreateOrTruncate,
@@ -239,7 +235,7 @@ async test "analyze run writes reports to caller output directory" {
           },
         ] : Json),
     }
-    @fs.write_file(
+    @fs.write_text(
       manifest_path(out_dir),
       manifest_json.stringify(),
       create_mode=CreateOrTruncate,
@@ -295,8 +291,6 @@ test "markdown report includes prompt label and parser metrics" {
         steps: 1,
         tool_results: 1,
         tool_errors: 0,
-        shell_uses: 0,
-        shell_failures: 0,
         runtime_notices: 0,
         finished: true,
         finish_message: "done",
@@ -336,6 +330,11 @@ test "markdown report includes prompt label and parser metrics" {
     ],
   }
   let text = report.markdown()
+  assert_true(
+    text.contains(
+      "| # | Case | Result | Steps | Tool Results | Tool Errors | Finished | Validation | Exit Code | Reason | Warnings |",
+    ),
+  )
   assert_true(text.contains("flash"))
   assert_true(text.contains("Parse Errors"))
   assert_true(text.contains("## Trial Details"))

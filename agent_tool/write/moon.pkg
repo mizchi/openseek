@@ -1,17 +1,28 @@
 import {
-  "bobzhang/openseek/agent_tool",
-  "bobzhang/openseek/agent_tool/internal/auto_check",
-  "bobzhang/openseek/agent_tool/internal/error" @tool_error,
-  "bobzhang/openseek/agent_tool/write_scope",
-  "bobzhang/openseek/agent_tool/internal/manifest_error",
-  "bobzhang/openseek/agent_tool/write/internal/decode",
-  "bobzhang/openseek/internal/workspace_path",
-  "bobzhang/openseek/testkit/filesystem" @vfs,
-  "moonbitlang/async",
-  "moonbitlang/async/fs",
-  "moonbitlang/core/json",
+  "moonbitlang/openseek/agent_runtime",
+  "moonbitlang/openseek/agent_tool/internal/permission",
+  "moonbitlang/openseek/agent_tool",
+  "moonbitlang/openseek/agent_tool/internal/auto_check",
+  "moonbitlang/openseek/agent_tool/internal/error" @tool_error,
+  "moonbitlang/openseek/agent_tool/write_scope",
+  "moonbitlang/openseek/agent_tool/internal/manifest_error",
+  "moonbitlang/openseek/agent_tool/write/internal/decode",
+  "moonbitlang/openseek/internal/workspace_path",
+  "moonbitlang/core/async/fs",
 }
+
+import {
+  "moonbitlang/openseek/testkit/filesystem" @vfs,
+  "moonbitlang/core/async",
+} for "test"
 
 warnings = "+unnecessary_annotation"
 
 supported_targets = "+wasm+native"
+
+options(
+  "allow-experimental-packages": [
+    "moonbitlang/core/async",
+    "moonbitlang/core/async/fs",
+  ],
+)

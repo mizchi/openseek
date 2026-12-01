@@ -21,21 +21,19 @@ fn agent_status_message(label : String, reason : String) -> String? {
 ///|
 fn terminal_model_message(terminal : TurnTerminal) -> String? {
   match terminal {
-    Finished(answer) =>
-      // A context-yield terminal is synthetic run status, not something the
-      // assistant said: replaying it would make the model read its own
-      // ceiling notice as a prior answer — and, worse, as the "reply" to a
-      // steer preserved past the checkpoint, so the steer looks handled.
-      // The resumed turn starts from the checkpoint summary and any
-      // preserved user input alone. (Raw-log consumers still see the
-      // terminal; only the model-facing projection skips it.)
-      if answer.is_blank() || answer.has_prefix(ContextYieldAnswerPrefix) {
-        None
-      } else {
-        Some(answer)
-      }
+    Finished(answer) => if answer.is_blank() { None } else { Some(answer) }
+    // A context-yield terminal is synthetic run status, not something the
+    // assistant said: replaying it would make the model read its own
+    // ceiling notice as a prior answer — and, worse, as the "reply" to a
+    // steer preserved past the checkpoint, so the steer looks handled.
+    // The resumed turn starts from the checkpoint summary and any
+    // preserved user input alone. (Raw-log consumers still see the
+    // terminal; only the model-facing projection skips it.)
+    ContextYield(_) => None
     Aborted(reason) => agent_status_message("[agent aborted]", reason)
     Interrupted(reason) => agent_status_message("[agent interrupted]", reason)
+    MaxStepsExhausted =>
+      agent_status_message("[agent failed]", MaxStepsExhaustedMessage)
     Failed(reason) => agent_status_message("[agent failed]", reason)
   }
 }
@@ -46,23 +44,31 @@ fn append_item_message(
   messages : Array[@deepseek.ChatMessage],
 ) -> Unit {
   match item {
-    User(message) => messages.push(ChatMessage(User, content=message.content()))
+    User(message) =>
+      messages.push(
+        ChatMessage(User, content=to_deepseek_parts(message.content())),
+      )
     Runtime(notice) =>
-      messages.push(ChatMessage(User, content=notice.content()))
+      messages.push(ChatMessage(User, content=[Text(notice.content())]))
     Summary(summary) =>
-      messages.push(ChatMessage(User, content=summary_model_content(summary)))
+      messages.push(
+        ChatMessage(User, content=[Text(summary_model_content(summary))]),
+      )
     Assistant(message) =>
       messages.push(
         ChatMessage(
           Assistant,
-          content=message.content(),
+          content=[Text(message.content())],
           tool_calls=message.tool_calls(),
           reasoning_content?=message.reasoning_content(),
         ),
       )
     Tool(result) =>
       messages.push(
-        ChatMessage(Tool(result.tool_call_id()), content=result.content()),
+        ChatMessage(
+          Tool(result.tool_call_id()),
+          content=to_deepseek_parts(result.content()),
+        ),
       )
     Terminal(terminal) =>
       if terminal_model_message(terminal) is Some(content) {
@@ -71,8 +77,9 @@ fn append_item_message(
         // same answer a second time.
         if !(messages.last() is Some(last) &&
           last.role is Assistant &&
-          last.content == content) {
-          messages.push(ChatMessage(Assistant, content~))
+          last.content.is_text_only() &&
+          last.content.text() == content) {
+          messages.push(ChatMessage(Assistant, content=[Text(content)]))
         }
       }
   }
@@ -85,17 +92,18 @@ fn flush_pending_tool_calls(
 ) -> Unit {
   for call in pending {
     messages.push(
-      ChatMessage(
-        Tool(call.id),
-        content="error: previous agent process exited before recording a result for tool \{call.name}",
-      ),
+      ChatMessage(Tool(call.id), content=[
+        Text(
+          "error: previous agent process exited before recording a result for tool \{call.name}",
+        ),
+      ]),
     )
   }
   pending.clear()
 }
 
 ///|
-fn summary_covers_event(summary_event : SessionEvent, sequence : Int) -> Bool {
+fn summary_covers_event(summary_event : SessionEvent, sequence : Int32) -> Bool {
   guard summary_event.item() is Summary(summary) else { return false }
   summary_event.sequence() > sequence &&
   summary.from_sequence() <= sequence &&
@@ -113,7 +121,7 @@ fn is_covered_by_later_summary(
 }
 
 ///|
-/// Project the durable session log into DeepSeek chat messages.
+/// Project the durable session log into DeepSeek messages with inline image data URLs.
 ///
 /// The first returned message is always the session's system prompt. Remaining
 /// messages are derived from events in log order after applying repair and
@@ -127,17 +135,17 @@ fn is_covered_by_later_summary(
 /// - pending tool calls are closed with synthetic tool-error messages before a
 ///   non-tool event or at the end of projection;
 /// - `Terminal(Finished(text))` becomes a final assistant message when `text`
-///   is non-blank, is not a context-yield status (see
-///   `ContextYieldAnswerPrefix`), and the preceding Assistant did not already
-///   preserve the same final answer;
-/// - `Terminal(Aborted|Interrupted|Failed)` becomes an assistant status
-///   message, preserving any non-blank reason.
+///   is non-blank and the preceding Assistant did not already preserve the
+///   same final answer;
+/// - `Terminal(ContextYield(_))` is skipped: it is run status, not an answer;
+/// - `Terminal(Aborted|Interrupted|MaxStepsExhausted|Failed)` becomes an
+///   assistant status message, preserving any non-blank reason.
 ///
 /// This method is a read-only projection. It never mutates the session and never
 /// removes durable events.
 pub fn Session::chat_messages(self : Session) -> Array[@deepseek.ChatMessage] {
   let messages : Array[@deepseek.ChatMessage] = [
-    ChatMessage(System, content=self.system_prompt()),
+    ChatMessage(System, content=[Text(self.system_prompt())]),
   ]
   let pending_tool_calls : Array[@deepseek.ToolCall] = []
   let events = self.events()

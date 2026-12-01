@@ -1,10 +1,17 @@
 ///|
+#derive(Debug, Eq)
 pub(all) struct Account {
   login : String
   avatar : String
-  busy : Bool
-  notice : String?
-} derive(Debug, Eq)
+}
+
+///|
+#derive(Debug, Eq)
+pub(all) enum AccountAction {
+  SignIn(disabled~ : Bool)
+  CancelSignIn(disabled~ : Bool)
+  OpenSettings
+}
 
 ///|
 /// The id of the grab strip the sidebar renders on its right edge. The
@@ -13,234 +20,549 @@ pub(all) struct Account {
 pub const ResizeHandleId : String = "sidebar-resize-handle"
 
 ///|
+/// Chats are Cloud conversations; Work conversations belong to registered projects.
+#derive(Debug, Eq)
+pub(all) enum Mode {
+  ChatMode
+  WorkMode
+}
+
+///|
+/// Host body-search state attached to the active sidebar list.
+#derive(Debug, Eq)
+pub(all) struct SearchState {
+  searching_bodies : Bool
+  body_matches : Set[@conversation.Id]
+  excerpts : Map[@conversation.Id, @conversation.SearchExcerpt]
+  errors : Array[String]
+  has_more : Bool
+  coverage_note : String?
+}
+
+///|
+pub fn SearchState::empty() -> SearchState {
+  {
+    searching_bodies: false,
+    body_matches: Set([]),
+    excerpts: Map([]),
+    errors: [],
+    has_more: false,
+    coverage_note: None,
+  }
+}
+
+///|
 /// The complete plain input of the left sidebar component. Commands are kept
 /// in `Actions`, so this value remains comparable and can drive incremental
 /// Rabbita branches without embedding emitters in application data.
+#derive(Debug, Eq)
 pub(all) struct Input {
+  search : @session_search.Model
+  search_state : SearchState
+  locale : @i18n.Locale
+  mode : Mode
+  has_host : Bool
+  // Whether the Work list has a device to show: the page's own, or any
+  // device a browser page holds before it works on one.
+  work_available : Bool
+  // A host's library or a signed-in Cloud account's.
+  skills_available : Bool
   notices : Array[String]
-  sections : Array[@section.Input]
+  chat_sections : Array[@section.Input]
+  work_sections : Array[@section.Input]
   update_label : String?
   update_enabled : Bool
-  skills_active : Bool
   settings_active : Bool
+  // Whether the page's relay publishes the apps the footer offers to
+  // download, signed in or not.
+  downloads : Bool
   account : Account?
-} derive(Debug, Eq)
+  account_action : AccountAction
+}
+
+///|
+fn Input::sections(self : Input, mode : Mode) -> Array[@section.Input] {
+  match mode {
+    ChatMode => self.chat_sections
+    WorkMode => self.work_sections
+  }
+}
 
 ///|
 pub(all) struct Actions {
   update : @cmd.Cmd
+  search : @cmd.Emit[@session_search.Msg]
+  open_schedules : @cmd.Cmd
   open_skills : @cmd.Cmd
   open_settings : @cmd.Cmd
-  refresh_account : @cmd.Cmd
-  sign_out : @cmd.Cmd
+  open_account : @cmd.Cmd
+  sign_in : @cmd.Cmd
+  cancel_sign_in : @cmd.Cmd
+  open_downloads : @cmd.Cmd
+  select_mode : (Mode) -> @cmd.Cmd
   section : @section.Actions
 }
 
 ///|
-fn Input::find_project(self : Input, key : String) -> @project.Input? {
-  for section in self.sections {
-    for entry in section.entries {
-      if entry is @section.Project(project) && project.id().key() == key {
-        return Some(project)
-      }
-    }
-  }
-  None
-}
-
-///|
-fn find_conversation_in(
-  rows : Array[@conversation.Input],
-  key : String,
-) -> @conversation.Input? {
-  for row in rows {
-    if row.id().key() == key {
-      return Some(row)
-    }
-    if find_conversation_in(row.children, key) is Some(found) {
-      return Some(found)
-    }
-  }
-  None
-}
-
-///|
-fn Input::find_conversation(self : Input, key : String) -> @conversation.Input? {
-  for section in self.sections {
-    for entry in section.entries {
-      match entry {
-        @section.Project(project) =>
-          if find_conversation_in(project.conversations, key) is Some(found) {
-            return Some(found)
-          }
-        @section.Conversation(row) =>
-          if find_conversation_in([row], key) is Some(found) {
-            return Some(found)
-          }
-        @section.Placeholder(_) => ()
-      }
-    }
-  }
-  None
-}
-
-///|
-fn Input::menu_definition(
-  self : Input,
-  target : String,
-  actions : Actions,
-) -> @action_menu.Definition? {
-  if self.find_project(target) is Some(project) {
-    return Some({
-      label: "Workspace actions",
-      entries: project.menu_entries(actions.section.project),
-    })
-  }
-  guard self.find_conversation(target) is Some(row) &&
-    row.menu_entries(actions.section.conversation) is Some(entries) else {
-    return None
-  }
-  Some({ label: "Conversation actions", entries, })
-}
-
-///|
-fn Actions::section_component(
+/// One segment of the header's Chat/Work switch. The glyph carries no text,
+/// so the mode name is both the tooltip and the accessible name.
+fn Actions::mode_option(
   self : Actions,
-  _id : @section.Id,
-  input : @rabbita.Val[@section.Input],
-) -> @rabbita.Val[Array[(String, @html.Html)]] {
-  @section.component(input, self.section)
+  input : Input,
+  mode : Mode,
+  label : @messages.Message,
+  image : () -> @html.Html,
+) -> @html.Html {
+  let title = @messages.text(input.locale, label)
+  let selected = input.mode == mode
+  @html.button(
+    class=if selected {
+      "sidebar-mode-option active"
+    } else {
+      "sidebar-mode-option"
+    },
+    type_="button",
+    title~,
+    attrs=@html.Attrs::build()
+      .aria_label(title)
+      .aria_pressed(selected.to_string()),
+    on_click=(self.select_mode)(mode),
+    @icons.icon(image),
+  )
 }
 
 ///|
-/// The whole left column is one Rabbita component. Its section vector is
-/// associated by stable section identity; each Section then associates its
-/// own Project and Conversation children in their packages.
+#derive(Eq)
+priv struct RenderedList {
+  tools : @html.Html
+  content : @html.Html
+}
+
+///|
+fn Actions::list_component(
+  self : Actions,
+  input : @rabbita.Val[Input],
+  mode : Mode,
+) -> @rabbita.Val[RenderedList] {
+  // Locale and search presentation travel with the keyed section data.
+  // The hidden list keeps its catalog and receives no search presentation.
+  let section_inputs = input.map(input => {
+    let results = input.search_results()
+    let query = if input.mode == mode { input.search.query() } else { "" }
+    let search : @conversation.Search = {
+      query,
+      selected: if query.is_blank() {
+        None
+      } else {
+        results.get(input.search.selected(results.length()))
+      },
+      excerpts: if input.mode == mode && !query.is_blank() {
+        input.search_state.excerpts
+      } else {
+        Map([])
+      },
+    }
+    @vector.from_array(
+      input.sections(mode).map(section => (input.locale, section, search)),
+    )
+  })
+  let section_rows = section_inputs.assoc_by(
+    (_, section) => {
+      @section.component(
+        section.map(pair => pair.1),
+        self.section,
+        section.map(pair => pair.0),
+        section.map(parts => parts.2),
+      )
+    },
+    by=section => section.1.id,
+  )
+  input.map2(section_rows, (input, section_rows) => {
+    let hidden = input.mode != mode
+    // Sections key their own content rows; retain their DOM on reordering.
+    let rows : Map[String, @html.Html] = Map([])
+    let tools : Array[@html.Html] = []
+    for section in section_rows {
+      tools.push(section.tools)
+      let (key, row) = section.row
+      rows[key] = row
+    }
+    if !hidden && !input.search.query().is_blank() {
+      let state = input.search_state
+      let results = input.search_results()
+      if state.searching_bodies {
+        rows["search:loading"] = @html.div(
+          class="conversation-row placeholder sidebar-search-status loading",
+          attrs=@html.Attrs::build().role("status").aria_live("polite"),
+          @html.span(
+            class="sidebar-label sidebar-notice",
+            @messages.text(input.locale, SearchingMessages),
+          ),
+        )
+      }
+      if !state.errors.is_empty() {
+        let detail = state.errors.join("; ")
+        rows["search:error"] = @html.div(
+          class="conversation-row placeholder sidebar-search-status error",
+          attrs=@html.Attrs::build().role("alert"),
+          @html.span(
+            class="sidebar-label sidebar-notice",
+            @messages.text(input.locale, BodySearchUnavailable) + ": " + detail,
+          ),
+        )
+      }
+      if results.is_empty() &&
+        !state.searching_bodies &&
+        state.errors.is_empty() {
+        rows["search:empty"] = @html.div(
+          class="conversation-row placeholder",
+          @html.span(
+            class="sidebar-label sidebar-notice",
+            @messages.text(input.locale, NoMatchingConversations),
+          ),
+        )
+      }
+      if state.has_more {
+        rows["search:more"] = @html.div(
+          class="conversation-row placeholder sidebar-search-status more",
+          @html.span(
+            class="sidebar-label sidebar-notice",
+            @messages.text(input.locale, SearchMoreMatches),
+          ),
+        )
+      }
+      if state.coverage_note is Some(note) {
+        rows["search:coverage"] = @html.div(
+          class="conversation-row placeholder sidebar-search-status coverage",
+          @html.span(class="sidebar-label sidebar-notice", note),
+        )
+      }
+    }
+    {
+      tools: @html.div(class="sidebar-list-tools", hidden~, tools),
+      content: @html.div(
+        class=if mode is WorkMode {
+          "sidebar-list sidebar-work-list"
+        } else {
+          "sidebar-list"
+        },
+        hidden~,
+        rows,
+      ),
+    }
+  })
+}
+
+///|
+fn scroll_pane_attrs() -> @html.Attrs {
+  let mut hide_timer : Int32? = None
+  @html.Attrs::build()
+  .data_set("auto-hide-scrollbar", "")
+  .on_scroll(event => {
+    guard event.current_target().to_option() is Some(target) &&
+      target.to_element() is Some(pane) else {
+      return @cmd.none
+    }
+    let window = @dom.window()
+    if hide_timer is Some(timer) {
+      window.clear_timeout(timer)
+    }
+    pane.set_attribute("data-scrolling", "")
+    hide_timer = Some(
+      window.set_timeout(
+        () => {
+          hide_timer = None
+          pane.remove_attribute("data-scrolling")
+        },
+        500,
+      ),
+    )
+    @cmd.none
+  })
+}
+
+///|
+#derive(Debug, Eq)
+priv struct AccountMenu {
+  locale : @i18n.Locale
+  login : String?
+  account_action : AccountAction
+  update_label : String?
+  update_enabled : Bool
+  skills_available : Bool
+  has_host : Bool
+  downloads : Bool
+}
+
+///|
+fn account_menu_item(
+  scope : @rui.DropdownMenuScope,
+  id : String,
+  label : String,
+  icon : () -> @html.Html,
+  command : @cmd.Cmd,
+  disabled~ : Bool = false,
+) -> @html.Html {
+  @rui.dropdown_menu_item(
+    scope,
+    on_select=command,
+    disabled~,
+    attrs=@html.Attrs::build().id("sidebar-menu-" + id),
+    [@icons.icon(icon), @html.span(label)],
+  )
+}
+
+///|
+fn Actions::account_menu(
+  self : Actions,
+  scope : @rui.DropdownMenuScope,
+  menu : AccountMenu,
+) -> @html.Html {
+  let account_title = @settings.text(menu.locale, Account)
+  let settings_title = @messages.text(menu.locale, Settings)
+  let item = (id, label, icon, command) => {
+    account_menu_item(scope, id, label, icon, command)
+  }
+  let entries = []
+  if menu.login is Some(login) {
+    entries.push(
+      @rui.dropdown_menu_label(class="sidebar-label", title=login, login),
+    )
+  }
+  entries.push(
+    item(
+      "settings",
+      settings_title,
+      @icons.icon_settings_gear,
+      self.open_settings,
+    ),
+  )
+  if menu.skills_available {
+    entries.push(
+      item(
+        "skills",
+        @messages.text(menu.locale, Skills),
+        @icons.icon_extensions,
+        self.open_skills,
+      ),
+    )
+  }
+  if menu.has_host {
+    entries.push(
+      item(
+        "scheduled",
+        @messages.text(menu.locale, Scheduled),
+        @icons.icon_clockface,
+        self.open_schedules,
+      ),
+    )
+  }
+  if menu.downloads {
+    entries.push(
+      item(
+        "download",
+        @messages.text(menu.locale, DownloadApps),
+        @icons.icon_arrow_down,
+        self.open_downloads,
+      ),
+    )
+  }
+  if menu.update_label is Some(label) {
+    entries.push(
+      account_menu_item(
+        scope,
+        "update",
+        label,
+        @icons.icon_arrow_up,
+        self.update,
+        disabled=!menu.update_enabled,
+      ),
+    )
+  }
+  entries.push(@rui.dropdown_menu_separator())
+  let (label, icon, command, disabled) = match menu.account_action {
+    SignIn(disabled~) =>
+      (
+        @settings.text(menu.locale, SignIn),
+        @icons.icon_account,
+        self.sign_in,
+        disabled,
+      )
+    CancelSignIn(disabled~) =>
+      (
+        @settings.text(menu.locale, CancelSignIn),
+        @icons.icon_close,
+        self.cancel_sign_in,
+        disabled,
+      )
+    OpenSettings =>
+      (account_title, @icons.icon_account, self.open_account, false)
+  }
+  entries.push(
+    account_menu_item(scope, "account", label, icon, command, disabled~),
+  )
+  @html.fragment([
+    @rui.dropdown_menu_trigger(
+      scope,
+      variant=Ghost,
+      style=["font-size:var(--font-size-md)"],
+      [
+        @html.span(class="sidebar-label", menu.login.unwrap_or(account_title)),
+        @icons.icon(@icons.icon_chevron_down),
+      ],
+    ),
+    @rui.dropdown_menu_content(
+      scope,
+      side=Top,
+      side_offset=6,
+      aria_label=account_title,
+      class="sidebar-account-menu",
+      style=["font-size:var(--font-size-md)"],
+      entries,
+    ),
+  ])
+}
+
+///|
+/// Both lists stay mounted: selecting a mode only hides the other list,
+/// preserving its keyed Project and Conversation component state.
 pub fn component(
   input : @rabbita.Val[Input],
   actions : Actions,
+  auto_hide_scrollbar~ : Bool,
 ) -> @rabbita.Val[@html.Html] {
-  let section_inputs = input.map(input => @vector.from_array(input.sections))
-  let section_rows = section_inputs.assoc_by(
-    (id, section) => actions.section_component(id, section),
-    by=section => section.id(),
-  )
-  let overlay = @action_menu.component(input, (input, target) => {
-    input.menu_definition(target, actions)
+  let chat_list = actions.list_component(input, ChatMode)
+  let work_list = actions.list_component(input, WorkMode)
+  let scroll_attrs = if auto_hide_scrollbar {
+    scroll_pane_attrs()
+  } else {
+    @html.Attrs::build()
+  }
+  let avatar = input
+    .map(input => input.account.map_or("", account => account.avatar))
+    .switch_by(
+      src => {
+        @rui.avatar_with_fallback(
+          id="sidebar-account-avatar",
+          src~,
+          alt="",
+          class="console-avatar",
+          // The image has its own circular crop; the fallback glyph doesn't need one.
+          style=["--rui-avatar-size:var(--icon-size);overflow:visible"],
+          fallback_style=["background:transparent;color:inherit"],
+          @icons.icon(@icons.icon_account),
+        )
+      },
+      by=src => src,
+    )
+  // A download can update a menu label while the user is choosing an item.
+  // Keep the popover open when the RUI scope is rebuilt for that new input.
+  let menu_open = Ref(false)
+  let menu = input
+    .map(input => AccountMenu::{
+      locale: input.locale,
+      login: input.account.map(account => account.login),
+      account_action: input.account_action,
+      update_label: input.update_label,
+      update_enabled: input.update_enabled,
+      skills_available: input.skills_available,
+      has_host: input.has_host,
+      downloads: input.downloads,
+    })
+    .switch_by(
+      menu => {
+        @rui.dropdown_menu(
+          id="sidebar-account-menu",
+          default_open=menu_open.val,
+          on_open_change=@cmd.Emit(open => {
+            menu_open.val = open
+            @cmd.none
+          }),
+          scope => actions.account_menu(scope, menu),
+        )
+      },
+      by=menu => Repr::Repr(menu).to_string(),
+    )
+  let menu = menu.map2(avatar, (menu, avatar) => {
+    @html.div(class="sidebar-account-control", [
+      menu,
+      @html.span(
+        class="sidebar-account-avatar",
+        attrs=@html.Attrs::build().aria_hidden("true"),
+        avatar,
+      ),
+    ])
   })
-  input.map3(section_rows, overlay, (input, section_rows, overlay) => {
-    // One keyed container holds every row. Child components cache their
-    // (key, node) output; keyed diffing re-pairs each cached node with its
-    // own element when neighbours appear or leave, so a row's event slots
-    // can never be re-bound to another row's element.
+  input.map4(chat_list, work_list, menu, (input, chat_list, work_list, menu) => {
     let rows : Map[String, @html.Html] = Map([])
     for index, notice in input.notices {
       rows["notice:\{index}"] = @html.div(
         class="conversation-row placeholder",
-        [@html.span(class="sidebar-label", notice)],
+        [@html.span(class="sidebar-label sidebar-notice", title=notice, notice)],
       )
     }
-    for group in section_rows {
-      for row in group {
-        rows[row.0] = row.1
-      }
-    }
-    let footer : Array[@html.Html] = []
-    if input.update_label is Some(label) {
-      footer.push(
-        @html.button(
-          class="sidebar-button primary",
-          disabled=!input.update_enabled,
-          on_click=actions.update,
+    let settings_title = @messages.text(input.locale, Settings)
+    @html.aside(attrs=@action_menu.content_attrs("sidebar"), [
+      // The leading edge stays clear for the shell-owned fixed toggle and
+      // native controls; the mode switch sits at the trailing edge.
+      @html.div(class="sidebar-header", [
+        @html.div(
+          class="sidebar-mode",
+          attrs=@html.Attrs::build()
+            .role("group")
+            .aria_label(@messages.text(input.locale, ModeGroup)),
           [
-            @html.span(class="sidebar-icon", @icons.icon(@icons.icon_arrow_up)),
-            @html.span(class="sidebar-label", label),
+            actions.mode_option(
+              input,
+              ChatMode,
+              ModeChat,
+              @icons.icon_comment_discussion,
+            ),
+            if input.work_available {
+              actions.mode_option(input, WorkMode, ModeWork, @icons.icon_code)
+            } else {
+              @html.nothing
+            },
           ],
         ),
-      )
-    }
-    footer.push(
-      @html.button(
-        class=if input.skills_active {
-          "sidebar-button active"
-        } else {
-          "sidebar-button"
-        },
-        on_click=actions.open_skills,
-        [
-          @html.span(class="sidebar-icon", @icons.icon(@icons.icon_extensions)),
-          @html.span(class="sidebar-label", "Skills"),
-        ],
-      ),
-    )
-    footer.push(
-      @html.button(
-        class=if input.settings_active {
-          "sidebar-button active"
-        } else {
-          "sidebar-button"
-        },
-        on_click=actions.open_settings,
-        [
-          @html.span(
-            class="sidebar-icon",
-            @icons.icon(@icons.icon_settings_gear),
-          ),
-          @html.span(class="sidebar-label", "Settings"),
-        ],
-      ),
-    )
-    if input.account is Some(account) {
-      let account_row : Array[@html.Html] = []
-      if !account.avatar.is_empty() {
-        account_row.push(
-          @html.img(
-            class="console-avatar",
-            src=account.avatar,
-            alt=account.login,
-          ),
-        )
-      }
-      account_row.push(@html.span(class="console-login", "@\{account.login}"))
-      account_row.push(
-        @html.button(
-          class="console-account-action",
-          disabled=account.busy,
-          title="Refresh the device list",
-          on_click=actions.refresh_account,
-          "Refresh",
-        ),
-      )
-      account_row.push(
-        @html.button(
-          class="console-account-action",
-          disabled=account.busy,
-          on_click=actions.sign_out,
-          "Sign out",
-        ),
-      )
-      footer.push(@html.div(class="console-account", account_row))
-      if account.notice is Some(notice) {
-        footer.push(@html.div(class="console-notice", notice))
-      }
-    }
-    @html.aside([
-      // Reserve chrome for the shell-owned fixed toggle and native controls.
-      @html.div(class="sidebar-header", @html.nothing),
-      @html.div(class="sidebar-main", [
-        @html.div(class="sidebar-section sessions", rows),
       ]),
-      @html.div(class="sidebar-footer", footer),
-      // The action-menu component owns open/replace/position/dismiss state;
-      // the Sidebar contributes only stable targets and current definitions.
-      overlay,
+      @html.div(class="sidebar-tools", [
+        input.search.view(input.locale, actions.search),
+        chat_list.tools,
+        work_list.tools,
+      ]),
+      @html.div(class="sidebar-main", attrs=scroll_attrs, [
+        if input.notices.is_empty() {
+          @html.nothing
+        } else {
+          @html.div(class="sidebar-list", rows)
+        },
+        chat_list.content,
+        work_list.content,
+      ]),
+      @html.div(class="sidebar-footer", [
+        menu,
+        @rui.button(
+          variant=Ghost,
+          size=Icon,
+          class=if input.settings_active {
+            "sidebar-settings active"
+          } else {
+            "sidebar-settings"
+          },
+          title=settings_title,
+          attrs=@html.Attrs::build().aria_label(settings_title),
+          on_click=actions.open_settings,
+          @icons.icon(@icons.icon_settings_gear),
+        ),
+      ]),
       // Grab strip for drag-to-resize; wired imperatively by the shell's
       // sidebar_resize. Absolutely positioned, so it is not a grid item and
       // never disturbs the aside's rows.
       @html.div(
         attrs=@html.Attrs::build()
           .id(ResizeHandleId)
-          .class("sidebar-resize-handle"),
+          .class("resize-handle sidebar-resize-handle"),
         ([] : Array[@html.Html]),
       ),
     ])
@@ -257,4 +579,16 @@ pub extend Account with Eq::{equal, not_equal}
 pub extend Input with Debug::{to_repr}
 
 ///|
+pub extend Mode with Debug::{to_repr}
+
+///|
+pub extend Mode with Eq::{equal, not_equal}
+
+///|
 pub extend Input with Eq::{equal, not_equal}
+
+///|
+pub extend AccountAction with Debug::{to_repr}
+
+///|
+pub extend AccountAction with Eq::{equal, not_equal}

@@ -1,24 +1,27 @@
 ///|
 /// Parsed remote workspace path or protocol-shaped URI validation error.
+#derive(Debug)
 pub(all) enum RemotePathResult {
   ParsedRemotePath(@workspace.SourcePath)
   RemotePathError(@remote_protocol.ProtocolError)
-} derive(Debug)
+}
 
 ///|
 /// Native host file-read result returned to the remote server policy layer.
+#derive(Debug)
 pub(all) enum ServerHostReadResult {
   ServerHostReadOk(@workspace.DocumentContent)
   ServerHostReadError(@workspace.FileSystemProviderErrorCode, String)
-} derive(Debug)
+}
 
 ///|
 /// One resolved directory level: child stats with provider-minted URIs and
 /// `children: None` (unresolved), the `IFileService.resolve` contract.
+#derive(Debug)
 pub(all) enum ServerHostResolveResult {
   ServerHostResolveOk(Array[@workspace.WorkspaceStat])
   ServerHostResolveError(@workspace.FileSystemProviderErrorCode, String)
-} derive(Debug)
+}
 
 ///|
 /// Disposable watch handle owned by the remote server.
@@ -174,11 +177,11 @@ pub fn remote_document_uri(raw_path : String) -> @base_common.Uri? {
 /// root-relative source path.
 pub fn resolve_remote_document_uri(
   uri : @base_common.Uri,
-  request_id? : String = "",
+  request_id~ : String = "",
 ) -> RemotePathResult {
   let raw = uri.to_string()
   let prefix = "readonly-remote://workspace/"
-  if !raw.has_prefix(prefix) {
+  guard raw.strip_prefix(prefix) is Some(relative) else {
     return RemotePathError(
       ProtocolError(
         ProtocolInvalidUri,
@@ -188,9 +191,7 @@ pub fn resolve_remote_document_uri(
     )
   }
   match
-    @workspace.SourcePath::normalize_root_relative_path(
-      raw[prefix.length():].to_owned(),
-    ) {
+    @workspace.SourcePath::normalize_root_relative_path(relative.to_owned()) {
     ParsedSourcePath(path) => ParsedRemotePath(path)
     SourcePathError(error) =>
       RemotePathError(
@@ -493,6 +494,7 @@ async fn RemoteServer::enrich_reference(
       // `location.range` is already 1-based line/column, so the display fields
       // read straight off it; only `line_text` needs a 0-based line index.
       {
+        is_test: location.is_test,
         uri: location.uri,
         range: location.range,
         line: location.range.start_line_number,
@@ -501,6 +503,7 @@ async fn RemoteServer::enrich_reference(
       }
     None =>
       {
+        is_test: location.is_test,
         uri: location.uri,
         range: location.range,
         line: 0,
@@ -682,10 +685,9 @@ fn RemoteServer::missing_cached_document_error(
 ///|
 fn normalize_workspace_root(root : String) -> String {
   let normalized = root.replace_all(old="\\", new="/")
-  if normalized.has_suffix("/") && normalized.length() > 1 {
-    normalized[0:normalized.length() - 1].to_owned()
-  } else {
-    normalized
+  match normalized.strip_suffix("/") {
+    Some(rest) if normalized.length() > 1 => rest.to_owned()
+    _ => normalized
   }
 }
 

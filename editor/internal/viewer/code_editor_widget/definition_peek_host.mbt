@@ -87,16 +87,13 @@ pub fn code_editor_references_preview_factory(
       )
       preview.attach(host)
       preview.set_model(Some(model))
-      let decorations : Array[@model.ModelDeltaDecoration] = []
-      for range in match_ranges {
-        decorations.push({
-          range: model.validate_range(range),
-          options: ModelDecorationOptions(
-            "moonbit-viewer-references-peek-reference-match",
-            description="peek-reference-match",
-          ),
-        })
-      }
+      let decorations : Array[@model.ModelDeltaDecoration] = match_ranges.map(range => {
+        range: model.validate_range(range),
+        options: ModelDecorationOptions(
+          "moonbit-viewer-references-peek-reference-match",
+          description="peek-reference-match",
+        ),
+      })
       let selected_range = model.validate_range(selected_range)
       decorations.push({
         range: selected_range,
@@ -119,15 +116,15 @@ pub fn code_editor_references_preview_factory(
         Range(start.line_number, start.column, start.line_number, start.column),
       )
       preview.handle_initialized()
-      let owner_slot : Ref[CodeReferencesPeekPreviewOwner?] = Ref(None)
+      let mut owner_slot : CodeReferencesPeekPreviewOwner? = None
       let resize_observer = @base_browser.observe_element_resize(host, () => {
-        match owner_slot.val {
+        match owner_slot {
           Some(owner) if !owner.disposed => preview.layout()
           _ => ()
         }
       })
       let layout_frame = @base_browser.schedule_at_next_animation_frame(() => {
-        match owner_slot.val {
+        match owner_slot {
           Some(owner) if !owner.disposed => preview.layout()
           _ => ()
         }
@@ -139,7 +136,7 @@ pub fn code_editor_references_preview_factory(
         layout_frame,
         disposed: false,
       }
-      owner_slot.val = Some(owner)
+      owner_slot = Some(owner)
       Some(
         ReferencesPeekPreview(
           contains_focus=() => owner.contains_focus(),
@@ -253,13 +250,18 @@ fn CodeEditorWidget::create_references_controller(
   self : CodeEditorWidget,
 ) -> @references_browser.ReferencesController {
   ReferencesController(
+    localization=self.services.localization,
     {
       is_anchor_current: anchor => {
         self.symbol_navigation_anchor_is_current(anchor)
       },
       mount: (root, anchor) => self.mount_code_references_peek(root, anchor),
       reveal_anchor: anchor => self.reveal_references_peek_anchor(anchor),
-      restore_source_focus: () => self.focus(),
+      restore_source_focus: anchor => {
+        if self.symbol_navigation_source_is_current(anchor) {
+          self.focus()
+        }
+      },
       open_location: (location, mode, source) => {
         self.open_peek_location(location, mode, source)
       },
@@ -269,6 +271,7 @@ fn CodeEditorWidget::create_references_controller(
     },
     code_editor_references_preview_factory(self.services, self.get_options()),
     resolver?=self.services.text_model_resolver,
+    resource_path_label=self.services.resource_path_label,
     launch_async_task,
   )
 }
@@ -285,10 +288,8 @@ fn CodeEditorWidget::references_action_available(
   self : CodeEditorWidget,
 ) -> Bool {
   guard self.references_peek_available() else { return false }
-  match self.get_model() {
-    Some(model) => self.services.languages.has_references_provider(model)
-    None => false
-  }
+  self.get_model() is Some(model) &&
+  self.services.languages.has_references_provider(model)
 }
 
 ///|
@@ -383,6 +384,9 @@ pub fn CodeEditorWidget::show_references(
     self.references_contribution() is Some(state) else {
     return
   }
+  // Supplied results replace the current Peek, including another result set
+  // at the same symbol (for example Local followed by Outside CodeLens).
+  state.controller.close(restore_focus=false)
   state.controller.toggle_locations(anchor, References, locations) |> ignore
 }
 

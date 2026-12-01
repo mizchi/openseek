@@ -1,9 +1,10 @@
 ///|
+#derive(Eq)
 priv enum PreviewResourceLifecycle {
   PreviewResourceOpen
   PreviewResourceClosing
   PreviewResourceDisposed
-} derive(Eq)
+}
 
 ///|
 /// Host-owned state for one cross-resource Peek preview. The remote document
@@ -12,8 +13,8 @@ priv enum PreviewResourceLifecycle {
 priv struct PreviewResourceState {
   uri : @base_common.Uri
   mut model : @model.TextModel?
-  mut in_flight : Int
-  mut leases : Int
+  mut in_flight : Int32
+  mut leases : Int32
   mut lifecycle : PreviewResourceLifecycle
 }
 
@@ -201,10 +202,9 @@ fn preview_resource_retains_remote_document(uri : @base_common.Uri) -> Bool {
 /// count reaches zero.
 fn shutdown_preview_resources() -> Unit {
   preview_resources_shutdown.val = true
-  let states : Array[PreviewResourceState] = []
-  for _key, state in preview_resources {
-    states.push(state)
-  }
+  let states : Array[PreviewResourceState] = [
+    for _, state in preview_resources => state
+  ]
   for state in states {
     begin_preview_resource_shutdown(state)
   }
@@ -216,4 +216,13 @@ fn begin_preview_resource_shutdown(state : PreviewResourceState) -> Unit {
     state.lifecycle = PreviewResourceClosing
   }
   retire_preview_resource_if_unused(state)
+}
+
+///|
+fn workbench_resource_path_label(uri : @base_common.Uri) -> String? {
+  guard is_workbench_resource(uri) else { return None }
+  guard uri.path.strip_prefix("/") is Some(path) && !path.is_empty() else {
+    return None
+  }
+  Some(path.to_owned())
 }

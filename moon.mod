@@ -1,20 +1,26 @@
-name = "bobzhang/openseek"
+name = "moonbitlang/openseek"
 
-version = "0.3.1"
+version = "0.8.2"
 
 import {
-  "moonbitlang/async@0.21.1",
-  "moonbitlang/x@0.4.50",
-  "moonbitlang/jsonl@0.2.0",
-  "bobzhang/openseek_protocol@0.1.1",
-  "moonbit-community/rabbita@0.15.4",
-  "moonbitlang/editor@0.4.5",
-  "moonbitlang/workflow@0.7.0",
+  "moonbitlang/async@0.22.11",
+  "bobzhang/open_in_browser@0.1.3",
+  "moonbitlang/x@0.5.9",
+  "moonbitlang/jsonl@0.2.1",
+  "moonbitlang/openseek_protocol@0.4.4",
+  "moonbit-community/rabbita@0.17.2",
+  "moonbit-community/office-viewer@0.3.1",
+  "moonbitlang/editor@0.4.6",
+  "moonbitlang/workflow@0.11.1",
+  "Yoorkin/multipart@0.2.2",
+  "moonbit-community/yaml@0.0.10",
+  "moonbit-community/skills@0.2.0",
+  "kokic/katex-parser@0.7.4",
 }
 
-readme = "README.mbt.md"
+readme = "README.md"
 
-repository = "https://github.com/bobzhang/openseek"
+repository = "https://github.com/moonbitlang/openseek"
 
 license = "Apache-2.0"
 
@@ -24,9 +30,14 @@ description = "DeepSeek-backed MoonBit coding agent"
 
 preferred_target = "native"
 
-warnings = "+missing_doc+unnecessary_view_op+test_unqualified_package+unused_default_value+implicit_impl_as_method+unused_optional_argument"
+warnings = "+missing_doc+unnecessary_view_op+test_unqualified_package+unused_default_value+implicit_impl_as_method+unused_optional_argument+unnecessary_annotation+result_error_return"
 
 rule(
   name: "md_to_mbt_string",
   command: "moon run scripts/md_to_mbt_string -- \"$input\" \"$output\"",
+)
+
+rule(
+  name: "mbtx_bundle",
+  command: "moonx scripts/mbtx_bundle.mbtx \"$output\" $input",
 )

@@ -4,7 +4,7 @@ fn sample_session() -> @agent_session.Session {
     SessionId("demo"),
     system_prompt="You are a helpful agent.",
   )
-  let s1 = s0.append(User(UserMessage("list the files")))
+  let s1 = s0.append(User(UserMessage(Content([Text("list the files")]))))
   let s2 = s1.append(
     Assistant(
       AssistantMessage(
@@ -18,11 +18,9 @@ fn sample_session() -> @agent_session.Session {
   )
   let s3 = s2.append(
     Tool(
-      ToolResult(
-        tool_call_id="call_1",
-        tool_name="shell",
-        content="README.md\nsrc",
-      ),
+      ToolResult(tool_call_id="call_1", tool_name="shell", content=[
+        Text("README.md\nsrc"),
+      ]),
     ),
   )
   let s4 = s3.append(Runtime(RuntimeNotice("plan reminder: run tests")))
@@ -53,7 +51,7 @@ test "parse round-trips every event kind" {
       #|    {
       #|      sequence: 1,
       #|      ts: 0,
-      #|      item: User({ content: "list the files", submission_id: None }),
+      #|      item: User({ content: Content([Text("list the files")]), submission_id: None }),
       #|    },
       #|    {
       #|      sequence: 2,
@@ -64,6 +62,7 @@ test "parse round-trips every event kind" {
       #|          tool_calls: [{ id: "call_1", name: "shell", arguments: "{\"cmd\":\"ls\"}" }],
       #|          reasoning_content: Some("The user wants a directory listing."),
       #|          is_replay: None,
+      #|          usage: None,
       #|        },
       #|      ),
       #|    },
@@ -74,9 +73,10 @@ test "parse round-trips every event kind" {
       #|        {
       #|          tool_call_id: "call_1",
       #|          tool_name: "shell",
-      #|          content: "README.md\nsrc",
+      #|          content: Content([Text("README.md\nsrc")]),
       #|          is_error: false,
       #|          brief: None,
+      #|          data: None,
       #|        },
       #|      ),
       #|    },
@@ -112,7 +112,7 @@ test "parse tolerates a truncated final line" {
       #|    {
       #|      sequence: 1,
       #|      ts: 0,
-      #|      item: User({ content: "hi", submission_id: None }),
+      #|      item: User({ content: Content([Text("hi")]), submission_id: None }),
       #|    },
       #|  ],
       #|  errors: [],
@@ -137,7 +137,7 @@ test "parse records a bad interior line without aborting" {
       #|  {
       #|    sequence: 1,
       #|    ts: 0,
-      #|    item: User({ content: "hi", submission_id: None }),
+      #|    item: User({ content: Content([Text("hi")]), submission_id: None }),
       #|  },
       #|  { sequence: 2, ts: 0, item: Terminal(Finished("done")) },
       #|]
@@ -164,7 +164,7 @@ test "parse lifts the header record from the first line" {
     id: "demo",
     system_prompt: "You are a helpful agent.",
   }
-  let text = "\{header.to_json().stringify()}\n\{events_jsonl(sample_session())}"
+  let text = "\{Json(header).stringify()}\n\{events_jsonl(sample_session())}"
   let parsed = @log.parse_events(text)
   debug_inspect(
     parsed.header,
@@ -176,7 +176,7 @@ test "parse lifts the header record from the first line" {
   assert_eq(parsed.errors.length(), 0)
   // A header record is only recognized on the first content line; later
   // header-shaped lines are ordinary bad lines.
-  let trailing = "\{events_jsonl(sample_session())}\{header.to_json().stringify()}\n"
+  let trailing = "\{events_jsonl(sample_session())}\{Json(header).stringify()}\n"
   let reparsed = @log.parse_events(trailing)
   debug_inspect(reparsed.header, content="None")
   assert_eq(reparsed.events.length(), 5)

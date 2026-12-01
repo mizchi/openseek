@@ -1,8 +1,9 @@
 ///|
 /// One renderer-private key for a direct child of `#stream`.
+#derive(Eq)
 priv struct TranscriptRenderKey {
   value : String
-} derive(Eq)
+}
 
 ///|
 fn TranscriptRenderKey::wire(self : TranscriptRenderKey) -> String {
@@ -12,11 +13,6 @@ fn TranscriptRenderKey::wire(self : TranscriptRenderKey) -> String {
 ///|
 fn TranscriptRenderKey::row(identity : String) -> TranscriptRenderKey {
   { value: "row\u{0}\{identity}", }
-}
-
-///|
-fn TranscriptRenderKey::turn_rule(identity : String) -> TranscriptRenderKey {
-  { value: "rule\u{0}\{identity}", }
 }
 
 ///|
@@ -35,10 +31,16 @@ fn TranscriptRenderKey::empty() -> TranscriptRenderKey {
 /// Give an unstarted conversation enough location context to distinguish two
 /// otherwise identical new-chat pages. A scratch or onboarding transcript has
 /// no registered project and keeps the generic question.
-fn empty_title(project_label : String?) -> String {
+fn empty_title(
+  locale~ : @i18n.Locale = English,
+  project_label : String?,
+) -> String {
   match project_label {
-    Some(project) => "What should we build in \{project}?"
-    None => "What should we build?"
+    Some(project) => {
+      let (prefix, suffix) = build_in_parts(locale)
+      "\{prefix}\{project}\{suffix}"
+    }
+    None => ui(locale, WhatBuild)
   }
 }
 
@@ -70,7 +72,7 @@ priv struct EmptyProjectControl {
 
 ///|
 fn ProjectChoice::matches(self : ProjectChoice, query : String) -> Bool {
-  let query = query.trim().to_owned().to_lower()
+  let query = query.trim().to_lower()
   query.is_empty() ||
   self.label.to_lower().contains(query) ||
   self.root.path.to_lower().contains(query)
@@ -114,31 +116,38 @@ fn EmptyProjectControl::keydown(
 
 ///|
 fn EmptyProjectControl::render(
+  locale~ : @i18n.Locale = English,
   self : EmptyProjectControl,
   current : @common.Uri,
   label : String,
   projects : Array[ProjectChoice],
 ) -> @html.Html {
+  let (prefix, suffix) = build_in_parts(locale)
+  let trigger = @html.button(
+    class=if self.open {
+      "empty-project-trigger open"
+    } else {
+      "empty-project-trigger"
+    },
+    type_="button",
+    title=ui(locale, ChooseProject),
+    on_click=self.toggle,
+    attrs=@html.Attrs::build()
+      .id(EmptyProjectTriggerId)
+      .aria_label(dynamic_text(locale, DChooseProject(label.to_string())))
+      .aria_haspopup("dialog")
+      .aria_controls(EmptyProjectMenuId)
+      .aria_expanded(self.open.to_string())
+      .on_blur(event => self.dismiss_on_blur(event))
+      .on_keydown(event => self.keydown(event)),
+    @html.span(class="empty-project-trigger-label", label),
+  )
   let children : Array[@html.Html] = [
-    @html.button(
-      class=if self.open {
-        "empty-project-trigger open"
-      } else {
-        "empty-project-trigger"
-      },
-      type_="button",
-      title="Choose a project",
-      on_click=self.toggle,
-      attrs=@html.Attrs::build()
-        .id(EmptyProjectTriggerId)
-        .aria_label("Choose project, current project \{label}")
-        .aria_haspopup("dialog")
-        .aria_controls(EmptyProjectMenuId)
-        .aria_expanded(self.open.to_string())
-        .on_blur(event => self.dismiss_on_blur(event))
-        .on_keydown(event => self.keydown(event)),
-      label,
-    ),
+    @html.h2(class="empty-title", [
+      @html.text(prefix),
+      trigger,
+      @html.text(suffix),
+    ]),
   ]
   if self.open {
     let visible = projects.filter(project => project.matches(self.query))
@@ -154,17 +163,10 @@ fn EmptyProjectControl::render(
           },
           type_="button",
           title=project.root.path,
-          on_click=if selected {
-            @cmd.batch([
-              self.dismiss,
-              focus_empty_project_trigger_after_render(),
-            ])
-          } else {
-            @cmd.batch([
-              (self.choose)(project.root),
-              focus_empty_project_trigger_after_render(),
-            ])
-          },
+          on_click=@cmd.batch([
+            (self.choose)(project.root),
+            focus_empty_project_trigger_after_render(),
+          ]),
           attrs=@html.Attrs::build()
             .aria_label(
               if selected {
@@ -186,9 +188,9 @@ fn EmptyProjectControl::render(
               class="empty-project-option-check",
               attrs=@html.Attrs::build().aria_hidden("true"),
               if selected {
-                "✓"
+                @icons.icon(@icons.icon_check)
               } else {
-                ""
+                @html.nothing
               },
             ),
           ],
@@ -200,21 +202,21 @@ fn EmptyProjectControl::render(
         @html.div(
           class="empty-project-no-results",
           attrs=@html.Attrs::build().role("status"),
-          "No projects found",
+          ui(locale, NoProjects),
         ),
       )
     }
     children.push(
       @html.div(
-        class="empty-project-menu",
+        class="menu-surface empty-project-menu",
         attrs=@html.Attrs::build()
           .id(EmptyProjectMenuId)
           .role("dialog")
-          .aria_label("Choose a project")
+          .aria_label(ui(locale, ChooseProject))
           .popover("manual"),
         [
           @html.div(
-            class="empty-project-search",
+            class="empty-project-search input-surface",
             attrs=@html.Attrs::build().data_set("focus-owner", ""),
             [
               @html.span(
@@ -222,14 +224,15 @@ fn EmptyProjectControl::render(
                 @icons.icon(@icons.icon_search),
               ),
               @html.input(
+                class="field-surface",
                 input_type=@html.InputType::Text,
                 value=self.query,
                 autofocus=true,
-                placeholder="Search projects",
+                placeholder=ui(locale, SearchProjects),
                 on_input=self.query_changed,
                 attrs=@html.Attrs::build()
                   .id(EmptyProjectSearchId)
-                  .aria_label("Search projects")
+                  .aria_label(ui(locale, SearchProjects))
                   .data_set("focus-target", "")
                   .on_blur(event => self.dismiss_on_blur(event))
                   .on_keydown(event => self.keydown(event)),
@@ -238,7 +241,9 @@ fn EmptyProjectControl::render(
           ),
           @html.div(
             class="empty-project-options",
-            attrs=@html.Attrs::build().role("group").aria_label("Projects"),
+            attrs=@html.Attrs::build()
+              .role("group")
+              .aria_label(ui(locale, ProjectsLabel)),
             rows,
           ),
           @html.button(
@@ -248,7 +253,7 @@ fn EmptyProjectControl::render(
             attrs=@html.Attrs::build()
               .on_blur(event => self.dismiss_on_blur(event))
               .on_keydown(event => self.keydown(event)),
-            [@icons.icon(@icons.icon_add), @html.span("New project")],
+            [@icons.icon(@icons.icon_add), @html.span(ui(locale, NewProject))],
           ),
         ],
       ),
@@ -263,43 +268,21 @@ fn EmptyProjectControl::render(
 
 ///|
 fn empty_transcript_view(
+  locale~ : @i18n.Locale = English,
   input : EmptyContent,
   project_menu : EmptyProjectControl,
 ) -> @html.Html {
   let children : Array[@html.Html] = [
-    @html.div(class="empty-badge", [
-      @icons.icon(
-        match input.source {
-          OpenSeek => @icons.icon_logo
-          Codex => @icons.icon_sparkle
-        },
-      ),
-    ]),
+    @html.div(class="empty-badge", [@icons.icon(@icons.icon_logo)]),
   ]
   let title = match (input.project_label, input.current_project) {
     (Some(label), Some(project)) if input.can_choose_project &&
       !input.projects.is_empty() =>
-      @html.div(class="empty-title", [
-        @html.span("What should we build in "),
-        @html.div(class="empty-title-project", [
-          project_menu.render(project, label, input.projects),
-          @html.span("?"),
-        ]),
-      ])
-    _ => @html.div(class="empty-title", empty_title(input.project_label))
+      project_menu.render(locale~, project, label, input.projects)
+    _ =>
+      @html.h2(class="empty-title", empty_title(locale~, input.project_label))
   }
   children.push(title)
-  // OpenSeek's explanatory sentence duplicated what the composer and product
-  // already make clear. Codex retains its source-specific account/sandbox
-  // context because that distinguishes the alternate backend.
-  if input.source is Codex {
-    children.push(
-      @html.div(
-        class="empty-sub",
-        "Codex inspects, edits, and runs this workspace with its own account, sandbox, and approvals.",
-      ),
-    )
-  }
   @html.div(class="empty", children)
 }
 
@@ -307,7 +290,11 @@ fn empty_transcript_view(
 /// Bind the parent-owned effects only while rendering. The empty block itself
 /// remains pure and comparable, so changing the picker state updates this one
 /// stable branch without remounting its input.
-fn EmptyContent::render(self : EmptyContent, actions : Actions) -> @html.Html {
+fn EmptyContent::render(
+  locale~ : @i18n.Locale = English,
+  self : EmptyContent,
+  actions : Actions,
+) -> @html.Html {
   let project_menu : EmptyProjectControl = {
     open: self.project_menu_open,
     query: self.project_query,
@@ -324,14 +311,15 @@ fn EmptyContent::render(self : EmptyContent, actions : Actions) -> @html.Html {
     choose: actions.choose_project,
     new_project: actions.new_project,
   }
-  empty_transcript_view(self, project_menu)
+  empty_transcript_view(locale~, self, project_menu)
 }
 
 ///|
 /// One renderer-private key for a direct child of `#transcript`.
+#derive(Eq)
 priv struct TranscriptSectionKey {
   value : String
-} derive(Eq)
+}
 
 ///|
 fn TranscriptSectionKey::wire(self : TranscriptSectionKey) -> String {
@@ -348,7 +336,7 @@ fn TranscriptSectionKey::overview() -> TranscriptSectionKey {
 /// may legitimately use the same session id.
 fn TranscriptSectionKey::stream(input : Input) -> TranscriptSectionKey {
   {
-    value: "stream\u{0}\{input.source.wire()}\u{0}\{input.focused.uri_authority()}\u{0}\{input.active_session}",
+    value: "stream\u{0}\{input.source.wire()}\u{0}\{input.focused.map_or(input.identity, channel => channel.uri_authority())}\u{0}\{input.active_session}",
   }
 }
 
@@ -384,6 +372,7 @@ fn Input::subrun_parent(self : Input) -> String? {
 /// stored, so blocks compare by value: the component recomputes a block's
 /// Html only when the block itself changed, and a streaming delta leaves every
 /// settled row's Html untouched.
+#derive(Eq)
 priv struct Block {
   /// The stream the block belongs to. It is part of the block's branch
   /// identity so a conversation switch never continues another conversation's
@@ -391,26 +380,25 @@ priv struct Block {
   stream : TranscriptSectionKey
   key : TranscriptRenderKey
   content : BlockContent
-} derive(Eq)
+}
 
 ///|
 /// The empty block's pure rendering inputs. Keeping these values in the block
 /// lets `assoc_by` update only this branch when the menu opens or its query
 /// changes, while the stable branch key preserves its DOM and input focus.
+#derive(Eq)
 priv struct EmptyContent {
-  source : Source
   project_label : String?
   current_project : @common.Uri?
   projects : Array[ProjectChoice]
   can_choose_project : Bool
   project_menu_open : Bool
   project_query : String
-} derive(Eq)
+}
 
 ///|
 fn Input::empty_content(self : Input) -> EmptyContent {
   {
-    source: self.source,
     project_label: self.project_label,
     current_project: self.current_project,
     projects: self.projects,
@@ -421,7 +409,9 @@ fn Input::empty_content(self : Input) -> EmptyContent {
 }
 
 ///|
+#derive(Eq)
 priv enum BlockContent {
+  Minimal(MinimalContent)
   /// Nothing to show: no durable items and nothing streaming.
   Empty(EmptyContent)
   /// One transcript item. `step_label` is the ordinal an OpenSeek provider
@@ -434,30 +424,41 @@ priv enum BlockContent {
     step_label~ : String?,
     assistant_name~ : String,
     subrun_parent~ : String?,
-    wait_labels~ : Map[Int, String]
+    wait_labels~ : Map[Int32, String],
+    fork~ : ForkAction?,
+    edit~ : UserEditAction?,
   )
-  /// The rule closing a user turn.
-  TurnRule(ts~ : Double?)
   /// The response still streaming, shown through the same view a settled
   /// response gets. Durable commits are untagged and cannot prove ownership
   /// of an in-flight preview, so the preview stays visible as the provisional
-  /// next step; `Conversation::reasoning_for_render` suppresses only an
+  /// next step; `@engine_session.Stream::visible_reasoning` suppresses only an
   /// exact, completed duplicate after it has durably committed.
   Live(
     prose~ : String?,
     reasoning~ : String?,
     reasoning_complete~ : Bool,
     step_label~ : String?,
-    assistant_name~ : String
+    assistant_name~ : String,
   )
-} derive(Eq)
+}
 
 ///|
-/// The direct children of `#stream` in display order: one block per
-/// transcript item (a user turn also draws its closing rule), then the
-/// response still streaming; or the empty state alone. Vector order determines
+/// Notices do not consume a new chat's project-selection surface.
+fn Input::has_draft_notices(self : Input) -> Bool {
+  self.can_choose_project &&
+  !self.items.is_empty() &&
+  self.items.all(row => row.item.kind is Failure(_)) &&
+  self.streaming_reasoning is None &&
+  self.streaming_response is None
+}
+
+///|
+/// The direct children of `#stream` in display order. Vector order determines
 /// visual order; the keys only determine node identity.
 fn stream_blocks(input : Input) -> @vector.Vector[Block] {
+  if input.minimal {
+    return input.minimal_blocks()
+  }
   let stream = TranscriptSectionKey::stream(input)
   // The durable transcript plus client-local notices. Live semantic events
   // never synthesize durable-looking items here; their store commits populate
@@ -474,6 +475,15 @@ fn stream_blocks(input : Input) -> @vector.Vector[Block] {
   let assistant_name = input.source.assistant_name()
   let subrun_parent = input.subrun_parent()
   let blocks : Array[Block] = []
+  // An opening failure is not a sent conversation: retain the title picker
+  // alongside the notice so the same draft can retry or choose another root.
+  if input.has_draft_notices() {
+    blocks.push({
+      stream,
+      key: TranscriptRenderKey::empty(),
+      content: Empty(input.empty_content()),
+    })
+  }
   // OpenSeek numbers its model steps: every provider response that is not a
   // checkpoint replay is one. Codex and legacy items carry no ordinal.
   let descriptions : Map[String, String] = Map([])
@@ -487,7 +497,7 @@ fn stream_blocks(input : Input) -> @vector.Vector[Block] {
     } else {
       None
     }
-    let anchor = if item.kind is User(_) {
+    let anchor = if item.kind is User(..) {
       Some(@transcript_overview.TurnKey::of(item, index~).anchor())
     } else {
       None
@@ -497,20 +507,15 @@ fn stream_blocks(input : Input) -> @vector.Vector[Block] {
       key: TranscriptRenderKey::row(row.identity),
       content: Item(
         item~,
+        fork=input.fork_action(item),
+        edit=input.user_edit_action(item),
         anchor~,
         step_label~,
         assistant_name~,
         subrun_parent~,
-        wait_labels=job_wait_labels(item, descriptions),
+        wait_labels=job_wait_labels(locale=input.locale, item, descriptions),
       ),
     })
-    if item.kind is User(_) {
-      blocks.push({
-        stream,
-        key: TranscriptRenderKey::turn_rule(row.identity),
-        content: TurnRule(ts=item.ts),
-      })
-    }
   }
   if input.streaming_reasoning is Some(_) || input.streaming_response is Some(_) {
     blocks.push({
@@ -541,23 +546,42 @@ fn Block::branch_key(self : Block) -> String {
 ///|
 /// The block's Html. The parent's actions are captured by the component and
 /// passed through here; a block never stores them.
-fn Block::render(self : Block, actions : Actions) -> @html.Html {
+fn Block::render(
+  locale~ : @i18n.Locale = English,
+  self : Block,
+  actions : Actions,
+  changes? : @review_changes.Control,
+  editor? : @html.Html,
+  begin_edit~ : @cmd.Cmd,
+  user_markdown~ : UserMarkdown,
+  artifact_view? : (@workspace_file_ref.WorkspaceFileRef) -> @html.Html,
+) -> @html.Html {
   let on_open = path => (actions.open)(path)
   match self.content {
-    Empty(empty) => empty.render(actions)
+    Empty(empty) => empty.render(locale~, actions)
+    Minimal(content) => content.render(locale~, actions, artifact_view?)
     Item(
       item~,
       anchor~,
       step_label~,
       assistant_name~,
       subrun_parent~,
-      wait_labels~
+      wait_labels~,
+      fork~,
+      edit~,
     ) =>
       transcript_item_view(
+        artifact_view?,
+        locale~,
         item,
         on_open,
         wait_labels~,
+        fork?=fork.map(value => value.render(locale~, actions.fork)),
+        edit?=edit.map(value => value.render(locale~, begin_edit)),
+        editor?,
         anchor?,
+        changes?,
+        user_markdown~,
         on_jump=target => (actions.jump)(target),
         assistant_name~,
         step_label?,
@@ -566,9 +590,10 @@ fn Block::render(self : Block, actions : Actions) -> @html.Html {
           open: session => (actions.open_session)(session),
         }),
       )
-    TurnRule(ts~) => turn_rule_view(ts?)
     Live(prose~, reasoning~, reasoning_complete~, step_label~, assistant_name~) =>
       assistant_view(
+        artifact_view?,
+        locale~,
         on_open,
         prose?,
         reasoning?,
@@ -586,10 +611,14 @@ fn Block::render(self : Block, actions : Actions) -> @html.Html {
 /// its own element while its siblings move, appear, or leave.
 fn keyed_stream(
   rendered : @vector.Vector[(String, @html.Html)],
+  run_status : @html.Html?,
 ) -> Map[String, @html.Html] {
   let children : Map[String, @html.Html] = Map([])
   for pair in rendered {
     children[pair.0] = pair.1
+  }
+  if run_status is Some(row) {
+    children["run-status"] = row
   }
   children
 }
@@ -599,6 +628,7 @@ fn keyed_stream(
 /// and session, so switching conversations replaces the entire stream instead
 /// of reusing rows whose durable sequence numbers happen to match.
 fn section_children(
+  locale~ : @i18n.Locale = English,
   input : Input,
   stream~ : Map[String, @html.Html],
   pinned~ : Bool,
@@ -614,7 +644,11 @@ fn section_children(
   children.set(
     TranscriptSectionKey::overview().wire(),
     @transcript_overview.rail(
-      @transcript_overview.entries(visible_items, display=text => {
+      locale~,
+      @transcript_overview.entries(visible_items, minimal=input.minimal, display=text => {
+        if @command_context.parse(text) is Some(shell) {
+          return "$ \{shell.command}"
+        }
         match @mention_context.parse(text) {
           Some(message) => message.display_text()
           None => text
@@ -622,9 +656,19 @@ fn section_children(
       }),
       overview,
       overview_emit,
-      clock=ms => clock_label(ms),
+      clock=ms => clock_label(locale~, ms),
     ),
   )
+  if input.loading_older_history {
+    children.set(
+      "older-history",
+      @html.div(
+        class="transcript-loading-older",
+        attrs=@html.Attrs::build().role("status"),
+        ui(locale, LoadingOlderHistory),
+      ),
+    )
+  }
   children.set(
     TranscriptSectionKey::stream(input).wire(),
     @html.div(id="stream", class="stream", stream),
@@ -639,7 +683,7 @@ fn section_children(
         @html.button(
           class="jump-latest",
           type_="button",
-          title="Jump to latest",
+          title=ui(locale, JumpLatest),
           on_click=on_jump_latest,
           @icons.icon(@icons.icon_arrow_down),
         ),

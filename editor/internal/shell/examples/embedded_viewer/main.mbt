@@ -305,7 +305,7 @@ fn alignment_diff_document(original : Bool) -> String {
         },
       )
     } else if index == 120 {
-      content.write_string("  let wide_120 = \"" + "x".repeat(400) + "\"\n")
+      content.write_string("  let wide_120 = \"\{"x".repeat(400)}\"\n")
     } else if index == 640 {
       content.write_string(
         if original {
@@ -378,7 +378,7 @@ fn scroll_sync_document(original : Bool) -> String {
   let content = StringBuilder()
   let wide = if original { "o".repeat(1800) } else { "m".repeat(700) }
   content.write_string("fn scroll_sync_fixture() {\n")
-  content.write_string("  let wide = \"" + wide + "\"\n")
+  content.write_string("  let wide = \"\{wide}\"\n")
   for index in 0..<700 {
     content.write_string("  let scroll_stable_\{index} = \{index}\n")
   }
@@ -422,10 +422,10 @@ impl @workspace.WorkspaceTreeProvider for MemoryWorkspace with fn resolve(
 let workspace_backend : MemoryWorkspace = memory_workspace()
 
 ///|
-let embed_model_version : Ref[Int] = Ref(0)
+let embed_model_version : Ref[Int32] = Ref(0)
 
 ///|
-fn next_embed_model_version() -> Int {
+fn next_embed_model_version() -> Int32 {
   embed_model_version.val += 1
   embed_model_version.val
 }
@@ -454,10 +454,11 @@ fn MemoryWorkspace::model(
 }
 
 ///|
+#derive(Eq)
 priv enum EmbedSourcePresentation {
   Code
   Markdown
-} derive(Eq)
+}
 
 ///|
 fn EmbedSourcePresentation::label(self : EmbedSourcePresentation) -> String {
@@ -477,13 +478,14 @@ fn embed_source_presentation(uri : @base_common.Uri) -> EmbedSourcePresentation 
 }
 
 ///|
+#derive(Eq)
 priv struct EmbedModel {
   status : String
   diff_visible : Bool
   inline_layout : Bool
   sash_enabled : Bool
   source_presentation : EmbedSourcePresentation
-} derive(Eq)
+}
 
 ///|
 priv enum EmbedMsg {
@@ -647,6 +649,17 @@ fn embed_diff_editor() -> @viewer.DiffEditor {
         .to_option()
         .unwrap()
       let view = @viewer.DiffEditor::create(host)
+      view.set_hunk_action_renderer(
+        Some(index => {
+          let button = @rdom.document().create_element("button")
+          button.set_attribute("type", "button")
+          button.set_inner_html("✓")
+          button.set_attribute("title", "Select hunk \{index + 1}")
+          button.set_attribute("aria-label", "Select hunk \{index + 1}")
+          button.add_event_listener("click", _ => view.select_hunk(index))
+          Some(button)
+        }),
+      )
       embed_diff_editor_cell.val = Some(view)
       view
     }

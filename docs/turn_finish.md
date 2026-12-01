@@ -80,9 +80,11 @@ runtime 负责正确执行这个选择，即使事件恰好同时发生。
 
 后台任务提醒示意：
 
-> 仍有后台任务运行：bg-1（测试）、bg-2（构建）。如果工作已经完成，调用
-> finish；如果还需要它们的结果，调用 job_wait；也可以继续其他工作，或用
-> job_stop 停止不再需要的任务。
+> 仍有后台任务运行：AZTjwSNFeryN7wEjRWeJqw（测试）、AZTjwSNGeryN7_7cuph2VA（构建）。先考虑用户请求中不依赖
+> 这些结果的有用工作，例如审查修改、调查另一个问题或准备下一步，并在后台
+> 任务运行时并行推进。只有后续进展依赖这些结果、且没有可独立推进的有用
+> 工作时，才调用 job_wait；它会暂停当前 turn，直到选中的任务完成或用户
+> 输入到达。如果工作已经完成，调用 finish；用 job_stop 停止不再需要的任务。
 
 提醒作为 `RuntimeNotice` 写入，不伪装成用户的新请求，不创建新 turn。
 它只用于消除「纯文本是否意味着完成」的歧义，不能再次拦截随后的显式
@@ -104,7 +106,7 @@ registry 中已有的 ID；先前 turn 留下的服务不触发本 turn 的提�
 调用示例：
 
 ```json
-{"job_ids":["bg-1","bg-2"]}
+{"job_ids":["AZTjwSNFeryN7wEjRWeJqw","AZTjwSNGeryN7_7cuph2VA"]}
 ```
 
 - `job_ids` 必填，必须是非空字符串数组；空 ID 和未知 ID 报工具错误。
@@ -140,8 +142,7 @@ registry 中已有的 ID；先前 turn 留下的服务不触发本 turn 的提�
 4. 恢复时先完成本次工具结果的记录，再按现有路径记录和应用排队输入，
    最后才发起下一次模型请求，保持工具调用与结果配对。
 
-用户输入包括发给当前 turn 的 prompt steering，以及应由当前 turn 处理的
-command context。用户设置或清除 goal 时，Notice 保持原有持久化格式，但
+用户输入即发给当前 turn 的 prompt steering。用户设置或清除 goal 时，Notice 保持原有持久化格式，但
 入队时显式标记为可唤醒输入；普通 job Notice 不唤醒等待。
 若 goal 排在其他 prompt 或 compaction 之后，则仍遵循既有 wire 顺序，
 不会提前应用或用它唤醒当前 turn。

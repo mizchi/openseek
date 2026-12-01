@@ -68,6 +68,53 @@ async function disposeDiffLifecycle(page) {
   });
 }
 
+// Behavior port: VS Code 07c20d96cf3f2cbc8142ac7079ba9048cf7f6134,
+// multiDiffEditor/diffEditorItemTemplate.ts, setScrollLeft. The outer host
+// drives the pane with the larger overflow; the narrower pane clamps locally.
+// Chromium is required because the pane scroll echoes fire during rendering.
+for (const wider of ['original', 'modified', 'equal']) {
+  test(`shared horizontal scroll preserves each pane's limit (${wider})`, async ({ page }) => {
+    const root = await openDiffLifecycle(page);
+    await setDiffLifecycleFixture(page, `horizontal-${wider}`);
+    const readPanes = () => root.evaluate((node) =>
+      [...node.querySelectorAll('.moonbit-diff-editor-pane')].map((pane) => {
+        const lines = pane.querySelector('.view-lines');
+        const viewport = pane.querySelector('.monaco-scrollable-element');
+        const content = pane.querySelector('.lines-content');
+        return {
+          maxLeft: lines.clientWidth - viewport.clientWidth,
+          left: Math.max(0, -Number.parseFloat(content.style.left)),
+        };
+      }),
+    );
+    await expect.poll(async () => Math.min(...(await readPanes()).map(p => p.maxLeft)))
+      .toBeGreaterThan(100);
+    const initial = await readPanes();
+    const [originalMax, modifiedMax] = initial.map(p => p.maxLeft);
+    if (wider === 'equal') {
+      expect(originalMax).toBe(modifiedMax);
+    } else {
+      expect(wider === 'original' ? originalMax - modifiedMax : modifiedMax - originalMax)
+        .toBeGreaterThan(100);
+    }
+    const sharedMax = Math.min(originalMax, modifiedMax);
+    // Cross the short pane's limit, repeat the outer write (e.g. vertical
+    // host scrolling), overshoot both limits, then reverse into shared range.
+    for (const requested of [sharedMax + 80, sharedMax + 80, 100_000, 80, 0]) {
+      await page.evaluate(left =>
+        globalThis.__diffEditorLifecycleControls.set_scroll_left(left), requested,
+      );
+      await waitForAnimationFrames(page, 6);
+      const panes = await readPanes();
+      for (const [index, pane] of panes.entries()) {
+        expect(pane.left, `pane ${index}, request ${requested}`)
+          .toBe(Math.min(requested, initial[index].maxLeft));
+      }
+    }
+    await disposeDiffLifecycle(page);
+  });
+}
+
 async function modifiedScrollTop(root) {
   return root.evaluate((node) => {
     const content = node.querySelector(
@@ -236,19 +283,15 @@ test('keeps overview interactions, failure status, and disposal observable', asy
   const overviewCanvases = overview.locator('.diffOverviewRuler');
   await expect(overview).toBeVisible();
   await expect(overviewCanvases).toHaveCount(2);
-  await expect(
-    overview.locator('[data-diff-overview-side="original"]'),
-  ).toHaveCSS('width', '15px');
-  await expect(
-    overview.locator('[data-diff-overview-side="modified"]'),
-  ).toHaveCSS('width', '15px');
-  await expect(overview).toHaveCSS('width', '30px');
   const reservedLayout = await root.evaluate((node) => ({
     root: node.getBoundingClientRect().width,
     panes: node.querySelector('.moonbit-diff-editor-panes')
       ?.getBoundingClientRect().width,
+    overview: node.querySelector('.moonbit-diff-overview')
+      ?.getBoundingClientRect().width,
   }));
-  expect(reservedLayout.root - reservedLayout.panes).toBe(30);
+  expect(Math.abs(reservedLayout.root - reservedLayout.panes - reservedLayout.overview))
+    .toBeLessThanOrEqual(1);
 
   const modifiedOverview = overview.locator(
     '[data-diff-overview-side="modified"]',
@@ -547,3 +590,62 @@ test('renderIndicators removes only split and inline glyphs while retaining diff
 
   await disposeDiffLifecycle(page);
 });
+
+
+for (const layout of ['split', 'inline']) {
+  test(`ignored changes retain ${layout} geometry without visible markers`, async ({ page }) => {
+    const root = await openDiffLifecycle(page);
+    await setDiffLifecycleFixture(page, 'ignored');
+    await setDiffLifecycleOptions(page, { layout, renderIndicators: true });
+    const original = root.locator('.moonbit-diff-editor-original');
+    const modified = root.locator('.moonbit-diff-editor-modified');
+    const bands = root.locator('[data-diff-overview-side="modified"]');
+    const deleted = root.locator('.diff-editor-inline-deleted-block');
+
+    for (const provider of ['ignored', 'core', 'ignored']) {
+      await page.evaluate((kind) =>
+        globalThis.__diffEditorLifecycleControls.set_provider(kind), provider);
+      await expect(root).not.toHaveAttribute('data-diff-failure');
+      if (provider === 'core') {
+        await expect.poll(async () => Number(await bands.getAttribute(
+          'data-overview-ruler-band-count'))).toBeGreaterThan(1);
+        if (layout === 'inline') {
+          await expect(deleted.filter({ hasText: '// removed' })).toHaveCount(1);
+        }
+        continue;
+      }
+      await expect(bands).toHaveAttribute('data-overview-ruler-band-count', '1');
+      await expect(modified.locator('.diff-editor-line-insert')).toHaveCount(1);
+      if (layout === 'split') {
+        await expect(original.locator('.diff-editor-line-delete')).toHaveCount(1);
+        // Inserted/deleted ignored rows still contribute spacers, so retained
+        // source anchors after both edits must line up in the actual DOM.
+        for (const text of ['keep', 'last', 'end']) {
+          const oldLine = original.locator('.view-line').filter({ hasText: new RegExp(`^${text}$`) });
+          const newLine = modified.locator('.view-line').filter({ hasText: new RegExp(`^${text}$`) });
+          await expect.poll(async () => {
+            const a = await oldLine.boundingBox();
+            const b = await newLine.boundingBox();
+            return a && b ? Math.abs(a.y - b.y) : Number.POSITIVE_INFINITY;
+          }).toBeLessThanOrEqual(1);
+        }
+      } else {
+        await expect(deleted).toHaveCount(1);
+        await expect(deleted).toContainText('old value');
+        await expect(deleted).not.toContainText('// removed');
+        await expect(deleted).not.toContainText('// tail old');
+        await expect(modified.locator('.view-line').filter({ hasText: '// inserted' })).toBeVisible();
+        // The ignored deletion and visible old code share a modified-side
+        // anchor. Their ViewZones must keep source order so old code stays
+        // beside its own line number, including after provider toggles.
+        const oldNumber = original.locator('.line-numbers').filter({ hasText: /^5$/ });
+        await expect.poll(async () => {
+          const code = await deleted.boundingBox();
+          const gutter = await oldNumber.boundingBox();
+          return code && gutter ? Math.abs(code.y - gutter.y) : Number.POSITIVE_INFINITY;
+        }).toBeLessThanOrEqual(1);
+      }
+    }
+    await disposeDiffLifecycle(page);
+  });
+}

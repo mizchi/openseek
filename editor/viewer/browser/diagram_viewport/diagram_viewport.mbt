@@ -106,13 +106,13 @@ priv struct MarkdownDiagramViewport {
   mut pan_mode_enabled : Bool
   mut is_panning : Bool
   mut has_dragged : Bool
-  mut pan_pointer_id : Int?
+  mut pan_pointer_id : Int32?
   mut start_x : Double
   mut start_y : Double
   mut previous_move_x : Double
   mut previous_move_y : Double
   mut is_resizing : Bool
-  mut resize_pointer_id : Int?
+  mut resize_pointer_id : Int32?
   mut resize_start_y : Double
   mut resize_start_height : Double
 }
@@ -123,6 +123,7 @@ priv struct MarkdownDiagramViewportLifetime {
   on_size_changed : () -> Unit
   schedule_frame : (() -> Unit) -> () -> Unit
   fill_container : Bool
+  localization : @localization.Localization
   controllers : Array[MarkdownDiagramViewport]
   mut active : Bool
 }
@@ -154,6 +155,8 @@ struct DiagramViewports {
 /// container and initially fits the SVG into that complete surface. It is
 /// intended for standalone image panels; inline Markdown diagrams retain their
 /// intrinsic, user-resizable height by default.
+/// `localization` is borrowed for this lifetime, including viewports mounted by
+/// a later `refresh`; language changes update only the existing control labels.
 ///
 /// ```d2
 /// direction: right
@@ -177,7 +180,8 @@ struct DiagramViewports {
 pub fn DiagramViewports::DiagramViewports(
   target : @rdom.Element,
   on_size_changed : () -> Unit,
-  fill_container? : Bool = false,
+  fill_container~ : Bool = false,
+  localization~ : @localization.Localization = Localization(),
 ) -> DiagramViewports {
   let schedule_frame = (callback : () -> Unit) => {
     let registration = @base_browser.schedule_at_next_animation_frame(callback)
@@ -188,6 +192,7 @@ pub fn DiagramViewports::DiagramViewports(
     on_size_changed,
     schedule_frame,
     fill_container,
+    localization,
     controllers: [],
     active: true,
   }
@@ -231,6 +236,7 @@ fn MarkdownDiagramViewportLifetime::refresh(
         self.on_size_changed,
         self.schedule_frame,
         self.fill_container,
+        self.localization,
       ) {
       Mounted(controller) => self.controllers.push(controller)
       Skipped => ()
@@ -260,24 +266,49 @@ fn MarkdownDiagramViewportLifetime::dispose(
 }
 
 ///|
+let diagram_wrapper_class = "moonbit-viewer-markdown-diagram"
+
+///|
+/// The diagram wrappers under `root` that still need a viewport, in document
+/// order.
+///
+/// One selector query, so the cost of looking does not depend on how much
+/// ordinary content the root holds. A host refreshes after every render of a
+/// document that may run to thousands of elements — a transcript, while a
+/// reply streams into it — and reading that tree element by element from here
+/// was most of what each streamed token cost.
 fn collect_diagram_viewport_candidates(
   root : @rdom.Element,
   candidates : Array[@rdom.Element],
 ) -> Unit {
-  for child in root.get_children() {
-    let language = element_attribute_or_empty(child, "data-diagram-language")
-    if element_has_class(child, "moonbit-viewer-markdown-diagram") {
-      if (language == "diago" || language == "uml" || language == "mermaid") &&
-        !element_has_class(child, diagram_viewport_class) &&
-        direct_svg_child(child) is Some(_) {
-        candidates.push(child)
-      }
-      // A diagram wrapper owns one direct SVG. Treat it as a scan boundary so
-      // transcript refreshes never walk the generated SVG or injected controls.
-    } else {
-      collect_diagram_viewport_candidates(child, candidates)
+  for wrapper in root.query_selector_all(".\{diagram_wrapper_class}") {
+    let language = element_attribute_or_empty(wrapper, "data-diagram-language")
+    if (language == "diago" || language == "uml" || language == "mermaid") &&
+      !element_has_class(wrapper, diagram_viewport_class) &&
+      !is_inside_diagram_wrapper(wrapper, root) &&
+      direct_svg_child(wrapper) is Some(_) {
+      candidates.push(wrapper)
     }
   }
+}
+
+///|
+/// Whether another diagram wrapper stands between `wrapper` and `root`. A
+/// wrapper owns one direct SVG and everything beneath it, so nothing inside
+/// one — its generated SVG, the controls injected around it — is a diagram of
+/// this root's own.
+fn is_inside_diagram_wrapper(
+  wrapper : @rdom.Element,
+  root : @rdom.Element,
+) -> Bool {
+  let mut current = wrapper.get_parent_element()
+  while current is Some(ancestor) && !ancestor.is_same_node(root.as_node()) {
+    if element_has_class(ancestor, diagram_wrapper_class) {
+      return true
+    }
+    current = ancestor.get_parent_element()
+  }
+  false
 }
 
 ///|
@@ -298,20 +329,21 @@ fn mount_diagram_viewport(
   on_size_changed : () -> Unit,
   schedule_frame : (() -> Unit) -> () -> Unit,
   fill_container : Bool,
+  localization : @localization.Localization,
 ) -> DiagramViewportMountResult {
   guard direct_svg_child(wrapper) is Some(svg) else { return Skipped }
-  let result : Ref[DiagramViewportMountResult] = Ref(Skipped)
+  let mut result : DiagramViewportMountResult = Skipped
   let found = with_diagram_viewport_environment(wrapper, fallback_target, (
     owner_document,
     owner_window,
   ) => {
-    result.val = mount_diagram_viewport_in_environment(
+    result = mount_diagram_viewport_in_environment(
       wrapper, svg, owner_document, owner_window, on_size_changed, schedule_frame,
-      fill_container,
+      fill_container, localization,
     )
   })
   if found {
-    result.val
+    result
   } else {
     Skipped
   }
@@ -326,6 +358,7 @@ fn mount_diagram_viewport_in_environment(
   on_size_changed : () -> Unit,
   schedule_frame : (() -> Unit) -> () -> Unit,
   fill_container : Bool,
+  localization : @localization.Localization,
 ) -> DiagramViewportMountResult {
   let content = owner_document.create_element("div")
   content.set_attribute("class", diagram_content_class)
@@ -333,27 +366,25 @@ fn mount_diagram_viewport_in_environment(
   controls.set_attribute("class", diagram_controls_class)
   controls.set_attribute("role", "toolbar")
   let language = element_attribute_or_empty(wrapper, "data-diagram-language")
-  let diagram_name = match language {
-    "mermaid" => "Mermaid"
-    "uml" => "UML"
-    _ => "D2"
+  let (toolbar_message, interactive_message) = match language {
+    "mermaid" => (MermaidControls, InteractiveMermaid)
+    "uml" => (UmlControls, InteractiveUml)
+    _ => (D2Controls, InteractiveDiago)
   }
-  controls.set_attribute("aria-label", "\{diagram_name} diagram controls")
   let pan_button = create_diagram_button(
     owner_document,
     "moonbit-viewer-markdown-diagram-pan",
-    "Toggle pan mode",
     "codicon-move",
     pressed=false,
   )
   let zoom_out_button = create_diagram_button(
-    owner_document, "moonbit-viewer-markdown-diagram-zoom-out", "Zoom out", "codicon-zoom-out",
+    owner_document, "moonbit-viewer-markdown-diagram-zoom-out", "codicon-zoom-out",
   )
   let zoom_in_button = create_diagram_button(
-    owner_document, "moonbit-viewer-markdown-diagram-zoom-in", "Zoom in", "codicon-zoom-in",
+    owner_document, "moonbit-viewer-markdown-diagram-zoom-in", "codicon-zoom-in",
   )
   let fit_button = create_diagram_button(
-    owner_document, "moonbit-viewer-markdown-diagram-fit", "Fit diagram", "codicon-screen-normal",
+    owner_document, "moonbit-viewer-markdown-diagram-fit", "codicon-screen-normal",
   )
   controls.append_child(pan_button.as_node())
   controls.append_child(zoom_out_button.as_node())
@@ -361,10 +392,8 @@ fn mount_diagram_viewport_in_environment(
   controls.append_child(fit_button.as_node())
   let resize_handle = owner_document.create_element("div")
   resize_handle.set_attribute("class", diagram_resize_handle_class)
-  resize_handle.set_attribute("title", "Drag to resize")
   resize_handle.set_attribute("tabindex", "0")
   resize_handle.set_attribute("role", "separator")
-  resize_handle.set_attribute("aria-label", "Resize diagram")
   resize_handle.set_attribute("aria-orientation", "horizontal")
   let controller : MarkdownDiagramViewport = {
     wrapper,
@@ -414,13 +443,12 @@ fn mount_diagram_viewport_in_environment(
   }
   add_element_class(wrapper, diagram_viewport_class)
   wrapper.set_attribute("tabindex", "0")
-  wrapper.set_attribute(
-    "aria-label",
-    match language {
-      "mermaid" => "Interactive Mermaid diagram"
-      "uml" => "Interactive UML diagram"
-      _ => "Interactive Diago diagram"
-    },
+  controller.listeners.push(
+    localization.bind(language => {
+      controller.refresh_localized_labels(
+        language, toolbar_message, interactive_message,
+      )
+    }),
   )
   @base_browser.set_style_property(wrapper, "overflow", "hidden")
   @base_browser.set_style_property(content, "transform-origin", "0 0")
@@ -443,15 +471,15 @@ fn mount_diagram_viewport_in_environment(
     controller.dispose()
     return Failed
   }
-  let frame_pending = Ref(true)
+  let mut frame_pending = true
   let cancel_frame = schedule_frame(() => {
-    frame_pending.val = false
+    frame_pending = false
     controller.pending_frame = None
     if controller.active {
       controller.layout() |> ignore
     }
   })
-  if frame_pending.val {
+  if frame_pending {
     controller.pending_frame = Some(cancel_frame)
   } else {
     cancel_frame()
@@ -464,15 +492,12 @@ fn mount_diagram_viewport_in_environment(
 fn create_diagram_button(
   document : @rdom.Document,
   class_name : String,
-  label : String,
   icon_class : String,
   pressed? : Bool,
 ) -> @rdom.Element {
   let button = document.create_element("button")
   button.set_attribute("class", class_name)
   button.set_attribute("type", "button")
-  button.set_attribute("title", label)
-  button.set_attribute("aria-label", label)
   match pressed {
     Some(value) =>
       button.set_attribute("aria-pressed", if value { "true" } else { "false" })
@@ -483,6 +508,43 @@ fn create_diagram_button(
   icon.set_attribute("aria-hidden", "true")
   button.append_child(icon.as_node())
   button
+}
+
+///|
+fn MarkdownDiagramViewport::refresh_localized_labels(
+  self : MarkdownDiagramViewport,
+  language : @localization.Language,
+  toolbar_message : DiagramMessage,
+  interactive_message : DiagramMessage,
+) -> Unit {
+  guard self.active else { return }
+  self.controls.set_attribute(
+    "aria-label",
+    diagram_text(language, toolbar_message),
+  )
+  self.wrapper.set_attribute(
+    "aria-label",
+    diagram_text(language, interactive_message),
+  )
+  for
+    (button, message) in [
+      (self.pan_button, TogglePan),
+      (self.zoom_out_button, ZoomOut),
+      (self.zoom_in_button, ZoomIn),
+      (self.fit_button, FitDiagram),
+    ] {
+    let label = diagram_text(language, message)
+    button.set_attribute("title", label)
+    button.set_attribute("aria-label", label)
+  }
+  self.resize_handle.set_attribute(
+    "title",
+    diagram_text(language, DragToResize),
+  )
+  self.resize_handle.set_attribute(
+    "aria-label",
+    diagram_text(language, ResizeDiagram),
+  )
 }
 
 ///|
@@ -553,8 +615,8 @@ fn MarkdownDiagramViewport::install_listeners(
     self.is_panning = true
     self.has_dragged = false
     self.pan_pointer_id = Some(@base_browser.mouse_event_pointer_id(mouse))
-    let client_x = Double::from_int(mouse.get_client_x())
-    let client_y = Double::from_int(mouse.get_client_y())
+    let client_x = mouse.get_client_x()
+    let client_y = mouse.get_client_y()
     self.start_x = client_x - self.translate_x
     self.start_y = client_y - self.translate_y
     self.previous_move_x = client_x
@@ -588,8 +650,8 @@ fn MarkdownDiagramViewport::install_listeners(
       } else {
         1.25
       },
-      Double::from_int(mouse.get_client_x()) - rect.get_left(),
-      Double::from_int(mouse.get_client_y()) - rect.get_top(),
+      mouse.get_client_x() - rect.get_left(),
+      mouse.get_client_y() - rect.get_top(),
     )
     |> ignore
   })
@@ -617,8 +679,8 @@ fn MarkdownDiagramViewport::install_listeners(
       let delta = -delta_y * diagram_zoom_factor * multiplier
       self.zoom_at_point(
         1.0 + delta,
-        Double::from_int(wheel.get_client_x()) - rect.get_left(),
-        Double::from_int(wheel.get_client_y()) - rect.get_top(),
+        wheel.get_client_x() - rect.get_left(),
+        wheel.get_client_y() - rect.get_top(),
       )
       |> ignore
     },
@@ -667,7 +729,7 @@ fn MarkdownDiagramViewport::install_listeners(
     }
     self.is_resizing = true
     self.resize_pointer_id = Some(@base_browser.mouse_event_pointer_id(mouse))
-    self.resize_start_y = Double::from_int(mouse.get_client_y())
+    self.resize_start_y = mouse.get_client_y()
     self.resize_start_height = rect.get_height()
   })
   self.listen(self.owner_window.as_event_target(), "pointermove", event => {
@@ -676,15 +738,17 @@ fn MarkdownDiagramViewport::install_listeners(
       return
     }
     let pointer_id = @base_browser.mouse_event_pointer_id(mouse)
-    if self.is_panning && self.pan_pointer_id == Some(pointer_id) {
+    if self.is_panning &&
+      self.pan_pointer_id is Some(captured) &&
+      captured == pointer_id {
       if mouse.get_buttons() == 0 {
         self.finish_pan(mouse)
         return
       }
       event.prevent_default()
       event.stop_propagation()
-      let client_x = Double::from_int(mouse.get_client_x())
-      let client_y = Double::from_int(mouse.get_client_y())
+      let client_x = mouse.get_client_x()
+      let client_y = mouse.get_client_y()
       let dx = client_x - self.previous_move_x
       let dy = client_y - self.previous_move_y
       if dx.abs() > diagram_drag_threshold || dy.abs() > diagram_drag_threshold {
@@ -697,7 +761,9 @@ fn MarkdownDiagramViewport::install_listeners(
       self.apply_transform()
       return
     }
-    if self.is_resizing && self.resize_pointer_id == Some(pointer_id) {
+    if self.is_resizing &&
+      self.resize_pointer_id is Some(captured) &&
+      captured == pointer_id {
       if mouse.get_buttons() == 0 {
         self.finish_resize()
         return
@@ -705,9 +771,7 @@ fn MarkdownDiagramViewport::install_listeners(
       event.prevent_default()
       event.stop_propagation()
       self.resize_to_height(
-        self.resize_start_height +
-        Double::from_int(mouse.get_client_y()) -
-        self.resize_start_y,
+        self.resize_start_height + mouse.get_client_y() - self.resize_start_y,
       )
       |> ignore
     }
@@ -715,12 +779,16 @@ fn MarkdownDiagramViewport::install_listeners(
   let finish_pointer_gesture = (event : @rdom.Event) => {
     guard event.to_mouse_event() is Some(mouse) else { return }
     let pointer_id = @base_browser.mouse_event_pointer_id(mouse)
-    if self.is_panning && self.pan_pointer_id == Some(pointer_id) {
+    if self.is_panning &&
+      self.pan_pointer_id is Some(captured) &&
+      captured == pointer_id {
       event.prevent_default()
       event.stop_propagation()
       self.finish_pan(mouse)
     }
-    if self.is_resizing && self.resize_pointer_id == Some(pointer_id) {
+    if self.is_resizing &&
+      self.resize_pointer_id is Some(captured) &&
+      captured == pointer_id {
       event.prevent_default()
       event.stop_propagation()
       self.finish_resize()
@@ -768,7 +836,7 @@ fn MarkdownDiagramViewport::listen(
   target : @rdom.EventTarget,
   event_type : String,
   listener : @rdom.Listener,
-  passive_false? : Bool = false,
+  passive_false~ : Bool = false,
 ) -> Unit {
   if passive_false {
     add_non_passive_event_listener(target, event_type, listener)
@@ -1102,7 +1170,7 @@ fn MarkdownDiagramViewport::acquire_body_cursor(
   if self.body_cursor_lease is Some(_) {
     return false
   }
-  let acquired = Ref(false)
+  let mut acquired = false
   with_document_body(self.owner_document, body => {
     let coordinator = body_cursor_coordinator_for(self.owner_document)
     if coordinator.active {
@@ -1117,10 +1185,10 @@ fn MarkdownDiagramViewport::acquire_body_cursor(
     }
     @base_browser.set_style_property(body, "cursor", "ns-resize")
     self.body_cursor_lease = Some(lease)
-    acquired.val = true
+    acquired = true
   })
   |> ignore
-  acquired.val
+  acquired
 }
 
 ///|

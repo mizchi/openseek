@@ -1,12 +1,13 @@
 ///|
 /// Current client/server protocol version. Both sides reject packets carrying a
 /// different version.
-fn protocol_version_impl() -> Int {
+fn protocol_version_impl() -> Int32 {
   6
 }
 
 ///|
 /// Structured error categories used on the wire.
+#derive(Eq, Debug)
 pub(all) enum ProtocolErrorCode {
   ProtocolInvalidJson
   ProtocolUnsupportedVersion
@@ -14,7 +15,7 @@ pub(all) enum ProtocolErrorCode {
   ProtocolInvalidPacket
   ProtocolInvalidUri
   ProtocolProviderError
-} derive(Eq, Debug)
+}
 
 ///|
 /// Debug label that keeps the local enum prefix visible.
@@ -33,41 +34,46 @@ pub fn ProtocolErrorCode::label(self : ProtocolErrorCode) -> String {
 /// Remote protocol error packet payload. `request_id` correlates failures to a
 /// request; `provider_code` preserves lower-level filesystem/provider
 /// categories.
+#derive(Debug)
 pub struct ProtocolError {
   code : ProtocolErrorCode
   message : String
   request_id : String
   provider_code : String
-} derive(Debug)
+}
 
 ///|
 /// Request addressed only by document URI.
+#derive(Debug)
 pub(all) struct DocumentRequest {
   id : String
   uri : @base_common.Uri
-} derive(Debug)
+}
 
 ///|
 /// Request addressed by URI, expected document revision, and UTF-16 offset.
 /// Servers use the revision to drop stale feature requests.
+#derive(Debug)
 pub(all) struct DocumentPositionRequest {
   id : String
   uri : @base_common.Uri
   document_revision : String
-  offset : Int
-} derive(Debug)
+  offset : Int32
+}
 
 ///|
 /// Request addressed by URI and expected document revision, for whole-document
 /// feature refreshes.
+#derive(Debug)
 pub(all) struct DocumentRevisionRequest {
   id : String
   uri : @base_common.Uri
   document_revision : String
-} derive(Debug)
+}
 
 ///|
 /// Browser-to-server request packet variants.
+#derive(Debug)
 pub(all) enum ClientPacket {
   ResolveDirectory(DocumentRequest)
   OpenDocument(DocumentRequest)
@@ -79,83 +85,93 @@ pub(all) enum ClientPacket {
   DocumentSymbols(DocumentRevisionRequest)
   ListHostDirectory(HostPathRequest)
   SwitchWorkspace(HostPathRequest)
-} derive(Debug)
+}
 
 ///|
 /// Loaded or changed document payload from the remote server.
+#derive(Debug)
 pub(all) struct DocumentPayload {
   id : String
   document : @workspace.DocumentSnapshot
-} derive(Debug)
+}
 
 ///|
 /// One stat for the requested directory URI with exactly one level of
 /// `children` resolved; nested directories arrive with `children: None`.
+#derive(Debug)
 pub(all) struct DirectoryResolvedPayload {
   id : String
   stat : @workspace.WorkspaceStat
-} derive(Debug)
+}
 
 ///|
 /// Server-initiated diagnostics push for a URI at a document revision. The
 /// backend publishes these from `moon check` runs, so the packet carries no
 /// request id.
+#derive(Debug)
 pub(all) struct DiagnosticsPayload {
   uri : @base_common.Uri
   revision : String
   diagnostics : Array[@language.Diagnostic]
-} derive(Debug)
+}
 
 ///|
 /// Hover response for a specific URI, document revision, and request id.
+#derive(Debug)
 pub(all) struct HoverResultPayload {
   id : String
   uri : @base_common.Uri
   revision : String
   hover : @language.Hover?
-} derive(Debug)
+}
 
 ///|
 /// Definition response for a specific URI, document revision, and request id.
+#derive(Debug)
 pub(all) struct DefinitionResultPayload {
   id : String
   uri : @base_common.Uri
   revision : String
   locations : Array[@language.Location]
-} derive(Debug)
+}
 
 ///|
 /// A reference location enriched by the server with one-based line/column
 /// and the text of the containing line, so clients can list cross-file
 /// references without fetching file contents.
+#derive(Debug)
 pub(all) struct ReferenceItem {
   uri : @base_common.Uri
   range : @base_common.Range
-  line : Int
-  column : Int
+  line : Int32
+  column : Int32
   line_text : String
-} derive(Debug)
+  is_test : Bool?
+}
 
 ///|
 /// References response for a specific URI and document revision.
+#derive(Debug)
 pub(all) struct ReferencesResultPayload {
   id : String
   uri : @base_common.Uri
   revision : String
   references : Array[ReferenceItem]
-} derive(Debug)
+}
 
 ///|
 /// Document symbols response for a specific URI and document revision.
+#derive(Debug)
 pub(all) struct DocumentSymbolsResultPayload {
   id : String
   uri : @base_common.Uri
   revision : String
   symbols : Array[@language.DocumentSymbol]
-} derive(Debug)
+}
 
 ///|
 /// Server-to-browser response, event, and error packet variants.
+#derive(Debug)
 pub(all) enum ServerPacket {
   DirectoryResolved(DirectoryResolvedPayload)
   DocumentLoaded(DocumentPayload)
@@ -168,36 +184,39 @@ pub(all) enum ServerPacket {
   HostDirectoryListed(HostDirectoryListedPayload)
   WorkspaceSwitched(WorkspaceSwitchedPayload)
   RemoteError(ProtocolError)
-} derive(Debug)
+}
 
 ///|
 /// Client-packet decode result that preserves structured protocol errors.
+#derive(Debug)
 pub enum ClientPacketDecodeResult {
   DecodedClientPacket(ClientPacket)
   ClientPacketDecodeError(ProtocolError)
-} derive(Debug)
+}
 
 ///|
 /// Server-packet decode result that preserves structured protocol errors.
+#derive(Debug)
 pub enum ServerPacketDecodeResult {
   DecodedServerPacket(ServerPacket)
   ServerPacketDecodeError(ProtocolError)
-} derive(Debug)
+}
 
 ///|
 /// Version-negotiation result used before opening a long-lived connection.
+#derive(Debug)
 pub enum ProtocolNegotiation {
-  ProtocolAccepted(Int)
+  ProtocolAccepted(Int32)
   ProtocolRejected(ProtocolError)
-} derive(Debug)
+}
 
 ///|
 /// Builds a protocol error, defaulting an empty message to the wire code.
 pub fn ProtocolError::ProtocolError(
   code : ProtocolErrorCode,
   message : String,
-  request_id? : String = "",
-  provider_code? : String = "",
+  request_id~ : String = "",
+  provider_code~ : String = "",
 ) -> ProtocolError {
   let message = if message == "" { code.to_string() } else { message }
   { code, message, request_id, provider_code, }
@@ -208,7 +227,7 @@ pub fn ProtocolError::ProtocolError(
 /// the provider error code.
 pub fn ProtocolError::from_file_system_error(
   error : @workspace.FileSystemProviderError,
-  request_id? : String = "",
+  request_id~ : String = "",
 ) -> ProtocolError {
   ProtocolError(
     ProtocolProviderError,
@@ -248,7 +267,7 @@ pub fn ProtocolErrorCode::from_string(code : String) -> ProtocolErrorCode {
 
 ///|
 /// Accepts only the exact current protocol version.
-fn negotiate_protocol_version_impl(version : Int) -> ProtocolNegotiation {
+fn negotiate_protocol_version_impl(version : Int32) -> ProtocolNegotiation {
   if version == protocol_version() {
     ProtocolAccepted(version)
   } else {
@@ -841,7 +860,7 @@ fn parse_source_document(value : Json, id : String) -> ProtocolDocumentResult {
 ///|
 fn document_request_json(kind : String, request : DocumentRequest) -> Json {
   let fields = packet_fields(kind, request.id)
-  fields["uri"] = request.uri.to_string().to_json()
+  fields["uri"] = Json(request.uri.to_string())
   Json(fields)
 }
 
@@ -851,9 +870,9 @@ fn position_request_json(
   request : DocumentPositionRequest,
 ) -> Json {
   let fields = packet_fields(kind, request.id)
-  fields["uri"] = request.uri.to_string().to_json()
-  fields["documentRevision"] = request.document_revision.to_json()
-  fields["offset"] = request.offset.to_json()
+  fields["uri"] = Json(request.uri.to_string())
+  fields["documentRevision"] = Json(request.document_revision)
+  fields["offset"] = Json(request.offset)
   Json(fields)
 }
 
@@ -863,8 +882,8 @@ fn revision_request_json(
   request : DocumentRevisionRequest,
 ) -> Json {
   let fields = packet_fields(kind, request.id)
-  fields["uri"] = request.uri.to_string().to_json()
-  fields["documentRevision"] = request.document_revision.to_json()
+  fields["uri"] = Json(request.uri.to_string())
+  fields["documentRevision"] = Json(request.document_revision)
   Json(fields)
 }
 
@@ -887,9 +906,9 @@ fn directory_resolved_json(payload : DirectoryResolvedPayload) -> Json {
 /// the decoder can tell "not resolved" (`None`) from "empty" (`[]`).
 fn workspace_stat_json(stat : @workspace.WorkspaceStat) -> Json {
   let fields : Map[String, Json] = {
-    "uri": stat.uri.to_string().to_json(),
-    "name": stat.name.to_json(),
-    "kind": stat.kind.to_string().to_json(),
+    "uri": Json(stat.uri.to_string()),
+    "name": Json(stat.name),
+    "kind": Json(stat.kind.to_string()),
   }
   if stat.children is Some(children) {
     fields["children"] = Json(children.map(workspace_stat_json))
@@ -931,8 +950,8 @@ fn parse_workspace_stat(value : Json) -> @workspace.WorkspaceStat? {
 ///|
 fn diagnostics_payload_json(payload : DiagnosticsPayload) -> Json {
   let fields = packet_fields("Diagnostics", "")
-  fields["uri"] = payload.uri.to_string().to_json()
-  fields["documentRevision"] = payload.revision.to_json()
+  fields["uri"] = Json(payload.uri.to_string())
+  fields["documentRevision"] = Json(payload.revision)
   fields["diagnostics"] = Json(payload.diagnostics.map(diagnostic_json))
   Json(fields)
 }
@@ -940,11 +959,11 @@ fn diagnostics_payload_json(payload : DiagnosticsPayload) -> Json {
 ///|
 fn hover_result_json(payload : HoverResultPayload) -> Json {
   let fields = packet_fields("HoverResult", payload.id)
-  fields["uri"] = payload.uri.to_string().to_json()
-  fields["documentRevision"] = payload.revision.to_json()
+  fields["uri"] = Json(payload.uri.to_string())
+  fields["documentRevision"] = Json(payload.revision)
   fields["hover"] = match payload.hover {
     Some(hover) => hover_json(hover)
-    None => Json::null()
+    None => null
   }
   Json(fields)
 }
@@ -952,8 +971,8 @@ fn hover_result_json(payload : HoverResultPayload) -> Json {
 ///|
 fn definition_result_json(payload : DefinitionResultPayload) -> Json {
   let fields = packet_fields("DefinitionResult", payload.id)
-  fields["uri"] = payload.uri.to_string().to_json()
-  fields["documentRevision"] = payload.revision.to_json()
+  fields["uri"] = Json(payload.uri.to_string())
+  fields["documentRevision"] = Json(payload.revision)
   fields["locations"] = Json(payload.locations.map(location_json))
   Json(fields)
 }
@@ -961,28 +980,32 @@ fn definition_result_json(payload : DefinitionResultPayload) -> Json {
 ///|
 fn references_result_json(payload : ReferencesResultPayload) -> Json {
   let fields = packet_fields("ReferencesResult", payload.id)
-  fields["uri"] = payload.uri.to_string().to_json()
-  fields["documentRevision"] = payload.revision.to_json()
+  fields["uri"] = Json(payload.uri.to_string())
+  fields["documentRevision"] = Json(payload.revision)
   fields["references"] = Json(payload.references.map(reference_item_json))
   Json(fields)
 }
 
 ///|
 fn reference_item_json(item : ReferenceItem) -> Json {
-  {
-    "uri": item.uri.to_string().to_json(),
+  let fields : Map[String, Json] = {
+    "uri": Json(item.uri.to_string()),
     "range": range_json(item.range),
-    "line": item.line.to_json(),
-    "column": item.column.to_json(),
-    "lineText": item.line_text.to_json(),
+    "line": Json(item.line),
+    "column": Json(item.column),
+    "lineText": Json(item.line_text),
   }
+  if item.is_test is Some(value) {
+    fields["is_test"] = Json(value)
+  }
+  Json(fields)
 }
 
 ///|
 fn document_symbols_result_json(payload : DocumentSymbolsResultPayload) -> Json {
   let fields = packet_fields("DocumentSymbolsResult", payload.id)
-  fields["uri"] = payload.uri.to_string().to_json()
-  fields["documentRevision"] = payload.revision.to_json()
+  fields["uri"] = Json(payload.uri.to_string())
+  fields["documentRevision"] = Json(payload.revision)
   fields["symbols"] = Json(payload.symbols.map(document_symbol_json))
   Json(fields)
 }
@@ -998,12 +1021,12 @@ fn error_packet_json(error : ProtocolError) -> Json {
 /// JSON error payload used inside `RemoteError` server packets.
 pub impl ToJson for ProtocolError with fn to_json(self) {
   let fields : Map[String, Json] = {
-    "code": self.code.to_string().to_json(),
-    "message": self.message.to_json(),
-    "requestId": self.request_id.to_json(),
+    "code": Json(self.code.to_string()),
+    "message": Json(self.message),
+    "requestId": Json(self.request_id),
   }
   if self.provider_code != "" {
-    fields["providerCode"] = self.provider_code.to_json()
+    fields["providerCode"] = Json(self.provider_code)
   }
   Json(fields)
 }
@@ -1011,11 +1034,11 @@ pub impl ToJson for ProtocolError with fn to_json(self) {
 ///|
 fn packet_fields(kind : String, id : String) -> Map[String, Json] {
   let fields : Map[String, Json] = {
-    "version": protocol_version().to_json(),
-    "type": kind.to_json(),
+    "version": Json(protocol_version()),
+    "type": Json(kind),
   }
   if id != "" {
-    fields["id"] = id.to_json()
+    fields["id"] = Json(id)
   }
   fields
 }
@@ -1024,11 +1047,11 @@ fn packet_fields(kind : String, id : String) -> Map[String, Json] {
 fn diagnostic_json(diagnostic : @language.Diagnostic) -> Json {
   let fields : Map[String, Json] = {
     "range": range_json(diagnostic.range),
-    "severity": diagnostic.severity.label().to_json(),
-    "message": diagnostic.message.to_json(),
+    "severity": Json(diagnostic.severity.label()),
+    "message": Json(diagnostic.message),
   }
   if diagnostic.tags is Some(tags) {
-    fields["tags"] = Json(tags.map(tag => tag.label().to_json()))
+    fields["tags"] = Json(tags.map(tag => Json(tag.label())))
   }
   Json(fields)
 }
@@ -1036,8 +1059,8 @@ fn diagnostic_json(diagnostic : @language.Diagnostic) -> Json {
 ///|
 fn document_symbol_json(symbol : @language.DocumentSymbol) -> Json {
   {
-    "name": symbol.name.to_json(),
-    "kind": symbol.kind.to_json(),
+    "name": Json(symbol.name),
+    "kind": Json(symbol.kind),
     "range": range_json(symbol.range),
   }
 }
@@ -1053,17 +1076,21 @@ fn hover_json(hover : @language.Hover) -> Json {
 ///|
 fn hover_content_json(content : @language.HoverContent) -> Json {
   match content {
-    PlainText(text) => { "kind": Json("plaintext"), "value": text.to_json() }
-    Markdown(text) => { "kind": Json("markdown"), "value": text.to_json() }
+    PlainText(text) => { "kind": Json("plaintext"), "value": Json(text) }
+    Markdown(text) => { "kind": Json("markdown"), "value": Json(text) }
   }
 }
 
 ///|
 fn location_json(location : @language.Location) -> Json {
-  {
-    "uri": location.uri.to_string().to_json(),
+  let fields : Map[String, Json] = {
+    "uri": Json(location.uri.to_string()),
     "range": range_json(location.range),
   }
+  if location.is_test is Some(value) {
+    fields["is_test"] = Json(value)
+  }
+  Json(fields)
 }
 
 ///|
@@ -1071,10 +1098,10 @@ fn location_json(location : @language.Location) -> Json {
 /// (Location, DocumentSymbol, ReferenceItem).
 fn range_json(range : @base_common.Range) -> Json {
   {
-    "startLineNumber": range.start_line_number.to_json(),
-    "startColumn": range.start_column.to_json(),
-    "endLineNumber": range.end_line_number.to_json(),
-    "endColumn": range.end_column.to_json(),
+    "startLineNumber": Json(range.start_line_number),
+    "startColumn": Json(range.start_column),
+    "endLineNumber": Json(range.end_line_number),
+    "endColumn": Json(range.end_column),
   }
 }
 
@@ -1227,7 +1254,15 @@ fn parse_location(value : Json) -> @language.Location? {
       match (json_string_field(value, "uri"), json_field(value, "range")) {
         (Some(raw_uri), Some(range_json)) =>
           match (try_parse_uri(raw_uri), parse_range(range_json)) {
-            (Some(uri), Some(range)) => Some({ uri, range, })
+            (Some(uri), Some(range)) => {
+              let is_test = match json_field(value, "is_test") {
+                None => None
+                Some(True) => Some(true)
+                Some(False) => Some(false)
+                _ => return None
+              }
+              Some({ is_test, uri, range, })
+            }
             _ => None
           }
         _ => None
@@ -1238,25 +1273,14 @@ fn parse_location(value : Json) -> @language.Location? {
 
 ///|
 fn parse_reference_item(value : Json) -> ReferenceItem? {
-  match value {
-    Object(_) =>
-      match (json_string_field(value, "uri"), json_field(value, "range")) {
-        (Some(raw_uri), Some(range_json)) =>
-          match (try_parse_uri(raw_uri), parse_range(range_json)) {
-            (Some(uri), Some(range)) =>
-              Some({
-                uri,
-                range,
-                line: json_int_field(value, "line").unwrap_or(0),
-                column: json_int_field(value, "column").unwrap_or(0),
-                line_text: json_string_field(value, "lineText").unwrap_or(""),
-              })
-            _ => None
-          }
-        _ => None
-      }
-    _ => None
-  }
+  parse_location(value).map(location => {
+    uri: location.uri,
+    range: location.range,
+    is_test: location.is_test,
+    line: json_int_field(value, "line").unwrap_or(0),
+    column: json_int_field(value, "column").unwrap_or(0),
+    line_text: json_string_field(value, "lineText").unwrap_or(""),
+  })
 }
 
 ///|
@@ -1314,7 +1338,7 @@ fn json_string_field(value : Json, key : String) -> String? {
 }
 
 ///|
-fn json_int_field(value : Json, key : String) -> Int? {
+fn json_int_field(value : Json, key : String) -> Int32? {
   match json_field(value, key) {
     Some(Number(number, repr=_)) => Some(number.to_int())
     _ => None

@@ -1,11 +1,20 @@
-name = "bobzhang/inspect"
+name = "moonbitlang/inspect"
 
 version = "0.1.0"
 
 import {
-  "bobzhang/openseek@0.2.2",
-  "moonbitlang/async@0.21.0",
+  "moonbitlang/openseek@0.8.1",
 }
+
+readme = "README.md"
+
+repository = "https://github.com/moonbitlang/openseek"
+
+license = "Apache-2.0"
+
+keywords = [ "openseek", "session", "viewer" ]
+
+description = "Web viewer for OpenSeek session logs: serves the session visualizer, live with --watch; run it with `moonx moonbitlang/inspect`."
 
 preferred_target = "wasm"
 

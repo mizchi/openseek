@@ -41,8 +41,8 @@ fn flush_cancellations(scheduled : Array[ScheduledCancellation]) -> Unit {
 
 ///|
 test "None" {
-  let first = CancellationToken::none()
-  let second = CancellationToken::none()
+  let first = @language.CancellationToken::none()
+  let second = @language.CancellationToken::none()
   assert_false(first.is_cancellation_requested())
   assert_true(physical_equal(first, second))
   let count = Ref(0)
@@ -91,23 +91,23 @@ test "cancel happens only once" {
   let source = @language.CancellationTokenSource()
   let token = source.token()
   assert_false(token.is_cancellation_requested())
-  let cancel_count = Ref(0)
-  let observed_cancelled = Ref(false)
+  let mut cancel_count = 0
+  let mut observed_cancelled = false
   token.on_cancellation_requested(() => {
-    observed_cancelled.val = token.is_cancellation_requested()
-    cancel_count.val += 1
+    observed_cancelled = token.is_cancellation_requested()
+    cancel_count += 1
   })
   |> ignore
   source.cancel()
   source.cancel()
-  assert_eq(cancel_count.val, 1)
-  assert_true(observed_cancelled.val)
+  assert_eq(cancel_count, 1)
+  assert_true(observed_cancelled)
 }
 
 ///|
 test "cancel calls all listeners" {
   let source = @language.CancellationTokenSource()
-  let order : Array[Int] = []
+  let order : Array[Int32] = []
   let subscriptions : Array[@base_common.Disposable] = []
   source
   .token()
@@ -145,8 +145,8 @@ test "token stays the same" {
   assert_true(physical_equal(canceled, canceled_before_read.token()))
   assert_true(
     physical_equal(
-      CancellationToken::cancelled(),
-      CancellationToken::cancelled(),
+      @language.CancellationToken::cancelled(),
+      @language.CancellationToken::cancelled(),
     ),
   )
 }
@@ -261,7 +261,7 @@ test "repeated dispose is harmless and detaches the parent" {
 
 ///|
 test "compatibility token remains directly cancellable" {
-  let token = CancellationToken::CancellationToken()
+  let token = @language.CancellationToken::CancellationToken()
   let count = Ref(0)
   token.on_cancellation_requested(() => count.val += 1) |> ignore
   token.cancel()

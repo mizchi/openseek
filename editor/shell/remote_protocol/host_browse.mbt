@@ -6,50 +6,55 @@
 ///|
 /// Request addressed by an absolute host filesystem path. An empty path asks
 /// the server to start from the current workspace root.
+#derive(Debug)
 pub(all) struct HostPathRequest {
   id : String
   path : String
-} derive(Debug)
+}
 
 ///|
 /// One child directory in a host filesystem listing. `is_workspace` marks
 /// directories that look like a repository root (a `moon.mod`,
 /// `moon.mod.json`, or `.git` entry).
+#derive(Debug, Eq)
 pub(all) struct HostDirectoryEntry {
   name : String
   path : String
   is_workspace : Bool
-} derive(Debug, Eq)
+}
 
 ///|
 /// One resolved host directory level: the absolute listed path, its parent
 /// (`None` at the filesystem root), and its child directories.
+#derive(Debug, Eq)
 pub(all) struct HostDirectoryListing {
   path : String
   parent : String?
   entries : Array[HostDirectoryEntry]
-} derive(Debug, Eq)
+}
 
 ///|
 /// Response payload for `ListHostDirectory`.
+#derive(Debug)
 pub(all) struct HostDirectoryListedPayload {
   id : String
   listing : HostDirectoryListing
-} derive(Debug)
+}
 
 ///|
 /// The served workspace root changed. Carries the requester's id on the
 /// direct response and an empty id on the broadcast to every other session.
+#derive(Debug)
 pub(all) struct WorkspaceSwitchedPayload {
   id : String
   root : String
   name : String
-} derive(Debug)
+}
 
 ///|
 fn host_path_request_json(kind : String, request : HostPathRequest) -> Json {
   let fields = packet_fields(kind, request.id)
-  fields["path"] = request.path.to_json()
+  fields["path"] = Json(request.path)
   Json(fields)
 }
 
@@ -77,9 +82,9 @@ fn decode_host_path_client(
 /// parent" from an empty string.
 fn host_directory_listed_json(payload : HostDirectoryListedPayload) -> Json {
   let fields = packet_fields("HostDirectoryListed", payload.id)
-  fields["path"] = payload.listing.path.to_json()
+  fields["path"] = Json(payload.listing.path)
   if payload.listing.parent is Some(parent) {
-    fields["parent"] = parent.to_json()
+    fields["parent"] = Json(parent)
   }
   fields["entries"] = Json(
     payload.listing.entries.map(host_directory_entry_json),
@@ -90,9 +95,9 @@ fn host_directory_listed_json(payload : HostDirectoryListedPayload) -> Json {
 ///|
 fn host_directory_entry_json(entry : HostDirectoryEntry) -> Json {
   {
-    "name": entry.name.to_json(),
-    "path": entry.path.to_json(),
-    "isWorkspace": entry.is_workspace.to_json(),
+    "name": Json(entry.name),
+    "path": Json(entry.path),
+    "isWorkspace": Json(entry.is_workspace),
   }
 }
 
@@ -147,8 +152,8 @@ fn parse_host_directory_entry(value : Json) -> HostDirectoryEntry? {
 ///|
 fn workspace_switched_json(payload : WorkspaceSwitchedPayload) -> Json {
   let fields = packet_fields("WorkspaceSwitched", payload.id)
-  fields["root"] = payload.root.to_json()
-  fields["name"] = payload.name.to_json()
+  fields["root"] = Json(payload.root)
+  fields["name"] = Json(payload.name)
   Json(fields)
 }
 

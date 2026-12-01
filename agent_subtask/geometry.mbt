@@ -27,17 +27,11 @@ pub async fn resolve_geometry(
   guard probe.exit_code == 0 else {
     return Err("subtask needs a git repository: \{probe.output.trim()}")
   }
-  let lines = probe.output
-    .trim()
-    .to_owned()
-    .split("\n")
-    .map(l => l.to_owned())
-    .collect()
-  guard lines.length() == 2 else {
+  guard probe.output.trim().split("\n").collect() is [toplevel, common] else {
     return Err("unexpected rev-parse output: \{probe.output}")
   }
-  let toplevel = canonical(lines[0])
-  let common = canonical(absolutize_against(lines[1], toplevel))
+  let toplevel = canonical(toplevel)
+  let common = canonical(absolutize_against(common.to_owned(), toplevel))
   let workspace = canonical(workspace_root)
   guard workspace == toplevel else {
     return Err(
@@ -72,23 +66,23 @@ pub fn Geometry::worker_deny_roots(self : Geometry) -> Array[String] {
 /// A registry is shared by every worktree of a repository. Bind lifecycle
 /// actions to the worktree that provisioned the worker so an action invoked
 /// from a sibling worktree cannot merge or discard another worktree's slice.
-/// The exact path is safe for schema-v1 entries because provision has always
-/// created workers at `<integration-root>/.worktrees/<name>`.
+/// The exact path is safe for schema-v1 entries because provision creates
+/// workers at `<integration-root>/.worktrees/<name>--<nonce>` (and, before
+/// that, at `<integration-root>/.worktrees/<name>`).
 pub fn Geometry::is_integration_target_for(
   self : Geometry,
   entry : SubtaskEntry,
 ) -> Bool {
-  entry.worker_root == "\{self.origin_root}/.worktrees/\{entry.name}"
+  let worktrees = "\{self.origin_root}/.worktrees"
+  entry.worker_root == "\{worktrees}/\{entry.name}--\{entry.nonce}" ||
+  entry.worker_root == "\{worktrees}/\{entry.name}"
 }
 
 ///|
 /// realpath when possible; lexical normalization otherwise (a nonexistent
 /// path cannot be part of live geometry, but error messages still read).
 async fn canonical(path : StringView) -> String {
-  let real = @fs.realpath(path) catch {
-    error if @async.is_being_cancelled() => raise error
-    _ => path.to_owned()
-  }
+  let real = @fs.realpath(path) catch { _ => path.to_owned() }
   @workspace_path.strip_trailing_slash(real)
 }
 

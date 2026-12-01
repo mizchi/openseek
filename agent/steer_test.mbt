@@ -2,7 +2,7 @@
 /// A one-request DeepSeek stand-in for steering tests: asserts the request
 /// carries both the original task and the steered text as user messages, then
 /// streams a plain content answer so the turn finishes without tool calls.
-async fn steer_test_server(group : @async.TaskGroup[Unit]) -> String? {
+async fn steer_test_server(group : @async.TaskGroup) -> String? {
   serve_chat_completions(
     group,
     "local TCP bind unavailable; skipping steer test",
@@ -17,8 +17,10 @@ async fn steer_test_server(group : @async.TaskGroup[Unit]) -> String? {
       conn.send_response(200, "OK", extra_headers={
         "Content-Type": "text/event-stream",
       })
-      conn.write("data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n")
-      conn.write("data: [DONE]\n\n")
+      conn.text.write(
+        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+      )
+      conn.text.write("data: [DONE]\n\n")
     },
   )
 }
@@ -32,7 +34,18 @@ async test "queued steering is folded in at the next step boundary" {
     // Steer before the turn starts: the loop drains the steering queue at
     // its first step boundary, so the steered text must reach the model
     // alongside the task (the mock server asserts both are in the body).
-    runtime.queue_steer(Prompt("also rename the file"))
+    runtime.queue_steer(
+      Prompt(
+        Content([Text("also rename the file")]),
+        submission_id=Some("steer-1"),
+      ),
+    )
+    runtime.queue_steer(
+      Prompt(
+        Content([Text("also rename the file")]),
+        submission_id=Some("steer-2"),
+      ),
+    )
     let session = @agent_session.Session(
       SessionId("steer-test"),
       system_prompt="system",
@@ -46,25 +59,31 @@ async test "queued steering is folded in at the next step boundary" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="do the task",
+      content=Content([Text("do the task")]),
       append_item=(session, item) => session.append(item),
       max_steps=2,
       api_url=url,
       tools~,
     )
-    // The steered text is durably part of the conversation: task, steer,
+    // The steered text is durably part of the conversation: task, two identical steers,
     // final response, then the terminal seal.
     let events = result.events()
-    assert_eq(events.length(), 4)
+    assert_eq(events.length(), 5)
     guard events[0].item() is User(task) else { fail("expected task event") }
-    assert_eq(task.content(), "do the task")
+    assert_eq(task.content().text(), "do the task")
     guard events[1].item() is User(steer) else { fail("expected steer event") }
-    assert_eq(steer.content(), "also rename the file")
-    guard events[2].item() is Assistant(response) else {
+    assert_eq(steer.content().text(), "also rename the file")
+    assert_eq(steer.submission_id(), Some("steer-1"))
+    guard events[2].item() is User(second) else {
+      fail("expected second steer")
+    }
+    assert_eq(second.content(), steer.content())
+    assert_eq(second.submission_id(), Some("steer-2"))
+    guard events[3].item() is Assistant(response) else {
       fail("expected durable final response")
     }
     assert_eq(response.content(), "ok")
-    guard events[3].item() is Terminal(Finished(answer)) else {
+    guard events[4].item() is Terminal(Finished(answer)) else {
       fail("expected finished terminal")
     }
     assert_eq(answer, "ok")
@@ -77,7 +96,7 @@ async test "queued steering is folded in at the next step boundary" {
 /// without the pending steer would have finished the turn. The second
 /// request must carry the steer and gets the real final answer.
 async fn override_test_server(
-  group : @async.TaskGroup[Unit],
+  group : @async.TaskGroup,
   runtime : @agent_runtime.AgentRuntime,
   skip_message : String,
   steer : @agent_runtime.SteerInput,
@@ -97,7 +116,7 @@ async fn override_test_server(
     if requests == 1 {
       // The steer arrives while this "final" call is in flight.
       runtime.queue_steer(steer)
-      conn.write(
+      conn.text.write(
         "data: {\"choices\":[{\"delta\":{\"content\":\"draft answer\"}}]}\n\n",
       )
     } else {
@@ -105,11 +124,11 @@ async fn override_test_server(
         assert_true(request_body.contains(fragment), msg=fragment)
       }
       assert_true(request_body.contains("draft answer"))
-      conn.write(
+      conn.text.write(
         "data: {\"choices\":[{\"delta\":{\"content\":\"\{final_answer}\"}}]}\n\n",
       )
     }
-    conn.write("data: [DONE]\n\n")
+    conn.text.write("data: [DONE]\n\n")
   })
 }
 
@@ -121,7 +140,7 @@ async test "a steer racing the final call keeps the turn alive" {
         group,
         runtime,
         "local TCP bind unavailable; skipping override test",
-        Prompt("actually, make it rhyme"),
+        Prompt(Content([Text("actually, make it rhyme")]), submission_id=None),
         expected=["actually, make it rhyme"],
         final_answer="rhymed answer",
       )
@@ -139,7 +158,7 @@ async test "a steer racing the final call keeps the turn alive" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="write a poem",
+      content=Content([Text("write a poem")]),
       append_item=(session, item) => session.append(item),
       max_steps=3,
       api_url=url,
@@ -155,7 +174,7 @@ async test "a steer racing the final call keeps the turn alive" {
     }
     assert_eq(draft.content(), "draft answer")
     guard events[2].item() is User(steer) else { fail("expected steer event") }
-    assert_eq(steer.content(), "actually, make it rhyme")
+    assert_eq(steer.content().text(), "actually, make it rhyme")
     guard events[3].item() is Assistant(response) else {
       fail("expected durable final response")
     }
@@ -185,7 +204,7 @@ async test "inject racing the final call keeps the turn alive" {
         group,
         runtime,
         "local TCP bind unavailable; skipping inject test",
-        Command(context),
+        Prompt(Content([Text(context)]), submission_id=Some("command-context")),
         expected=["<user_shell_command>", "<command>", "exit=0", "_build"],
         final_answer="contextual answer",
       )
@@ -203,7 +222,7 @@ async test "inject racing the final call keeps the turn alive" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="inspect files",
+      content=Content([Text("inspect files")]),
       append_item=(session, item) => session.append(item),
       max_steps=3,
       api_url=url,
@@ -218,7 +237,8 @@ async test "inject racing the final call keeps the turn alive" {
     guard events[2].item() is User(inject_message) else {
       fail("expected inject")
     }
-    assert_eq(inject_message.content(), context)
+    assert_eq(inject_message.content().text(), context)
+    assert_eq(inject_message.submission_id(), Some("command-context"))
     guard events[3].item() is Assistant(response) else {
       fail("expected durable final response")
     }
@@ -236,8 +256,10 @@ async test "blank steering input is dropped at the boundary" {
     guard steer_test_server(group) is Some(url) else { return }
     let runtime = @agent_runtime.AgentRuntime()
     let scope = @agent_runtime.AgentTaskScope(group)
-    runtime.queue_steer(Prompt("   "))
-    runtime.queue_steer(Prompt("also rename the file"))
+    runtime.queue_steer(Prompt(Content([Text("   ")]), submission_id=None))
+    runtime.queue_steer(
+      Prompt(Content([Text("also rename the file")]), submission_id=None),
+    )
     let session = @agent_session.Session(
       SessionId("steer-blank"),
       system_prompt="system",
@@ -248,7 +270,7 @@ async test "blank steering input is dropped at the boundary" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="do the task",
+      content=Content([Text("do the task")]),
       append_item=(session, item) => session.append(item),
       max_steps=2,
       api_url=url,
@@ -282,9 +304,9 @@ fn log_event(entry : Json) -> String {
 
 ///|
 async fn reasoning_log_test_server(
-  group : @async.TaskGroup[Unit],
-) -> (String, Ref[Int])? {
-  let hits : Ref[Int] = { val: 0, }
+  group : @async.TaskGroup,
+) -> (String, Ref[Int32])? {
+  let hits : Ref[Int32] = { val: 0, }
   let url = serve_chat_completions(
     group,
     "local TCP bind unavailable; skipping reasoning log test",
@@ -297,21 +319,21 @@ async fn reasoning_log_test_server(
       if hits.val == 1 {
         // The first attempt dies after visible output; the agent's retry
         // boundary must keep that fragment transient.
-        conn.write(
+        conn.text.write(
           "data: {\"choices\":[{\"delta\":{\"content\":\"discarded\"}}]}\n\n",
         )
         return
       }
-      conn.write(
+      conn.text.write(
         "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"stream-retry:\"}}]}\n\n",
       )
-      conn.write(
+      conn.text.write(
         "data: {\"choices\":[{\"delta\":{\"reasoning_content\":\"reasoning-proof\"}}]}\n\n",
       )
-      conn.write(
+      conn.text.write(
         "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}],\"usage\":{\"prompt_tokens\":3,\"completion_tokens\":5,\"total_tokens\":8,\"prompt_cache_hit_tokens\":1,\"prompt_cache_miss_tokens\":2}}\n\n",
       )
-      conn.write("data: [DONE]\n\n")
+      conn.text.write("data: [DONE]\n\n")
     },
   )
   url.map(url => (url, hits))
@@ -403,10 +425,10 @@ async test "streaming reasoning deltas survive a stream retry and stay transient
 
 ///|
 async fn notice_test_server(
-  group : @async.TaskGroup[Unit],
+  group : @async.TaskGroup,
   runtime : @agent_runtime.AgentRuntime,
   notice : String,
-  finish_first? : Bool = false,
+  finish_first~ : Bool = false,
 ) -> String? {
   let mut requests = 0
   serve_chat_completions(
@@ -422,22 +444,22 @@ async fn notice_test_server(
         // A background job finishes mid-turn and pushes a notice.
         runtime.queue_steer(Notice(notice))
         if finish_first {
-          conn.write(
+          conn.text.write(
             "data: \{sse_tool_call("call_finish", "finish_test", 100_000)}\n\n",
           )
         } else {
-          conn.write(
+          conn.text.write(
             "data: {\"choices\":[{\"delta\":{\"content\":\"draft\"}}]}\n\n",
           )
         }
       } else {
         // The notice was delivered to the model as user-role content.
         assert_true(request_body.contains(notice))
-        conn.write(
+        conn.text.write(
           "data: {\"choices\":[{\"delta\":{\"content\":\"done\"}}]}\n\n",
         )
       }
-      conn.write("data: [DONE]\n\n")
+      conn.text.write("data: [DONE]\n\n")
     },
   )
 }
@@ -461,7 +483,7 @@ async test "a background notice steer is applied as a runtime notice" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="do a task",
+      content=Content([Text("do a task")]),
       append_item=(session, item) => session.append(item),
       max_steps=10,
       api_url=url,
@@ -510,7 +532,7 @@ async test "a runtime notice after a completion preserves the follow-up step" {
         SessionId("notice-after-completion"),
         system_prompt="system",
       ),
-      task="do a task",
+      content=Content([Text("do a task")]),
       append_item=(session, item) => session.append(item),
       max_steps=3,
       api_url=url,

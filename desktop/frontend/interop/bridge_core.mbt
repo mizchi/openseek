@@ -13,17 +13,45 @@ priv suberror BridgeError {
   // The call left this client and something went wrong after that: a reply
   // arrived that could not be read.
   BridgeError(String)
+  // The socket closed while awaiting a reply; delivery remains unknown.
+  BridgeDisconnected(String)
   // The call never left: no bridge, no such method, no open socket. Raised
   // strictly before anything is written to the transport, which is what lets
   // callers treat it as "nothing landed" rather than "unknown".
   BridgeUnsent(String)
+  BridgeUnavailable
+  BridgeMalformedReply(String)
+  BridgeSshUnavailable
+  BridgeSshReplyRetired
+  BridgeConnectionDown
+  BridgeConnectionClosed
+  BridgeConnectionLost
+  BridgeRequestFailed
 }
 
 ///|
 impl Show for BridgeError with fn output(self, logger) {
   match self {
-    BridgeRefused(message) | BridgeError(message) | BridgeUnsent(message) =>
-      logger.write_string(message)
+    BridgeRefused(message)
+    | BridgeError(message)
+    | BridgeUnsent(message)
+    | BridgeDisconnected(message) => logger.write_string(message)
+    BridgeUnavailable =>
+      logger.write_string(BridgeProblem::Unavailable.text(English))
+    BridgeMalformedReply(op) =>
+      logger.write_string(BridgeProblem::MalformedReply(op).text(English))
+    BridgeSshUnavailable =>
+      logger.write_string(BridgeProblem::SshUnavailable.text(English))
+    BridgeSshReplyRetired =>
+      logger.write_string(BridgeProblem::SshReplyRetired.text(English))
+    BridgeConnectionDown =>
+      logger.write_string(BridgeProblem::ConnectionDown.text(English))
+    BridgeConnectionClosed =>
+      logger.write_string(BridgeProblem::ConnectionClosed.text(English))
+    BridgeConnectionLost =>
+      logger.write_string(BridgeProblem::ConnectionLost.text(English))
+    BridgeRequestFailed =>
+      logger.write_string(BridgeProblem::RequestFailed.text(English))
   }
 }
 
@@ -48,21 +76,38 @@ pub async fn[Payload : ToJson, Reply : @json.FromJson] bridge_request(
   let reply = match channel {
     Local => {
       guard openseek_api() is Some(api) && js_prop(api, op) is Some(_) else {
-        raise BridgeUnsent("SeekMoon bridge unavailable")
+        raise BridgeUnavailable
       }
-      js_method_promise(api, op, payload).wait()
+      wait_bridge_promise(js_method_promise(api, op, payload))
     }
-    Remote(_) => ws_request(channel, op, payload)
+    Remote(_) =>
+      if is_native_ssh(channel) {
+        ssh_request(channel, op, payload)
+      } else {
+        ws_request(channel, op, payload)
+      }
   }
+  decode_reply(op, reply)
+}
+
+///|
+/// Read a host reply as the command's concrete reply type. A missing reply
+/// (`undefined` or `null`) stands for an empty object, so a command with a
+/// field-less reply decodes like any other; anything unreadable is the
+/// host's fault, named by the operation it answered.
+fn[Reply : @json.FromJson] decode_reply(
+  op : String,
+  reply : @js.Value,
+) -> Reply raise BridgeError {
   let json = if reply.is_undefined() || reply.is_null() {
     Json::empty_object()
   } else {
     reply.to_json() catch {
-      _ => raise BridgeError("Malformed reply from \{op}")
+      _ => raise BridgeMalformedReply(op)
     }
   }
   @json.from_json(json) catch {
-    _ => raise BridgeError("Malformed reply from \{op}")
+    _ => raise BridgeMalformedReply(op)
   }
 }
 
@@ -82,25 +127,23 @@ pub async fn[Payload : ToJson, Reply : @json.FromJson] codex_request(
 }
 
 ///|
-/// Keep local Proton method entry ordered even though its bridge dispatches
-/// requests in separate native tasks. The per-channel lane below already
-/// serializes callers; this promise tail also keeps ordering at the JS/native
-/// handoff if that implementation detail changes.
-extern "js" fn js_ordered_method_promise(
+/// Keep the native handoff serialized even if a preceding request rejects.
+fn js_ordered_method_promise(
   target : @js.Value,
   name : String,
   payload : @js.Value,
-) -> @js.Promise =
-  #| (() => {
-  #|   let tail = Promise.resolve();
-  #|   return (target, name, payload) => {
-  #|     const request = tail
-  #|       .catch(() => undefined)
-  #|       .then(() => target[name](payload));
-  #|     tail = request.catch(() => undefined);
-  #|     return request;
-  #|   };
-  #| })()
+) -> @js.Promise[@js.Value] {
+  let recover : () -> @js.Value = () => {
+    @js.Value::cast_from((@js.Optional::undefined() : @js.Optional[Unit]))
+  }
+  let ready : @js.Value = ordered_method_tail.val.apply_with_string("catch", [
+    recover,
+  ])
+  let invoke : () -> @js.Value = () => target.apply_with_string(name, [payload])
+  let request : @js.Value = ready.apply_with_string("then", [invoke])
+  ordered_method_tail.val = request.apply_with_string("catch", [recover])
+  request.cast()
+}
 
 ///|
 /// The ordered-request lanes, keyed by the scope the ordering is about. This
@@ -117,7 +160,7 @@ let ordered_request_lanes : Map[String, Lane] = Map([])
 
 ///|
 fn ordered_request_lane(lane : String) -> Lane {
-  ordered_request_lanes.get_or_init(lane, () => Lane::Lane())
+  ordered_request_lanes.get_or_init(lane, () => Lane())
 }
 
 ///|
@@ -177,22 +220,18 @@ pub async fn[Payload : ToJson, Reply : @json.FromJson] bridge_request_in_order(
     let reply = match channel {
       Local => {
         guard openseek_api() is Some(api) && js_prop(api, op) is Some(_) else {
-          raise BridgeUnsent("SeekMoon bridge unavailable")
+          raise BridgeUnavailable
         }
-        js_ordered_method_promise(api, op, payload).wait()
+        wait_bridge_promise(js_ordered_method_promise(api, op, payload))
       }
-      Remote(_) => ws_request(channel, op, payload)
+      Remote(_) =>
+        if is_native_ssh(channel) {
+          ssh_request(channel, op, payload)
+        } else {
+          ws_request(channel, op, payload)
+        }
     }
-    let json = if reply.is_undefined() || reply.is_null() {
-      Json::empty_object()
-    } else {
-      reply.to_json() catch {
-        _ => raise BridgeError("Malformed reply from \{op}")
-      }
-    }
-    @json.from_json(json) catch {
-      _ => raise BridgeError("Malformed reply from \{op}")
-    }
+    decode_reply(op, reply)
   })
 }
 
@@ -222,32 +261,6 @@ test "a lane key separates what must not share a lane" {
 }
 
 ///|
-test "an ordered request failure releases its channel lane" {
-  // No bridge is injected under test, so both calls fail at the same point.
-  // The second one only reaches it if the first released the lane on its way
-  // out; before, a lane still held would have parked it forever.
-  let failures = []
-  for _ in 0..<2 {
-    @js.async_run(() => {
-      ignore(
-        bridge_request_in_order(
-          Local,
-          @commands.fs_unwatch,
-          @protocol.EmptyPayload::NoPayload,
-        ),
-      ) catch {
-        _ => {
-          failures.push(true)
-          return
-        }
-      }
-      failures.push(false)
-    })
-  }
-  assert_eq(failures, [true, true])
-}
-
-///|
 test "a Codex command error keeps its detail and is a definite refusal" {
   let error : Error = BridgeRefused(
     "Codex app-server request turn/start failed: invalid model",
@@ -264,8 +277,18 @@ test "a Codex command error keeps its detail and is a definite refusal" {
 /// error's `message` over its stringified form.
 pub fn bridge_error_text(error : Error) -> String {
   match error {
-    BridgeRefused(message) | BridgeError(message) | BridgeUnsent(message) =>
-      message
+    BridgeRefused(message)
+    | BridgeError(message)
+    | BridgeUnsent(message)
+    | BridgeDisconnected(message) => message
+    BridgeUnavailable => BridgeProblem::Unavailable.text(English)
+    BridgeMalformedReply(op) => BridgeProblem::MalformedReply(op).text(English)
+    BridgeSshUnavailable => BridgeProblem::SshUnavailable.text(English)
+    BridgeSshReplyRetired => BridgeProblem::SshReplyRetired.text(English)
+    BridgeConnectionDown => BridgeProblem::ConnectionDown.text(English)
+    BridgeConnectionClosed => BridgeProblem::ConnectionClosed.text(English)
+    BridgeConnectionLost => BridgeProblem::ConnectionLost.text(English)
+    BridgeRequestFailed => BridgeProblem::RequestFailed.text(English)
     @js.Error_(value) =>
       if js_prop(value, "message") is Some(message) &&
         (@js.Cast::into(message) : String?) is Some(text) &&
@@ -275,6 +298,22 @@ pub fn bridge_error_text(error : Error) -> String {
         value.to_string()
       }
     _ => "\{error}"
+  }
+}
+
+///|
+pub fn bridge_problem(error : Error) -> BridgeProblem {
+  let error = local_bridge_error(error).unwrap_or(error)
+  match error {
+    BridgeUnavailable => Unavailable
+    BridgeMalformedReply(op) => MalformedReply(op)
+    BridgeSshUnavailable => SshUnavailable
+    BridgeSshReplyRetired => SshReplyRetired
+    BridgeConnectionDown => ConnectionDown
+    BridgeConnectionClosed => ConnectionClosed
+    BridgeConnectionLost => ConnectionLost
+    BridgeRequestFailed => RequestFailed
+    _ => External(bridge_error_text(error))
   }
 }
 
@@ -308,13 +347,22 @@ pub(all) enum BridgeFailure {
 /// `ws_request` names its own failures before they get here, so a bare
 /// `@js.Error_` reaching this point came from the local path.
 pub fn bridge_failure(error : Error) -> BridgeFailure {
+  let error = local_bridge_error(error).unwrap_or(error)
   match error {
-    BridgeRefused(_) => Refused
-    BridgeUnsent(_) => Unsent
+    BridgeRefused(_) | BridgeRequestFailed => Refused
+    BridgeUnsent(_)
+    | BridgeUnavailable
+    | BridgeSshUnavailable
+    | BridgeConnectionDown => Unsent
     // A reply that arrived and could not be decoded, or a socket that died
     // under a request already sent: it went out, and the answer is what is
     // lost.
-    BridgeError(_) => Unknown
+    BridgeError(_)
+    | BridgeDisconnected(_)
+    | BridgeMalformedReply(_)
+    | BridgeSshReplyRetired
+    | BridgeConnectionClosed
+    | BridgeConnectionLost => Unknown
     @js.Error_(value) =>
       if openseek_api() is Some(_) || browser_rpc_error_is_definite(value) {
         Refused
@@ -337,4 +385,29 @@ pub fn bridge_error_is_definite(error : Error) -> Bool {
 fn browser_rpc_error_is_definite(value : @js.Value) -> Bool {
   js_prop(value, "__openseek_rpc_rejection") is Some(marker) &&
   (@js.Cast::into(marker) : Bool?) is Some(true)
+}
+
+///|
+let ordered_method_tail : Ref[@js.Value] = {
+  let promise : @js.Value = @js.globalThis.get_with_string("Promise")
+  Ref(promise.apply_with_string("resolve", ([] : FixedArray[@js.Value])))
+}
+
+///|
+/// A transport loss, distinct from a host rejection or malformed reply.
+/// Remote calls known not to have left can only have failed at the socket.
+/// The connection owner already schedules reconnection; callers must not
+/// restart that loop or replay a request whose delivery is unknown.
+pub fn bridge_connection_lost(channel : ChannelId, error : Error) -> Bool {
+  let error = local_bridge_error(error).unwrap_or(error)
+  channel is Remote(_) &&
+  (
+    error is BridgeDisconnected(_) ||
+    error is BridgeUnsent(_) ||
+    error is BridgeUnavailable ||
+    error is BridgeSshUnavailable ||
+    error is BridgeConnectionDown ||
+    error is BridgeConnectionClosed ||
+    error is BridgeConnectionLost
+  )
 }

@@ -12,6 +12,21 @@ pub struct IntegrateOutcome {
 }
 
 ///|
+fn refused(entry : SubtaskEntry, reason : String) -> IntegrateOutcome {
+  { entry, result: "refused", detail: [reason], }
+}
+
+///|
+/// Whether a merge of exactly `commit_oid` is in progress in `origin`.
+async fn merge_in_progress_of(origin : String, commit_oid : String) -> Bool {
+  let merge_head = git_run(
+    ["rev-parse", "-q", "--verify", "MERGE_HEAD"],
+    cwd=origin,
+  )
+  merge_head.exit_code == 0 && merge_head.output.trim() == commit_oid
+}
+
+///|
 /// The merge flag set: hooks and signing neutralized, no rerere recording
 /// or autostash, ignored files protected, merge by EXACT commit OID.
 fn merge_args(entry : SubtaskEntry, commit_oid : String) -> Array[String] {
@@ -44,11 +59,17 @@ async fn reload_entry(
   entry : SubtaskEntry,
 ) -> SubtaskEntry {
   let (entries, _) = load_entries(common_git_dir)
-  match
-    entries.filter(e => e.name == entry.name && e.nonce == entry.nonce).last() {
-    Some(fresh) => fresh
-    None => entry
+  // Walk the registry BACK TO FRONT: the LAST matching record is the newest
+  // write and therefore what `filter(..).last()` returned, and the first hit
+  // ends the walk. `rev_iter` is a lazy back-to-front view, not a copy, so
+  // nothing is materialized on the way.
+  for candidate in entries.rev_iter() {
+    if candidate.name == entry.name && candidate.nonce == entry.nonce {
+      return candidate
+    }
   }
+  // No record matched (or the registry is empty): fall back to the snapshot.
+  entry
 }
 
 ///|
@@ -73,46 +94,35 @@ async fn integrate_locked(
 ) -> IntegrateOutcome {
   let entry = reload_entry(geometry.common_git_dir, entry)
   guard geometry.is_integration_target_for(entry) else {
-    return {
+    return refused(
       entry,
-      result: "refused",
-      detail: [
-        "subtask \{entry.name} belongs to a different worktree; integrate it from the worktree that launched it",
-      ],
-    }
+      "subtask \{entry.name} belongs to a different worktree; integrate it from the worktree that launched it",
+    )
   }
   guard entry.state is Committed && entry.commit_oid is Some(commit_oid) else {
-    return {
-      entry,
-      result: "refused",
-      detail: ["subtask \{entry.name} is not in a committed state"],
-    }
+    return refused(entry, "subtask \{entry.name} is not in a committed state")
   }
   // The branch must still point at the validated commit, and that commit
   // must descend from the recorded base.
   match git_require(["rev-parse", entry.branch], cwd=origin) {
     Ok(tip) =>
       if tip.trim() != commit_oid {
-        return {
+        return refused(
           entry,
-          result: "refused",
-          detail: [
-            "branch \{entry.branch} moved (\{tip.trim()} != validated \{commit_oid})",
-          ],
-        }
+          "branch \{entry.branch} moved (\{tip.trim()} != validated \{commit_oid})",
+        )
       }
-    Err(reason) => return { entry, result: "refused", detail: [reason], }
+    Err(reason) => return refused(entry, reason)
   }
   if git_run(
       ["merge-base", "--is-ancestor", entry.base_oid, commit_oid],
       cwd=origin,
     ).exit_code !=
     0 {
-    return {
+    return refused(
       entry,
-      result: "refused",
-      detail: ["\{commit_oid} does not descend from the recorded base"],
-    }
+      "\{commit_oid} does not descend from the recorded base",
+    )
   }
   // Origin gate: no staged changes, no unstaged changes to tracked files.
   // Gitlink dirt (a chronically-drifting submodule pointer) is carved out:
@@ -122,26 +132,19 @@ async fn integrate_locked(
     cwd=origin,
   )
   guard status.exit_code == 0 else {
-    return {
-      entry,
-      result: "refused",
-      detail: ["git status failed: \{status.output.trim()}"],
-    }
+    return refused(entry, "git status failed: \{status.output.trim()}")
   }
   for change in parse_status_z(status.output) {
     if change.kind != "??" {
-      return {
+      return refused(
         entry,
-        result: "refused",
-        detail: [
-          "the origin has uncommitted tracked changes (\{change.path}); commit or stash them before integrating",
-        ],
-      }
+        "the origin has uncommitted tracked changes (\{change.path}); commit or stash them before integrating",
+      )
     }
   }
   let head_before = match git_require(["rev-parse", "HEAD"], cwd=origin) {
     Ok(output) => output.trim().to_owned()
-    Err(reason) => return { entry, result: "refused", detail: [reason], }
+    Err(reason) => return refused(entry, reason)
   }
   let entry = { ..entry, origin_head_before: Some(head_before), }
   let _ = save_entry(geometry.common_git_dir, entry)
@@ -162,15 +165,7 @@ async fn integrate_locked(
     if merge_head.output.trim() == commit_oid &&
       unmerged.exit_code == 0 &&
       unmerged.output != "" {
-      let files : Array[String] = []
-      for
-        change in parse_status_z(
-          git_run(["status", "--porcelain=v1", "-z"], cwd=origin).output,
-        ) {
-        if change.kind.contains("U") && !files.contains(change.path) {
-          files.push(change.path)
-        }
-      }
+      let files = unmerged_paths(unmerged.output)
       let entry = { ..entry, state: Conflicted, conflict_paths: files.copy(), }
       let _ = save_entry(geometry.common_git_dir, entry)
       return {
@@ -187,11 +182,10 @@ async fn integrate_locked(
     if merge_head.output.trim() == commit_oid {
       let _ = git_run(["merge", "--abort"], cwd=origin)
     }
-    return {
+    return refused(
       entry,
-      result: "refused",
-      detail: ["merge did not complete cleanly: \{merge.output.trim()}"],
-    }
+      "merge did not complete cleanly: \{merge.output.trim()}",
+    )
   }
   // No merge in progress: either it completed or it never started.
   let head_after = git_run(["rev-parse", "HEAD"], cwd=origin)
@@ -207,11 +201,7 @@ async fn integrate_locked(
       detail: ["merged \{commit_oid} into \{head_after.output.trim()}"],
     }
   }
-  {
-    entry,
-    result: "refused",
-    detail: ["merge did not land: \{merge.output.trim()}"],
-  }
+  refused(entry, "merge did not land: \{merge.output.trim()}")
 }
 
 ///|
@@ -221,7 +211,7 @@ async fn integrate_locked(
 pub async fn discard(
   geometry : Geometry,
   entry : SubtaskEntry,
-) -> Result[Unit, String] {
+) -> Result[SubtaskEntry, String] {
   let origin = geometry.origin_root
   // Discard stays the destructive escape hatch for ANY non-terminal state
   // (it is the documented recovery for a crashed or cancelled child), but
@@ -236,17 +226,34 @@ pub async fn discard(
       "subtask \{entry.name} belongs to a different worktree; discard it from the worktree that launched it",
     )
   }
-  if entry.commit_oid is Some(commit_oid) {
-    let merge_head = git_run(
-      ["rev-parse", "-q", "--verify", "MERGE_HEAD"],
-      cwd=origin,
-    )
-    if merge_head.exit_code == 0 && merge_head.output.trim() == commit_oid {
-      return Err("a merge of this subtask is in progress; abort it first")
-    }
+  // A terminal entry's worktree is gone, and a newer slice may have reused
+  // its directory: never remove it again.
+  guard !entry.state.is_terminal() else {
+    return Err("subtask \{entry.name} is already \{Repr(entry.state)}")
+  }
+  if entry.commit_oid is Some(commit_oid) &&
+    merge_in_progress_of(origin, commit_oid) {
+    return Err("a merge of this subtask is in progress; abort it first")
   }
   remove_worktree_and_branch(origin, entry, force=true)
   let entry = { ..entry, state: Discarded, }
   let _ = save_entry(geometry.common_git_dir, entry)
-  Ok(())
+  Ok(entry)
+}
+
+///|
+/// Every path with an unmerged index entry in `git ls-files -u -z` output,
+/// add/add included: a record `<mode> <oid> <stage>\t<path>` per stage, the
+/// path being everything after the first tab (it may hold tabs).
+fn unmerged_paths(output : String) -> Array[String] {
+  let files : Array[String] = []
+  for record in output.split("\u{0}") {
+    guard record.find("\t") is Some(tab) else { continue }
+    let path = record.to_owned().exact_view(start=tab + 1).to_owned()
+    guard !path.is_empty() else { continue }
+    if !files.contains(path) {
+      files.push(path)
+    }
+  }
+  files
 }

@@ -1,30 +1,29 @@
+import { cloudPage } from "./cloud-page.mjs";
 import { createHash } from "node:crypto";
 import { createReadStream, existsSync } from "node:fs";
-import { chmod, cp, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { chmod, cp, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { execFileSync, spawnSync } from "node:child_process";
+import { stageResources } from "./resources.mjs";
+import { OfficeFontFiles, resolveOfficeFontSource } from "./office_fonts.mjs";
+import { OfficePdfArchive, stageOfficePdfAssets } from "./office_pdf.mjs";
+import { reportNotarizationFailure } from "./notarization.mjs";
 
 const Hosts = {
   darwin: {
     command: "macos", platform: "macos-arm64", moonbit: "darwin-aarch64",
-    ripgrep: "aarch64-apple-darwin",
-    sha: "378e973289176ca0c6054054ee7f631a065874a352bf43f0fa60ef079b6ba715",
     esbuild: { package: "darwin-arm64", binary: "bin/esbuild",
       sha: "5d64cc9bc527d598450b5f8d47ff293eb9f3aea38dd9eff67fd55d228c5ccb43" },
   },
   linux: {
     command: "linux", platform: "linux-x64", moonbit: "linux-x86_64",
-    ripgrep: "x86_64-unknown-linux-musl",
-    sha: "1c9297be4a084eea7ecaedf93eb03d058d6faae29bbc57ecdaf5063921491599",
     esbuild: { package: "linux-x64", binary: "bin/esbuild",
       sha: "9ed00ab5330c94386f3273eda99a1fb0e8f37cfd6cb5270e4ad2fe3527da3546" },
   },
   win32: {
     command: "windows", platform: "windows-x64", moonbit: "windows-x86_64",
-    ripgrep: "x86_64-pc-windows-msvc",
-    sha: "124510b94b6baa3380d051fdf4650eaa80a302c876d611e9dba0b2e18d87493a",
     esbuild: { package: "win32-x64", binary: "esbuild.exe",
       sha: "5c5d62da7572b57ddc1fa3caedc36c1218b5d8d02ce9c7ee70e3339fce4453c4" },
   },
@@ -43,31 +42,80 @@ const EsbuildVersion = "0.28.1";
 // any disagreement. So a development build is stamped here instead, from a
 // generated copy of the project config. The suffix is what the host looks for
 // when deciding whether to take part in single instance, so it is spelled in
-// `desktop/main.mbt` too.
+// `desktop/app/main.mbt` too.
 const DevelopmentSuffix = ".dev";
 const DevelopmentConfig = "proton.project.dev.json";
-const DevelopmentProduct = "SeekMoonDev";
+const DevelopmentProduct = "MoonBit365Dev";
+
+// Remove every `_build` directory under `root`. A packaged app must not carry
+// one: it is a local build's leftover, it perturbs the resource hash, and a
+// later step writing into it breaks the signature seal of the finished bundle.
+async function pruneBuildDirs(root) {
+  const pending = [root];
+  while (pending.length > 0) {
+    const dir = pending.pop();
+    for (const entry of await readdir(dir, { withFileTypes: true })) {
+      const path = join(dir, entry.name);
+      if (!entry.isDirectory()) continue;
+      if (entry.name === "_build") await removeBuildTree(path);
+      else pending.push(path);
+    }
+  }
+}
+
+// Removal is retried because these trees are large and can report ENOTEMPTY
+// while their own deletion is still settling.
+async function removeBuildTree(path) {
+  for (let attempt = 0; attempt < 5; attempt++) {
+    try {
+      await rm(path, { recursive: true, force: true });
+      return;
+    } catch (error) {
+      if (error.code !== "ENOTEMPTY" && error.code !== "EBUSY") throw error;
+      await new Promise(done => setTimeout(done, 100));
+    }
+  }
+  throw new Error(`could not remove build output at ${path}`);
+}
+
+
+// Shipped from desktop/pwa/ under /assets/; sw.js goes to the root, and the
+// SVG sources, README and test stay behind.
+const PwaFiles = ["manifest.json", "icon-192.png", "icon-512.png", "icon-maskable-512.png", "apple-touch-icon.png"];
 
 // These archives already contain browser-ready distributions. Fetching the
 // exact tarballs avoids installing a package manager or recreating its
 // dependency graph during an application build.
 const WebArchives = {
+  katex: {
+    filename: "katex-0.19.1.tgz",
+    url: "https://registry.npmjs.org/katex/-/katex-0.19.1.tgz",
+    sha: "24da5a599eb2fcede2e270b99a6ff48bca816beecc95feeb84e8cccbd1bb34fd",
+    path: "katex",
+  },
+  pdfjs: OfficePdfArchive,
+  snapdom: {
+    filename: "snapdom-3.3.4.tgz",
+    url: "https://registry.npmjs.org/@zumer/snapdom/-/snapdom-3.3.4.tgz",
+    sha: "40cc15fd05c22ef9bafe37d5951462049e9765eb1f3e5b64b539313410c34d85",
+    path: "snapdom",
+  },
   xterm: {
-    filename: "xterm-5.5.0.tgz",
-    url: "https://registry.npmjs.org/@xterm/xterm/-/xterm-5.5.0.tgz",
-    sha: "bd954fa721872170188cc5d7e83e88db3c83c9a18a4e8d24c2783d26491f59d2",
+    filename: "xterm-6.1.0-beta.304.tgz",
+    url: "https://registry.npmjs.org/@xterm/xterm/-/xterm-6.1.0-beta.304.tgz",
+    sha: "78a0c76c5bc068b55c9eedf892b87f784dd7226cac429815460e14e479362ea4",
     path: "node_modules/@xterm/xterm",
   },
   fit: {
-    filename: "addon-fit-0.10.0.tgz",
-    url: "https://registry.npmjs.org/@xterm/addon-fit/-/addon-fit-0.10.0.tgz",
-    sha: "917ac44972453d5eed52edc1e50260c76398ce48cf2290c2e60671102bba0b33",
+    filename: "addon-fit-0.12.0-beta.301.tgz",
+    url: "https://registry.npmjs.org/@xterm/addon-fit/-/addon-fit-0.12.0-beta.301.tgz",
+    sha: "308544bafa603957b889d4a7a78284bb09feedabecdbf9d5a4054ee8c591019d",
     path: "node_modules/@xterm/addon-fit",
   },
   webLinks: {
-    filename: "addon-web-links-0.11.0.tgz",
-    url: "https://registry.npmjs.org/@xterm/addon-web-links/-/addon-web-links-0.11.0.tgz",
-    sha: "cad54687a1447f87cd8dd9ce454d4d657d18cc7179e9179908f391b4512f74a0",
+    filename: "addon-web-links-0.13.0-beta.301.tgz",
+    url: "https://registry.npmjs.org/@xterm/addon-web-links/-/addon-web-links-0.13.0-beta.301.tgz",
+    sha: "673cbe9787e0a1c71d27752b72fb76a8115eac77cc9fbc824d5e11bc2a50c9d3",
     path: "node_modules/@xterm/addon-web-links",
   },
   mermaid: {
@@ -76,20 +124,24 @@ const WebArchives = {
     sha: "ff48c94a0a0458b377a5187ad01407184d2a182e6476c2015b7068ff58355fae",
     path: "mermaid",
   },
+  relativeTime: {
+    filename: "relative-time-element-5.3.1.tgz",
+    url: "https://registry.npmjs.org/@github/relative-time-element/-/relative-time-element-5.3.1.tgz",
+    sha: "d99f62cc01067eb749b2807d620fce2f1782cd87af986beb9baa5cdc5ee2d4bc",
+    path: "relative-time",
+  },
 };
-
-// Keep the packaged reference docs tied to the toolchain seed. The host uses
-// this exact tree as OPENSEEK_REFERENCES after copying the seed into place.
-const MoonbitDocsCommit = "750cc5a41679256441a3efa75487420028cff2e1";
-const MoonbitDocsRelDir = join("share", "doc", "moonbit");
 
 class Build {
   constructor(command, argv) {
     this.command = command;
     this.argv = argv;
     this.desktop = fileURLToPath(new URL("../", import.meta.url));
+    this.app = join(this.desktop, "app");
     this.repo = resolve(this.desktop, "..");
     this.host = Hosts[process.platform];
+    this.webTarget = join(this.desktop, "target");
+    this.browserOutput = join(this.desktop, "dist/browser");
   }
 
   commandRun(program, args, { cwd = this.desktop, env = {} } = {}) {
@@ -107,7 +159,12 @@ class Build {
 
   parse() {
     const options = { help: { type: "boolean", short: "h" } };
+    if (this.command === "browser") options["staging-dir"] = { type: "string" };
     if (this.command !== "dev") options.release = { type: "boolean" };
+    // A release-quality build can still take the development identity: it then
+    // installs beside a shipped app instead of competing with it for the same
+    // bundle id and single-instance slot.
+    if (this.command !== "dev") options["dev-identity"] = { type: "boolean" };
     if (this.command === "macos" || this.command === "windows") {
       options.target = { type: "string", multiple: true };
     }
@@ -119,12 +176,18 @@ class Build {
     const { values } = parseArgs({ args: this.argv, options, strict: true });
     if (values.help) {
       const suffix = this.command === "macos"
-        ? "[--release] [--target app|dmg|zip] [--sign IDENTITY] [--notarize PROFILE] [--no-open]"
+        ? "[--release] [--dev-identity] [--target app|dmg|zip] [--sign IDENTITY] [--notarize PROFILE] [--no-open]"
         : this.command === "windows"
-          ? "[--release] [--target app|zip|installer]"
-          : this.command === "linux" || this.command === "browser" ? "[--release]" : "";
+          ? "[--release] [--dev-identity] [--target app|zip|installer]"
+          : this.command === "browser" ? "[--release] [--dev-identity] [--staging-dir DIR]"
+          : this.command === "linux" ? "[--release] [--dev-identity]" : "";
       console.log(`Usage: moon run ./desktop/package/${this.command} -- ${suffix}`.trim());
       return null;
+    }
+    if (values["staging-dir"]) {
+      const staging = resolve(values["staging-dir"]);
+      this.webTarget = join(staging, "target");
+      this.browserOutput = join(staging, "browser");
     }
     const targets = values.target ?? (this.command === "macos"
       ? ["app"] : this.command === "windows" ? ["zip", "installer"] : []);
@@ -140,14 +203,14 @@ class Build {
     if (values.sign && !targets.some(target => target === "dmg" || target === "zip")) {
       throw new Error("--sign requires a distribution target (--target dmg or --target zip)");
     }
-    return { release: values.release ?? false, targets, sign: values.sign,
-      notarize: values.notarize, open: !values["no-open"] };
+    return { release: values.release ?? false, devIdentity: values["dev-identity"] ?? false,
+      targets, sign: values.sign, notarize: values.notarize, open: !values["no-open"] };
   }
 
   async proton(args, env = {}) {
-    const manifest = await readFile(join(this.desktop, "moon.mod"), "utf8");
+    const manifest = await readFile(join(this.app, "moon.mod"), "utf8");
     const version = manifest.match(/"moonbit-community\/proton@([^\"]+)"/)?.[1];
-    if (!version) throw new Error("desktop/moon.mod does not pin proton");
+    if (!version) throw new Error("desktop/app/moon.mod does not pin proton");
     await this.commandRun("moonx", [`moonbit-community/proton_cli@${version}`, ...args], { env });
   }
 
@@ -174,11 +237,21 @@ class Build {
     }
   }
 
+  officeViewerSource() {
+    return join(this.repo, ".mooncakes", "moonbit-community", "office-viewer");
+  }
+
+  officeFontSource() {
+    return resolveOfficeFontSource(
+      join(this.officeViewerSource(), "public", "fonts"),
+    );
+  }
+
   async webAssets() {
     if (!this.host) throw new Error(`browser assets cannot build on ${process.platform}/${process.arch}`);
-    const vendor = join(this.desktop, "target/vendor-web");
+    const vendor = join(this.webTarget, "vendor-web");
     const work = join(vendor, "work");
-    const output = join(this.desktop, "target/web");
+    const output = join(this.webTarget, "web");
 
     // Cache only verified archives. Extraction and generated outputs are
     // recreated so an interrupted build cannot leave a partial asset tree.
@@ -206,16 +279,42 @@ class Build {
     await this.commandRun("tar", ["-xf", esbuildArchive, "-C", esbuildRoot, "--strip-components=1"]);
     const esbuildBinary = join(esbuildRoot, esbuild.binary);
     if (process.platform !== "win32") await chmod(esbuildBinary, 0o755);
+    // web() minifies the browser bundle with the same verified binary.
+    this.esbuildBinary = esbuildBinary;
 
-    // esbuild remains the authority for CSS imports, URL handling, and the
-    // xterm module graph. It is a verified standalone tool, not an npm install.
+    // esbuild remains the authority for CSS imports, URL handling, the xterm
+    // module graph, and the minification of the browser bundle in web(). It is
+    // a verified standalone tool, not an npm install.
     for (const [entry, name] of [
       [join(this.desktop, "app.css"), "app.css"],
       [join(this.desktop, "frontend/build/viewer.css"), "viewer.css"],
     ]) {
       await this.commandRun(esbuildBinary, [entry, "--bundle", "--external:*.ttf",
-        "--external:*.woff2", `--outfile=${join(output, name)}`]);
+        "--external:*.woff2", "--loader:.png=dataurl", `--outfile=${join(output, name)}`]);
     }
+    const officeFonts = this.officeFontSource();
+    await mkdir(join(output, "fonts", "LICENSES"), { recursive: true });
+    for (const name of OfficeFontFiles) {
+      await cp(join(officeFonts, name), join(output, "fonts", name));
+    }
+    for (const file of ["page-thumbnails.js", "page-thumbnails.css"]) {
+      await cp(join(this.officeViewerSource(), "public", file), join(output, file));
+    }
+    await cp(join(this.officeViewerSource(), "public", "licenses"),
+      join(output, "licenses/office-viewer"), { recursive: true });
+    await cp(join(this.desktop, "vendor/katex"), join(output, "vendor/katex"), { recursive: true });
+    const katexFonts = join(work, "katex/dist/fonts");
+    await cp(katexFonts, join(output, "vendor/katex/fonts"), {
+      recursive: true,
+      filter: source => source === katexFonts || source.endsWith(".woff2"),
+    });
+    await cp(join(work, "katex/dist/contrib/copy-tex.min.js"), join(output, "vendor/katex/copy-tex.min.js"));
+    await cp(join(work, "snapdom/dist/snapdom.js"), join(output, "snapdom.js"));
+    await cp(join(work, "snapdom/LICENSE"), join(output, "snapdom.LICENSE"));
+    await stageOfficePdfAssets(
+      join(work, "pdfjs"), output,
+      join(this.officeViewerSource(), "public", "pdf-runtime.js"),
+    );
     await cp(join(this.desktop, "frontend/build/xterm-entry.js"), join(work, "xterm-entry.js"));
     await cp(join(this.desktop, "frontend/build/xterm.css"), join(work, "xterm.css"));
     await this.commandRun(esbuildBinary, [join(work, "xterm-entry.js"), "--bundle",
@@ -229,64 +328,118 @@ class Build {
     await cp(join(work, "mermaid/dist/mermaid.esm.min.mjs"), join(mermaid, "mermaid.esm.min.mjs"));
     await cp(join(work, "mermaid/dist/chunks/mermaid.esm.min"), join(mermaid, "chunks/mermaid.esm.min"), { recursive: true });
     await cp(join(work, "mermaid/LICENSE"), join(mermaid, "LICENSE"));
+    await cp(join(work, "relative-time/dist/bundle.js"), join(output, "relative-time.js"));
+    await cp(join(work, "relative-time/LICENSE"), join(output, "relative-time.LICENSE"));
   }
 
   async web(profile, browser = false) {
-    await this.webAssets();
     const release = profile === "release" ? ["--release"] : [];
+    // Build first: this is what resolves the Mooncakes dependencies, and
+    // webAssets() stages the Office viewer's PDF runtime from the resolved
+    // package. A checkout that has not built yet has no `.mooncakes` tree.
+    await this.commandRun("moon", ["build", "frontend", "--target", "js", ...release], {
+      cwd: this.desktop,
+    });
+    await this.webAssets();
+    await this.commandRun("moon", ["build", "cmd/viz_app", "--target", "js", ...release], { cwd: this.repo });
     if (browser) {
-      await this.commandRun("moon", ["build", "frontend/browser", "--target", "js", ...release]);
-      const output = join(this.desktop, "dist/browser");
+      // The console bundle openseek-api serves: the same document and
+      // frontend.js the packaged app loads, so the e2e suite can drive one
+      // staging directory either as a browser console against a mocked relay
+      // WebSocket or as the window against a stubbed proton bridge.
+      const output = this.browserOutput;
       await rm(output, { recursive: true, force: true });
-      await mkdir(output, { recursive: true });
-      await cp(join(this.desktop, "frontend/browser/index.html"), join(output, "index.html"));
-      await cp(join(this.repo, `_build/js/${profile}/build/openseek_desktop/frontend/browser/browser.js`), join(output, "browser.js"));
-      await this.sharedWeb(output);
+      await this.stageFrontend(output, profile, profile === "release");
+      const release = process.env.SEEKMOON_BROWSER_RELEASE;
+      if (profile === "release" && release) {
+        const index = await readFile(join(output, "index.html"), "utf8");
+        await writeFile(join(output, "cloud.html"), cloudPage(index, release));
+      }
+      // The oldest Android shell this frontend works with; the APK adopts a
+      // downloaded Browser release only when it is at least that release.
+      await cp(join(this.repo, "android/frontend.json"), join(output, "android.json"));
       return;
     }
-    await this.commandRun("moon", ["build", "frontend/desktop", "--target", "js", ...release]);
-    await this.commandRun("moon", ["build", "cmd/viz_app", "--target", "js", ...release], { cwd: this.repo });
+  }
+
+  // The unminified MoonBit output of the frontend executable.
+  frontendBundle(profile) {
+    return join(this.repo, `_build/js/${profile}/build/openseek_desktop/frontend/frontend.js`);
+  }
+
+  // Every host serves one frontend: the document at its page routes and its
+  // resources under the fixed /assets/ prefix that index.html names.
+  async stageFrontend(output, profile, minify = false) {
+    const assets = join(output, "assets");
+    await mkdir(assets, { recursive: true });
+    await cp(join(this.desktop, "index.html"), join(output, "index.html"));
+    if (minify) {
+      // Keep the compiler's IIFE scope; only minify, never bundle/tree-shake.
+      await this.commandRun(this.esbuildBinary, [
+        this.frontendBundle(profile), "--minify", "--format=iife", "--platform=browser",
+        `--define:globalThis.__SEEKMOON_BROWSER_RELEASE__=${JSON.stringify(process.env.SEEKMOON_BROWSER_RELEASE || "unknown")}`,
+        `--outfile=${join(assets, "frontend.js")}`,
+      ]);
+    } else {
+      await cp(this.frontendBundle(profile), join(assets, "frontend.js"));
+    }
+    await this.sharedWeb(assets);
+    // The web app manifest and its icons; index.html links them.
+    for (const name of PwaFiles) {
+      await cp(join(this.desktop, "pwa", name), join(assets, name));
+    }
+    // The push service worker sits beside the document, not under /assets/:
+    // a worker's default scope is its own directory, and it must cover every
+    // application route.
+    await cp(join(this.desktop, "pwa/sw.js"), join(output, "sw.js"));
+    // Cloud snapshot export reads the standalone renderer from /assets/viz/.
+    await mkdir(join(assets, "viz"), { recursive: true });
+    await cp(join(this.repo, "web/index.html"), join(assets, "viz/index.html"));
+    await cp(join(this.repo, `_build/js/${profile}/build/moonbitlang/openseek-viz-app/openseek-viz-app.js`), join(assets, "viz/viz_app.js"));
   }
 
   async sharedWeb(output) {
-    const generated = join(this.desktop, "target/web");
-    for (const name of ["app.css", "viewer.css", "xterm.js", "xterm.css"]) {
+    const generated = join(this.webTarget, "web");
+    for (const name of ["app.css", "viewer.css", "xterm.js", "xterm.css", "relative-time.js", "relative-time.LICENSE", "snapdom.js", "snapdom.LICENSE", "page-thumbnails.js", "page-thumbnails.css"]) {
       await cp(join(generated, name), join(output, name));
     }
     await cp(join(this.repo, "editor/viewer/browser/view/codicon/codicon.ttf"), join(output, "codicon.ttf"));
-    await cp(join(this.desktop, "fonts"), join(output, "fonts"), { recursive: true });
+    const officeFonts = join(generated, "fonts");
+    if (!OfficeFontFiles.every(name => existsSync(join(officeFonts, name)))) {
+      throw new Error(`generated Office font assets are missing under ${officeFonts}`);
+    }
+    await cp(officeFonts, join(output, "fonts"), { recursive: true });
+    await cp(join(generated, "licenses/office-viewer"), join(output, "licenses/office-viewer"), { recursive: true });
+    await cp(join(generated, "pdf-runtime.js"), join(output, "pdf-runtime.js"));
+    await cp(join(generated, "vendor/pdfjs"), join(output, "vendor/pdfjs"), { recursive: true });
+    await cp(join(generated, "vendor/katex"), join(output, "vendor/katex"), { recursive: true });
     await cp(join(generated, "mermaid"), join(output, "mermaid"), { recursive: true });
   }
 
   async native(profile) {
     const release = profile === "release" ? ["--release"] : [];
     const env = this.command === "macos" ? { MACOSX_DEPLOYMENT_TARGET: "12.0" } : {};
-    await this.proton(["cef", "setup"], env);
+    await this.proton(["setup"], env);
     if (this.command === "macos") {
-      await this.commandRun("moon", ["build", ".", "--target", "native", "--target-dir", "target/moonbuild/macos-12.0", ...release], { env });
-      await this.commandRun("moon", ["build", "cmd/openseek", "--target", "native", "--target-dir", "desktop/target/moonbuild/macos-12.0", ...release], { cwd: this.repo, env });
-      const host = join(this.desktop, `target/moonbuild/macos-12.0/native/${profile}/build/openseek_desktop/openseek_desktop.exe`);
-      const expected = join(this.repo, `_build/native/${profile}/build/openseek_desktop/openseek_desktop.exe`);
+      // The window host has its own workspace (desktop/app/moon.work), so it
+      // gets its own target directory rather than sharing the engine's.
+      await this.commandRun("moon", ["build", ".", "--target", "native", "--target-dir", join(this.desktop, "target/moonbuild/macos-12.0-app"), ...release], { cwd: this.app, env });
+      await this.commandRun("moon", ["build", ".", "--target", "native", "--target-dir", "desktop/target/moonbuild/macos-12.0", ...release], { cwd: this.repo, env });
+      const host = join(this.desktop, `target/moonbuild/macos-12.0-app/native/${profile}/build/openseek_desktop/app/app.exe`);
+      const expected = join(this.app, `_build/native/${profile}/build/openseek_desktop/app/app.exe`);
       await mkdir(dirname(expected), { recursive: true });
       await cp(host, expected);
-      return join(this.desktop, `target/moonbuild/macos-12.0/native/${profile}/build/bobzhang/openseek/cmd/openseek/openseek.exe`);
+      return join(this.desktop, `target/moonbuild/macos-12.0/native/${profile}/build/moonbitlang/openseek/openseek.exe`);
     }
-    const warning = this.command === "windows" ? ["--warn-list", "-20"] : [];
-    await this.commandRun("moon", ["build", ".", "--target", "native", ...warning, ...release]);
-    await this.commandRun("moon", ["build", "cmd/openseek", "--target", "native", ...release], { cwd: this.repo });
-    return join(this.repo, `_build/native/${profile}/build/bobzhang/openseek/cmd/openseek/openseek.exe`);
+    // Proton package builds the Windows app with its icon resources below.
+    if (this.command !== "windows") {
+      await this.commandRun("moon", ["build", ".", "--target", "native", ...release], { cwd: this.app });
+    }
+    await this.commandRun("moon", ["build", ".", "--target", "native", ...release], { cwd: this.repo });
+    return join(this.repo, `_build/native/${profile}/build/moonbitlang/openseek/openseek.exe`);
   }
 
   async vendors() {
-    const rgName = `ripgrep-15.1.0-${this.host.ripgrep}`;
-    const extension = this.command === "windows" ? "zip" : "tar.gz";
-    const rgArchive = join(this.desktop, `target/vendor-ripgrep/cache/${rgName}.${extension}`);
-    await this.download(`https://github.com/BurntSushi/ripgrep/releases/download/15.1.0/${rgName}.${extension}`, rgArchive, this.host.sha);
-    const rg = join(this.desktop, `target/vendor-ripgrep/work/${this.host.ripgrep}`);
-    await rm(rg, { recursive: true, force: true });
-    await mkdir(rg, { recursive: true });
-    await this.commandRun("tar", ["-xf", rgArchive, "-C", rg, "--strip-components=1"]);
-
     const version = (await readFile(join(this.desktop, ".moonbit-version"), "utf8")).trim();
     const archiveExt = this.command === "windows" ? "zip" : "tar.gz";
     const cache = join(this.desktop, "target/moonbit/cache");
@@ -302,19 +455,6 @@ class Build {
     await this.commandRun("tar", ["-xf", core, "-C", join(seed, "lib")]);
     await rm(join(seed, "lib/core/_build"), { recursive: true, force: true });
 
-    const docsArchive = join(cache, `moonbit-docs-${MoonbitDocsCommit}.tar.gz`);
-    await this.download(
-      `https://codeload.github.com/moonbitlang/moonbit-docs/tar.gz/${MoonbitDocsCommit}`,
-      docsArchive,
-    );
-    const docs = join(seed, MoonbitDocsRelDir);
-    await mkdir(docs, { recursive: true });
-    await this.commandRun("tar", ["-xzf", docsArchive, "-C", docs, "--strip-components=1"]);
-    await rm(join(docs, "_sphinx_design_static"), { recursive: true, force: true });
-    for (const entry of ["index.md", "language", "toolchain"]) {
-      if (!existsSync(join(docs, entry))) throw new Error(`moonbit-docs archive is missing ${entry}`);
-    }
-
     if (this.command !== "windows") await this.commandRun("chmod", ["-R", "+x", join(seed, "bin")]);
     const compiler = join(seed, `bin/moonc${this.command === "windows" ? ".exe" : ""}`);
     const actual = (await this.commandOutput(compiler, ["-v"])).trim().split(/\s+/)[0].replace(/^v/, "");
@@ -325,9 +465,9 @@ class Build {
     }
     await writeFile(
       join(seed, ".openseek-moonbit-seed-version"),
-      `${version} docs=${MoonbitDocsCommit} docsdir=share/doc/moonbit\n`,
+      `${version}\n`,
     );
-    return { rg, seed };
+    return { seed };
   }
 
   async stage(profile, engine, vendors) {
@@ -335,21 +475,26 @@ class Build {
     await rm(root, { recursive: true, force: true });
     await mkdir(join(root, "web/viz"), { recursive: true });
     await mkdir(join(root, "bin"), { recursive: true });
-    await mkdir(join(root, "licenses/ripgrep"), { recursive: true });
-    await cp(join(this.desktop, "index.html"), join(root, "web/index.html"));
-    await cp(join(this.repo, `_build/js/${profile}/build/openseek_desktop/frontend/desktop/desktop.js`), join(root, "web/frontend.js"));
+    await cp(join(this.desktop, "skills"), join(root, "skills"), { recursive: true });
+    await this.stageFrontend(join(root, "web"), profile);
     await cp(join(this.repo, "web/index.html"), join(root, "web/viz/index.html"));
-    await cp(join(this.repo, `_build/js/${profile}/build/bobzhang/openseek-viz-app/openseek-viz-app.js`), join(root, "web/viz/viz_app.js"));
-    await this.sharedWeb(join(root, "web"));
+    await cp(join(this.repo, `_build/js/${profile}/build/moonbitlang/openseek-viz-app/openseek-viz-app.js`), join(root, "web/viz/viz_app.js"));
     const suffix = this.command === "windows" ? ".exe" : "";
     await cp(engine, join(root, `bin/openseek${suffix}`));
-    await cp(join(vendors.rg, `rg${suffix}`), join(root, `bin/rg${suffix}`));
-    await cp(join(vendors.rg, "LICENSE-MIT"), join(root, "licenses/ripgrep/LICENSE-MIT"));
-    await cp(join(vendors.rg, "UNLICENSE"), join(root, "licenses/ripgrep/UNLICENSE"));
+    // OpenSeek locates resources relative to its own executable.
+    await stageResources(join(this.repo, "share"), join(root, "share"));
     await cp(vendors.seed, join(root, `toolchains/moonbit/${this.host.platform}`), { recursive: true, dereference: true });
+    // Build output anywhere in the staged tree poisons the finished bundle: a
+    // later step writes into it and the signature seal no longer matches. The
+    // copy filter above cannot be relied on for this, and removing the seeded
+    // toolchain's `_build` can fail with ENOTEMPTY, so the sweep runs last and
+    // retries; a tree that cannot be cleaned fails the build instead of
+    // shipping. The toolchain is swept here too: `package` initializes it from
+    // this clean state, so what the bundle carries is exactly that output.
+    await pruneBuildDirs(join(root, "share"));
+    await pruneBuildDirs(join(root, "toolchains"));
     if (this.command !== "windows") {
       await chmod(join(root, "bin/openseek"), 0o755);
-      await chmod(join(root, "bin/rg"), 0o755);
     } else {
       const path = join(root, "bin/openseek.exe");
       const bytes = Buffer.from(await readFile(path));
@@ -361,9 +506,46 @@ class Build {
     }
   }
 
+  // The engine runs the packaged toolchain where it sits: `MOON_HOME` names the
+  // seed and `moon` comes from the seed's own `bin`. Before it does, it asks for
+  // `.openseek-moonbit-bundle-version` and for one bundled core prelude per
+  // target, and treats a seed without them as not yet usable — it builds the
+  // core bundles on first use, into whatever `MOON_HOME` names.
+  //
+  // When that name is the bundle, the build writes `lib/core/_build` into a tree
+  // Proton has already signed, and packaging dies at "verify application
+  // signature failed" with "a sealed resource is missing or invalid", naming a
+  // `_build` file and nothing else. It is intermittent because it races whichever
+  // run touches the seed first. Shipping the seed already initialized — the same
+  // two `moon bundle` passes and the same stamp — leaves no first run to race.
+  async initializeToolchain() {
+    const toolchain = join(this.desktop, `seekmoon/toolchains/moonbit/${this.host.platform}`);
+    const binDir = join(toolchain, "bin");
+    const moon = join(binDir, this.command === "windows" ? "moon.exe" : "moon");
+    const seedStamp = join(toolchain, ".openseek-moonbit-seed-version");
+    if (!existsSync(moon) || !existsSync(seedStamp)) return;
+    const env = {
+      MOON_HOME: toolchain,
+      PATH: `${binDir}${delimiter}${process.env.PATH ?? ""}`,
+    };
+    // Core is a standalone module, so both passes run offline against the seed
+    // and write only below the toolchain they were given.
+    const core = join(toolchain, "lib/core");
+    await this.commandRun(moon, ["bundle", "--warn-list", "-a", "--all"], { cwd: core, env });
+    await this.commandRun(
+      moon,
+      ["bundle", "--warn-list", "-a", "--target", "wasm-gc", "--quiet"],
+      { cwd: core, env },
+    );
+    const version = (await readFile(seedStamp, "utf8")).trim();
+    // Written last, exactly as the engine writes it: the stamp is its evidence
+    // that the bundles above are complete.
+    await writeFile(join(toolchain, ".openseek-moonbit-bundle-version"), `version=${version}`);
+  }
+
   // Derive the project config a development build runs under: the checked-in
-  // one with its own identity and product name, and everything else — the
-  // signing list above all — carried over rather than duplicated.
+  // one with its own identity and product name, and everything else carried
+  // over rather than duplicated.
   //
   // The output directory is deliberately left alone. The product name already
   // keeps a development bundle from overwriting a release one, and moving the
@@ -395,23 +577,39 @@ class Build {
       throw new Error(`${this.command} packaging does not support ${process.arch}`);
     }
     const profile = options.release ? "release" : "debug";
+    // A development identity is about installability, not optimizations: a
+    // release build can take it so the artifact keeps production speed while
+    // staying a separate app from the shipped one.
+    const devIdentity = !options.release || options.devIdentity;
+    const product = devIdentity ? DevelopmentProduct : "MoonBit365";
     await this.web(profile);
     const engine = await this.native(profile);
     const vendors = await this.vendors();
     await this.stage(profile, engine, vendors);
+    await this.initializeToolchain();
+    // The toolchain's bundles are the one `_build` the bundle is meant to carry,
+    // and they are the reason it carries none anywhere else: a checker that
+    // noticed the freshly staged sources can have written output under `share`
+    // while that build ran, and Proton signs whatever is there.
+    await pruneBuildDirs(join(this.desktop, "seekmoon/share"));
     const formats = this.command === "macos"
       ? ["app", ...options.targets.filter(target => target !== "app")]
       : this.command === "windows"
         ? options.targets.map(target => target === "installer" ? "nsis" : target)
         : ["appimage"];
-    const config = options.release ? "proton.project.json" : await this.developmentConfig();
+    const config = devIdentity ? await this.developmentConfig() : "proton.project.json";
     const args = ["-C", ".", "package", "--config", config];
     for (const format of [...new Set(formats)]) args.push("--format", format);
     if (options.release) args.push("--release");
     if (options.sign) args.push("--sign");
     if (options.notarize) args.push("--notarize");
     const env = {};
-    if (this.command === "macos") env.PROTON_MACOS_ENTITLEMENTS = join(this.desktop, "package/macos/SeekMoon.entitlements");
+    if (this.command === "macos") {
+      // LLDB may attach to a running development app. Keep get-task-allow
+      // out of the shipped app by selecting its entitlements separately.
+      env.PROTON_MACOS_ENTITLEMENTS = join(this.desktop, "package/macos",
+        devIdentity ? "MoonBit365Dev.entitlements" : "MoonBit365.entitlements");
+    }
     if (options.sign) env.PROTON_MACOS_SIGNING_IDENTITY = options.sign;
     if (options.notarize) env.PROTON_NOTARY_PROFILE = options.notarize;
     if (this.command === "macos") env.MACOSX_DEPLOYMENT_TARGET = "12.0";
@@ -422,8 +620,41 @@ class Build {
       env.PATH = `${dirname(tool)}:${process.env.PATH}`;
       env.APPIMAGE_EXTRACT_AND_RUN = "1";
     }
-    await this.proton(args, env);
-    const bundle = `dist/${options.release ? "SeekMoon" : DevelopmentProduct}.app`;
+    const startedAt = new Date();
+    // Proton reuses its staging directory inside the output folder. A run that
+    // failed midway leaves build output there, and the next run then signs over
+    // files that are not part of the new app — which surfaces as
+    // "a sealed resource is missing or invalid". Clearing it first makes every
+    // package run independent of the previous one.
+    try {
+      const output = join(this.desktop, "dist");
+      for (const entry of await readdir(output, { withFileTypes: true })) {
+        if (entry.isDirectory() && (entry.name.startsWith(".moonbit365") || entry.name.startsWith(".seekmoon")) && entry.name.endsWith(".staging")) {
+          await removeBuildTree(join(output, entry.name));
+        }
+      }
+    } catch (error) {
+      if (error.code !== "ENOENT") throw error;
+    }
+    try {
+      await this.proton(args, env);
+    } catch (error) {
+      if (options.notarize) {
+        try {
+          const report = await reportNotarizationFailure({
+            artifact: join(this.desktop, "dist", `${product}.dmg`),
+            profile: process.env.PROTON_MACOS_NOTARY_PROFILE?.trim() || options.notarize,
+            startedAt,
+          });
+          if (report) console.error(`Apple notarization report:\n${JSON.stringify(report, null, 2)}`);
+          else console.error("No Apple notarization report matched this build's DMG.");
+        } catch (diagnosticError) {
+          console.error(`Could not retrieve Apple notarization report: ${diagnosticError.message}`);
+        }
+      }
+      throw error;
+    }
+    const bundle = `dist/${product}.app`;
     if (this.command === "macos" && options.open) await this.commandRun("open", [join(this.desktop, bundle)]);
   }
 
@@ -436,11 +667,11 @@ class Build {
     if (this.command === "browser") return await this.web(options.release ? "release" : "debug", true);
     if (this.command === "dev") {
       await this.web("debug");
-      await this.commandRun("moon", ["build", "cmd/openseek", "--target", "native"], { cwd: this.repo });
+      await this.commandRun("moon", ["build", ".", "--target", "native"], { cwd: this.repo });
       // The same development identity a packaged development build gets, for
       // the same reason: never the shipped one.
       const config = await this.developmentConfig();
-      return await this.proton(["-C", ".", "dev", "--config", config, "--no-frontend", "--setup"]);
+      return await this.proton(["-C", ".", "dev", "--config", config, "--no-frontend"]);
     }
     await this.package(options);
   }

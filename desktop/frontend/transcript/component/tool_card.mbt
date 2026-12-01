@@ -5,18 +5,33 @@
 // Every card needs the same two things around that shape: a row of chips for
 // the arguments it did not dramatize, and the recorded payload itself, so the
 // card is a reading of the call and never the only account of it.
-// `mbtx` uses the same pieces for its Program view.
+// `mbtx` uses the same pieces for its Source and Filename views, and `write`
+// for its Content view.
 
 ///|
 /// The custom card for a tool whose arguments have a shape the recorded JSON
 /// hides, with the section label it goes under. `None` for every other tool
 /// and for a payload the card cannot read — both keep the generic rendering,
 /// so a card never has to invent a reading of a call it does not understand.
-fn custom_card(name : String, arguments : String) -> (String, @html.Html)? {
+fn custom_card(
+  locale~ : @i18n.Locale = English,
+  name : String,
+  arguments : String,
+) -> (String, @html.Html)? {
   match name {
-    "mbtx" => mbtx_card(arguments).map(card => ("Program", card))
-    "edit" => edit_card(arguments).map(card => ("Change", card))
-    "multi_edit" => multi_edit_card(arguments).map(card => ("Changes", card))
+    "mbtx" => mbtx_card(locale~, arguments)
+    "write" => write_card(locale~, arguments)
+    "edit" | "multi_edit" =>
+      EditChanges::from_arguments(name, arguments).map(changes => {
+        (
+          if name == "edit" {
+            ui(locale, ChangeLabel)
+          } else {
+            ui(locale, ChangesLabel)
+          },
+          changes.render(),
+        )
+      })
     _ => None
   }
 }
@@ -76,7 +91,7 @@ fn chip_text(key : String, value : Json) -> String? {
     Object(_) | Array(_) => return None
   }
   let text = if text.length() > MAX_CHIP_CHARS {
-    text.clamped_view(end=MAX_CHIP_CHARS).to_owned() + "…"
+    text[:MAX_CHIP_CHARS] + "…"
   } else {
     text
   }

@@ -1,21 +1,23 @@
 // The self-update flow, driven from this side: the app asks `check_update`
-// once at startup (and whenever the user asks in Settings), shows an accent
-// Update button while a release is installable, and on click walks
-// `download_update` → `apply_update` → window close, confirming first when
-// a conversation would be interrupted. The update manifest lives on the
-// SeekMoon origin; there is one release stream, so the requests carry no
-// parameters (the update channel went with the Settings server selector).
+// once at startup (and whenever the user asks in Settings) and starts
+// `download_update` by itself as soon as a check reports an installable
+// release. The staged download then waits in `UpdateReady` until the user
+// asks to restart — confirming first when a conversation would be
+// interrupted — and only that click walks `apply_update` → window close.
+// The update manifest lives on the SeekMoon origin; there is one release
+// stream, so the requests carry no parameters.
 
 ///|
 /// Byte progress for the package currently being downloaded. The total is
 /// optional because HTTP permits responses without Content-Length.
+#derive(Eq)
 priv struct UpdateDownloadProgress {
-  downloaded_bytes : Int
-  total_bytes : Int?
-} derive(Eq)
+  downloaded_bytes : Int32
+  total_bytes : Int32?
+}
 
 ///|
-fn UpdateDownloadProgress::percentage(self : UpdateDownloadProgress) -> Int? {
+fn UpdateDownloadProgress::percentage(self : UpdateDownloadProgress) -> Int32? {
   match self.total_bytes {
     Some(total) if total > 0 =>
       Some(
@@ -32,26 +34,48 @@ fn UpdateDownloadProgress::percentage(self : UpdateDownloadProgress) -> Int? {
 fn UpdateDownloadProgress::status_text(
   self : UpdateDownloadProgress,
   version : String,
+  locale~ : @i18n.Locale = English,
 ) -> String {
   match (self.percentage(), self.total_bytes) {
     (Some(percent), Some(total)) => {
       let downloaded_mb = self.downloaded_bytes / (1024 * 1024)
       let total_mb = @cmp.maximum(1, total / (1024 * 1024))
-      "Downloading \{version}… \{percent}% (\{downloaded_mb} / \{total_mb} MB)"
+      @settings.text(
+        locale,
+        DownloadProgress(version, percent, downloaded_mb, total_mb),
+      )
     }
     _ if self.downloaded_bytes > 0 =>
-      "Downloading \{version}… \{self.downloaded_bytes / (1024 * 1024)} MB"
-    _ => "Downloading \{version}…"
+      @settings.text(
+        locale,
+        DownloadBytes(version, self.downloaded_bytes / (1024 * 1024)),
+      )
+    _ => @settings.text(locale, DownloadVersion(version))
   }
 }
 
 ///|
 fn UpdateDownloadProgress::sidebar_label(
+  locale~ : @i18n.Locale = English,
   self : UpdateDownloadProgress,
 ) -> String {
   match self.percentage() {
-    Some(percent) => "Downloading \{percent}%"
-    None => "Downloading…"
+    Some(percent) =>
+      match locale {
+        SimplifiedChinese => "正在下载 \{percent}%"
+        TraditionalChinese => "正在下載 \{percent}%"
+        Japanese => "ダウンロード中 \{percent}%"
+        English => "Downloading \{percent}%"
+        Spanish => "Descargando \{percent}%"
+      }
+    None =>
+      match locale {
+        SimplifiedChinese => "正在下载…"
+        TraditionalChinese => "正在下載…"
+        Japanese => "ダウンロード中…"
+        English => "Downloading…"
+        Spanish => "Descargando…"
+      }
   }
 }
 
@@ -81,21 +105,29 @@ test "update download progress labels known and unknown totals" {
 /// the app at startup) travels with the request instead — `explicit` on
 /// `UpdateCheckFinished` — since it is a property of the reply's routing,
 /// not of the state.
+#derive(Eq)
 priv enum UpdateUx {
   UpdateUnknown
   CheckingForUpdate
   UpToDate
-  // A newer release; `installable` gates the accent Update button — a dev
-  // binary or a platform without a package only gets the announcement.
+  // A newer release; `installable` gates whether a download can start — a
+  // dev binary or a platform without a package only gets the announcement.
+  // Installable releases download themselves straight from the check, so
+  // this state is the resting point after a failed download, where the
+  // accent button offers a retry.
   UpdateAvailable(version~ : String, installable~ : Bool)
+  // A download in flight — started by the app itself right after a check,
+  // or by a retry click on the restored offer.
+  DownloadingUpdate(version~ : String, progress~ : UpdateDownloadProgress)
+  // Downloaded and staged; restarting is the user's call.
+  UpdateReady(version~ : String)
   // The modal asking to interrupt running conversations is up.
   ConfirmingRestart(version~ : String)
-  DownloadingUpdate(version~ : String, progress~ : UpdateDownloadProgress)
   // The bundle is swapped; the window is about to close.
   RestartingForUpdate(version~ : String)
   // What the Settings row shows when a check could not answer.
   UpdateCheckFailed(message~ : String)
-} derive(Eq)
+}
 
 ///|
 /// A decoded `check_update` reply. Kinds mirror the wire contract; see the
@@ -107,7 +139,7 @@ priv enum UpdateCheck {
   CheckFound(
     version~ : String,
     installable~ : Bool,
-    unavailable_reason~ : String?
+    unavailable_reason~ : String?,
   )
   CheckUnreachable(reason~ : String)
   CheckMalformed(reason~ : String)
@@ -133,7 +165,7 @@ fn UpdateCheck::from_reply(reply : @protocol.CheckUpdateReply) -> UpdateCheck {
 fn Model::fetch_app_info(self : Model, dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
   guard self.is_desktop else { return @cmd.none }
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let reply = @interop.bridge_request(
         Local,
         @commands.app_info,
@@ -141,8 +173,13 @@ fn Model::fetch_app_info(self : Model, dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
       ) catch {
         _ => return
       }
-      scheduler.add(dispatch(AppInfoLoaded(reply.version)))
+      scheduler.add(
+        dispatch(
+          AppInfoLoaded(version=reply.version, console_url=reply.console_url),
+        ),
+      )
     })
+    |> ignore
   })
 }
 
@@ -152,7 +189,7 @@ fn Model::fetch_app_info(self : Model, dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
 /// into `CheckUnreachable`, so the handler has one shape to route.
 fn check_for_updates(dispatch : @cmd.Emit[Msg], explicit~ : Bool) -> @cmd.Cmd {
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let result = try {
         // Self-update always targets the page's own desktop host, never a
         // focused remote device.
@@ -167,6 +204,7 @@ fn check_for_updates(dispatch : @cmd.Emit[Msg], explicit~ : Bool) -> @cmd.Cmd {
       }
       scheduler.add(dispatch(UpdateCheckFinished(result~, explicit~)))
     })
+    |> ignore
   })
 }
 
@@ -177,7 +215,7 @@ fn check_for_updates(dispatch : @cmd.Emit[Msg], explicit~ : Bool) -> @cmd.Cmd {
 /// `update.download_failed` carries a background failure.
 fn download_update(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       ignore(
         @interop.bridge_request(
           Local,
@@ -193,13 +231,14 @@ fn download_update(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
         },
       )
     })
+    |> ignore
   })
 }
 
 ///|
 /// Whether restarting now would cut a conversation off mid-run.
 fn Model::any_conversation_busy(self : Model) -> Bool {
-  self.conversations
-  .iter()
-  .any(conv => conv.is_running() || !(conv.compaction is NotCompacting))
+  self.conversations.any(conv => {
+    conv.is_running() || !(conv.controls.compaction is NotCompacting)
+  })
 }

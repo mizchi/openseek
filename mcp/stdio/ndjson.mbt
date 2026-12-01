@@ -7,8 +7,9 @@
 /// reader/writer pair. `on_close` is the synchronous teardown (e.g. terminate
 /// the subprocess and close its pipes) run when the client closes.
 priv struct NdjsonTransport {
-  reader : &@io.Reader
-  writer : &@io.Writer
+  reader : &@io.TextReader
+  writer : &@io.TextWriter
+  mut modern : Bool
   on_close : () -> Unit
 }
 
@@ -21,15 +22,21 @@ priv struct NdjsonTransport {
 /// endpoints (and terminate any process). There is deliberately no default: a
 /// no-op `on_close` would leave the client's tasks and fds alive.
 fn NdjsonTransport::NdjsonTransport(
-  reader : &@io.Reader,
-  writer : &@io.Writer,
+  reader : &@io.TextReader,
+  writer : &@io.TextWriter,
   on_close~ : () -> Unit,
 ) -> NdjsonTransport {
-  { reader, writer, on_close, }
+  { reader, writer, on_close, modern: false, }
 }
 
 ///|
 impl @jsonrpc.Transport for NdjsonTransport with fn send(self, message) {
+  if @wire.request_version(message) is Some(_) {
+    self.modern = true
+  }
+  if message is { "method": "initialize", .. } {
+    self.modern = false
+  }
   // One line per message; JSON stringify never emits a newline, so the frame is
   // unambiguous.
   self.writer.write("\{message.stringify()}\n")
@@ -43,10 +50,7 @@ impl @jsonrpc.Transport for NdjsonTransport with fn recv(self) {
   // the "stdout carries only UTF-8 MCP messages" contract) returns `None`, which
   // closes the connection.
   for ;; {
-    let line = self.reader.read_until("\n") catch {
-      error if @async.is_being_cancelled() => raise error
-      _ => None
-    }
+    let line = self.reader.read_until("\n") catch { _ => None }
     guard line is Some(line) else { return None }
     let trimmed = line.trim(chars="\r\n")
     if trimmed == "" {
@@ -55,7 +59,12 @@ impl @jsonrpc.Transport for NdjsonTransport with fn recv(self) {
     try @json.parse(trimmed) catch {
       _ => continue
     } noraise {
-      message => return Some(message)
+      message => {
+        if self.modern && message is { "method": _, "id": _, .. } {
+          continue
+        }
+        return Some(message)
+      }
     }
   }
 }

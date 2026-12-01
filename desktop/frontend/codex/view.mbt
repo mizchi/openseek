@@ -5,23 +5,34 @@
 ///|
 /// Display strings for the topbar status and the Settings page's Codex
 /// account group; both render the same connection and account facts.
-pub fn State::connection_label(self : State) -> String {
+pub fn AccountStatus::connection_label(
+  self : AccountStatus,
+  locale~ : @i18n.Locale = English,
+) -> String {
   match self.connection {
-    CodexStarting => "Starting Codex…"
-    CodexReady => if self.is_running() { "Running" } else { "Connected" }
+    CodexStarting => status_text(locale, Starting)
+    CodexReady =>
+      if self.running {
+        status_text(locale, Running)
+      } else {
+        status_text(locale, Connected)
+      }
     CodexUnavailable(message) => message
   }
 }
 
 ///|
-pub fn State::account_label(self : State) -> String {
+pub fn AccountStatus::account_label(
+  self : AccountStatus,
+  locale~ : @i18n.Locale = English,
+) -> String {
   match self.account {
-    CodexAccountUnknown => "Checking account…"
+    CodexAccountUnknown => status_text(locale, CheckingAccount)
     CodexSignedOut(requires_auth) =>
       if requires_auth {
-        "Sign in required"
+        status_text(locale, SignInRequired)
       } else {
-        "No account required"
+        status_text(locale, NoAccountRequired)
       }
     CodexSignedIn(kind~, plan~) =>
       match plan {
@@ -36,6 +47,7 @@ pub fn State::account_label(self : State) -> String {
 /// catalogs omit effort metadata; in that case there is no honest selector to
 /// render and ordinary turns keep inheriting Codex's own configuration.
 pub fn State::reasoning_effort_chip(
+  locale~ : @i18n.Locale = English,
   self : State,
   open : Bool,
 ) -> @composer.ReasoningSelect? {
@@ -47,13 +59,12 @@ pub fn State::reasoning_effort_chip(
   guard !selected.is_empty() else { return None }
   let options = model.reasoning_efforts.map(option => @composer.ModelOption::{
     value: option.value,
-    label: option.value,
+    label: reasoning_label(locale, option.value),
   })
   let description = model.reasoning_efforts
     .iter()
     .find_first(option => option.value == selected)
-    .map(option => option.description)
-    .unwrap_or("")
+    .map_or("", option => option.description)
   Some({
     id: "codex-reasoning-picker",
     options,
@@ -61,11 +72,66 @@ pub fn State::reasoning_effort_chip(
     disabled: options.length() <= 1,
     open,
     title: if description.is_empty() {
-      "Reasoning effort: " + selected
+      ui(locale, ReasoningPrefix) + reasoning_label(locale, selected)
     } else {
-      "Reasoning effort: \{selected} — \{description}"
+      "\{ui(locale, ReasoningPrefix)}\{reasoning_label(locale, selected)} — \{description}"
     },
   })
+}
+
+///|
+fn reasoning_label(locale : @i18n.Locale, value : String) -> String {
+  match locale {
+    English => value
+    Spanish =>
+      match value {
+        "none" => "Ninguno"
+        "minimal" => "Mínimo"
+        "low" => "Bajo"
+        "medium" => "Medio"
+        "high" => "Alto"
+        "xhigh" => "Muy alto"
+        "max" => "Máximo"
+        "ultra" => "Ultra"
+        _ => value
+      }
+    Japanese =>
+      match value {
+        "none" => "なし"
+        "minimal" => "最小"
+        "low" => "低"
+        "medium" => "中"
+        "high" => "高"
+        "xhigh" => "非常に高い"
+        "max" => "最大"
+        "ultra" => "超高"
+        _ => value
+      }
+    SimplifiedChinese =>
+      match value {
+        "none" => "无"
+        "minimal" => "最低"
+        "low" => "低"
+        "medium" => "中"
+        "high" => "高"
+        "xhigh" => "极高"
+        "max" => "最高"
+        "ultra" => "超高"
+        _ => value
+      }
+    TraditionalChinese =>
+      match value {
+        "none" => "無"
+        "minimal" => "最低"
+        "low" => "低"
+        "medium" => "中"
+        "high" => "高"
+        "xhigh" => "極高"
+        "max" => "最高"
+        "ultra" => "超高"
+        _ => value
+      }
+  }
 }
 
 ///|
@@ -88,9 +154,9 @@ fn SidebarContext::project_registered(
 
 ///|
 fn SidebarContext::draft_input(
+  locale~ : @i18n.Locale = English,
   self : SidebarContext,
   draft : CodexDraftTask,
-  nested : Bool,
 ) -> @conversation.Input {
   let root = draft.project_root.unwrap_or(draft.cwd).trim().to_owned()
   {
@@ -104,19 +170,17 @@ fn SidebarContext::draft_input(
     // The same label an unsent OpenSeek chat's row carries: the two agents'
     // composing rows are one concept in the shared sidebar, and the model
     // chip already names which agent the chat will start with.
-    label: "New chat",
-    nested,
-    subrun: false,
+    label: ui(locale, NewChat),
+    nested: true,
     active: self.selected,
     loading: false,
     load_failed: false,
     running: false,
     openable: true,
-    worktree: None,
-    run_mark: @conversation.NoRunMark,
-    trailing: [],
     rename: None,
-    children: [],
+    run_mark: @conversation.NoRunMark,
+    pull_request: None,
+    trailing: [],
   }
 }
 
@@ -124,7 +188,8 @@ fn SidebarContext::draft_input(
 /// The native Codex boundary resolves every linked worktree to its main local
 /// checkout. That project root, never the exact thread cwd, is the grouping
 /// identity used by the sidebar.
-priv struct CodexProject(String) derive(Debug, Eq)
+#derive(Debug, Eq)
+priv struct CodexProject(String)
 
 ///|
 fn CodexDraftTask::grouping_root(self : CodexDraftTask) -> String {
@@ -132,10 +197,8 @@ fn CodexDraftTask::grouping_root(self : CodexDraftTask) -> String {
 }
 
 ///|
-/// One Codex thread's contribution to a shared project row: the component
-/// input plus the app-server activity stamp the root needs to interleave it
-/// with OpenSeek's own conversations by recency.
-pub(all) struct CodexProjectRow {
+/// A Codex row and the activity stamp used to order it with OpenSeek rows.
+pub struct CodexProjectRow {
   input : @conversation.Input
   updated_at_ms : Double?
 }
@@ -143,10 +206,11 @@ pub(all) struct CodexProjectRow {
 ///|
 /// A recoverable composing draft's row when it belongs to this registered
 /// project but the Codex page is not on screen. While selected, the draft is
-/// represented by the project's activation instead of a redundant "New chat"
+/// represented by the project's activation instead of a redundant ui(locale, NewChat)
 /// child row. The root pins an off-screen draft with the other this-session
 /// rows instead of ranking it by a stamp it cannot have yet.
 pub fn State::project_draft(
+  locale~ : @i18n.Locale = English,
   self : State,
   context : SidebarContext,
   root : String,
@@ -157,7 +221,7 @@ pub fn State::project_draft(
     CodexProject(draft.grouping_root()) == CodexProject(root) else {
     return None
   }
-  Some(context.draft_input(draft, true))
+  Some(context.draft_input(locale~, draft))
 }
 
 ///|
@@ -165,19 +229,18 @@ pub fn State::project_draft(
 /// longer owns a sidebar section — its conversations live beside OpenSeek's
 /// in the shared Projects section, distinguished only by their row identity.
 pub fn State::project_conversations(
+  locale~ : @i18n.Locale = English,
   self : State,
   context : SidebarContext,
   root : String,
 ) -> Array[CodexProjectRow] {
-  // A thread is either nested here or a loose top-level row — never both.
-  // `loose_entries` claims every unregistered root, so this side must refuse
-  // them even if a caller passes one.
   guard context.project_registered(root) else { return [] }
   let project = CodexProject(root)
   [
-    for thread in self.threads if thread.project_key() == Some(project) => {
+    for thread in self.threads if thread.project_key() is Some(thread_project) &&
+    thread_project == project => {
       CodexProjectRow::{
-        input: thread.sidebar_input(self, context, true),
+        input: thread.sidebar_input(locale~, self, context),
         updated_at_ms: thread.updated_at_ms,
       }
     }
@@ -199,9 +262,9 @@ pub fn State::project_activation(
   let holds = match self.selection {
     CodexDraftTask(draft) => CodexProject(draft.grouping_root()) == project
     CodexStoredTask(thread) =>
-      thread.project_root
-      .map(root => CodexProject(root.trim().to_owned()) == project)
-      .unwrap_or(false)
+      thread.project_root.map_or(false, root => {
+        CodexProject(root.trim().to_owned()) == project
+      })
     CodexNoTask => false
   }
   if holds {
@@ -212,51 +275,29 @@ pub fn State::project_activation(
 }
 
 ///|
-/// Codex conversations whose project root is missing or not a registered
-/// project. They keep top-level rows at the end of the shared Projects
-/// section, exactly as they did in the retired Codex section.
-pub fn State::loose_entries(
-  self : State,
-  context : SidebarContext,
-) -> Array[@section.Entry] {
-  let entries : Array[@section.Entry] = []
-  let loose_draft = self
-    .active_draft()
-    .filter(draft => {
-      let root = draft.grouping_root()
-      root.is_empty() || !context.project_registered(root)
-    })
-  if loose_draft is Some(draft) {
-    entries.push(@section.Conversation(context.draft_input(draft, false)))
-  }
-  for thread in self.threads {
-    if thread
-      .project_key()
-      .map(project => !context.project_registered(project.0))
-      .unwrap_or(true) {
-      entries.push(
-        @section.Conversation(thread.sidebar_input(self, context, false)),
-      )
-    }
-  }
-  entries
-}
-
-///|
 /// Codex archived tasks join OpenSeek's existing Archived chats section. They
 /// stay non-selectable until restored because the live Codex page owns writer
 /// and composer state only for active app-server threads.
-pub fn State::archived_sidebar_entries(
-  self : State,
+#derive(Eq)
+struct Archive(Array[CodexThreadRow])
+
+///|
+pub fn State::archived_catalog(self : State) -> Archive {
+  Archive(self.archived_threads)
+}
+
+///|
+pub fn Archive::rows(
+  self : Archive,
+  locale~ : @i18n.Locale = English,
   channel : @interop.ChannelId,
-) -> Array[@section.Entry] {
-  self.archived_threads.map(thread => {
-    @section.Conversation(thread.archived_sidebar_input(channel))
-  })
+) -> Array[@conversation.Input] {
+  self.0.map(thread => thread.archived_sidebar_input(locale~, channel))
 }
 
 ///|
 fn CodexThreadRow::archived_sidebar_input(
+  locale~ : @i18n.Locale = English,
   self : CodexThreadRow,
   channel : @interop.ChannelId,
 ) -> @conversation.Input {
@@ -267,31 +308,23 @@ fn CodexThreadRow::archived_sidebar_input(
       conversation=self.id,
       root?=self.project_root,
     ),
-    title: self.cwd.unwrap_or(self.title),
-    label: self.title,
+    title: self.cwd.unwrap_or(self.title.unwrap_or(ui(locale, NewChat))),
+    label: self.title.unwrap_or(ui(locale, NewChat)),
     nested: false,
-    subrun: false,
     active: false,
     loading: false,
     load_failed: false,
     running: false,
     openable: false,
-    worktree: None,
-    run_mark: @conversation.NoRunMark,
-    trailing: [
-      @conversation.Restore(
-        title="Restore this Codex conversation to the sidebar",
-      ),
-    ],
     rename: None,
-    children: [],
+    run_mark: @conversation.NoRunMark,
+    pull_request: None,
+    trailing: [@conversation.Restore(title=ui(locale, RestoreCodex))],
   }
 }
 
 ///|
-/// A missing project root means the thread cwd was absent or its deleted
-/// worktree could no longer be resolved. Keep those records together instead
-/// of promoting an opaque worktree directory into a project row.
+/// Use the resolved project root, never an unresolved worktree directory.
 fn CodexThreadRow::project_key(self : CodexThreadRow) -> CodexProject? {
   self.project_root
   .map(root => root.trim().to_owned())
@@ -304,13 +337,13 @@ fn CodexThreadRow::project_key(self : CodexThreadRow) -> CodexProject? {
 /// root dispatcher translates the stable id into open/archive messages; this
 /// adapter contains no commands and keeps the component input comparable.
 fn CodexThreadRow::sidebar_input(
+  locale~ : @i18n.Locale = English,
   self : CodexThreadRow,
   state : State,
   context : SidebarContext,
-  nested : Bool,
 ) -> @conversation.Input {
   let selected = context.selected &&
-    state.active_thread().map(item => item.id == self.id).unwrap_or(false)
+    state.active_thread().map_or(false, item => item.id == self.id)
   let activity = state.activity.entry(self.id)
   let needs_input = state.pending_requests.any(request => {
     request.thread_id == self.id
@@ -328,22 +361,18 @@ fn CodexThreadRow::sidebar_input(
       conversation=self.id,
       root?=self.project_root,
     ),
-    title: self.cwd.unwrap_or(self.title),
-    label: self.title,
-    nested,
-    subrun: false,
+    title: self.cwd.unwrap_or(self.title.unwrap_or(ui(locale, NewChat))),
+    label: self.title.unwrap_or(ui(locale, NewChat)),
+    nested: true,
     active: selected,
     loading: false,
     load_failed: false,
     running,
     openable: true,
-    worktree: self.worktree
-    .filter(worktree => worktree.present)
-    .map(worktree => worktree.name),
-    run_mark,
-    trailing: [@conversation.Archive(title="Archive Codex conversation")],
     rename: None,
-    children: [],
+    run_mark,
+    pull_request: None,
+    trailing: [@conversation.Archive(title=ui(locale, ArchiveCodex))],
   }
 }
 
@@ -351,6 +380,7 @@ fn CodexThreadRow::sidebar_input(
 /// Translate app-server Git data once at the package boundary. The shared
 /// presentation owns every label, tone, tooltip, row, and link after this.
 fn CodexGitStatus::presentation(
+  locale~ : @i18n.Locale = English,
   self : CodexGitStatus,
 ) -> @composer.GitPresentation? {
   // App-server normally returns the branch beside a pull request. Preserve
@@ -358,7 +388,7 @@ fn CodexGitStatus::presentation(
   // still useful, and its details can name the branch as unknown.
   let branch = match self.branch {
     Some(branch) if !branch.is_empty() => branch
-    _ if self.pull_request is Some(_) => "Unknown"
+    _ if self.pull_request is Some(_) => ui(locale, UnknownLabel)
     _ => return None
   }
   Some(
@@ -383,7 +413,7 @@ fn CodexGitStatus::presentation(
       compare_url?=self.compare_url,
       missing_pull_request?=if self.pull_request is None &&
         self.compare_url is None {
-        Some("No matching pull request")
+        Some(ui(locale, NoMatchingPr))
       } else {
         None
       },
@@ -396,8 +426,7 @@ fn CodexGitStatus::presentation(
 /// terminal, file-editor, and external-link policy in the root shell.
 pub(all) struct PageActions {
   toggle_terminal : @cmd.Cmd
-  toggle_files : @cmd.Cmd
-  workspace_label : (@common.Uri) -> String
+  conversation_heading : (String, String, @common.Uri?) -> Array[@html.Html]
   // The root shell supplies the one transcript view shared with OpenSeek.
   // Codex owns the normalized items, but no parallel message/activity DOM.
   transcript : @html.Html
@@ -407,23 +436,20 @@ pub(all) struct PageActions {
 }
 
 ///|
-/// The Codex conversation uses the same three-row main-column shape as an
-/// OpenSeek conversation: one compact topbar, one transcript, one composer.
-/// Conversation switching belongs to the global sidebar, not inside here.
-pub fn State::page(
+/// Contents for the shell-owned header; the shell owns its DOM and geometry.
+pub fn State::header(
+  locale~ : @i18n.Locale = English,
   self : State,
-  dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
-  terminal_open : Bool,
-  file_panel_open : Bool,
+  terminal_open~ : Bool,
+  narrow~ : Bool,
   actions : PageActions,
 ) -> Array[@html.Html] {
   // Account actions (sign in/out, the pending sign-in page) live in the
   // Settings page's Codex group; the topbar keeps only the status label.
-  let topbar : Array[@html.Html] = []
   let title = match self.selection {
-    CodexDraftTask(_) => "New chat"
-    CodexStoredTask(thread) => thread.title
+    CodexDraftTask(_) => ui(locale, NewChat)
+    CodexStoredTask(thread) => thread.title.unwrap_or(ui(locale, NewChat))
     CodexNoTask => "Codex"
   }
   let placement = self.active_placement(channel)
@@ -434,20 +460,8 @@ pub fn State::page(
     CodexStoredTask(thread) => thread.cwd.unwrap_or(thread.id)
     CodexNoTask => "Codex app-server"
   }
-  topbar.push(
-    // Source selection already lives in the global sidebar. The conversation
-    // title occupies the same topbar slot as an OpenSeek title instead of
-    // growing a second product header inside the shared shell.
-    @html.span(class="topbar-title", title=tooltip, title),
-  )
-  if workspace is Some(workspace) {
-    topbar.push(
-      @html.span(class="topbar-workspace", title=workspace.path, [
-        icon(icon_folder),
-        @html.text((actions.workspace_label)(workspace)),
-      ]),
-    )
-  }
+  let status = self.account_status()
+  let topbar = (actions.conversation_heading)(title, tooltip, workspace)
   topbar.push(
     @html.div(
       class=if self.is_running() { "run-status accent" } else { "run-status" },
@@ -458,8 +472,11 @@ pub fn State::page(
           @html.span(class="run-dot", "")
         },
         @html.span(class="run-text", [
-          @html.span(class="codex-connection", self.connection_label()),
-          @html.span(class="codex-account-label", " · " + self.account_label()),
+          @html.span(class="codex-connection", status.connection_label(locale~)),
+          @html.span(
+            class="codex-account-label",
+            " · " + status.account_label(),
+          ),
         ]),
       ],
     ),
@@ -467,58 +484,48 @@ pub fn State::page(
   // These are OpenSeek's existing host panels, re-rooted by `file_ctx` and
   // `terminal_ctx` to the selected app-server thread. They stay in this one
   // topbar instead of creating a nested Codex application frame.
-  topbar.push(
-    @html.button(
-      class=if terminal_open { "panel-toggle active" } else { "panel-toggle" },
-      disabled=!terminal_available,
-      title=if terminal_open {
-        "Hide terminal"
-      } else if terminal_available {
-        "Show terminal"
-      } else {
-        "Terminal requires an available Codex task placement"
-      },
-      on_click=actions.toggle_terminal,
-      icon(icon_terminal),
-    ),
-  )
-  // An open file panel carries its close toggle in the breadcrumb, matching
-  // the OpenSeek conversation topbar. Without a cwd there is no safe root to
-  // list, so the disabled button explains why no guessed directory is opened.
-  if !file_panel_open {
+  // Header buttons explicitly write their disabled property because a newly
+  // loaded workspace can shift them into a neighboring button's DOM slot.
+  if !narrow {
     topbar.push(
       @html.button(
-        class="panel-toggle",
-        disabled=workspace is None,
-        title=if workspace is Some(_) {
-          "Show files"
+        class=if terminal_open {
+          "panel-toggle terminal-toggle active"
         } else {
-          "Files require a Codex working directory"
+          "panel-toggle terminal-toggle"
         },
-        on_click=actions.toggle_files,
-        icon(icon_layout_sidebar_right),
+        disabled=!terminal_available,
+        title=if terminal_open {
+          ui(locale, HideTerminal)
+        } else if terminal_available {
+          ui(locale, ShowTerminal)
+        } else {
+          ui(locale, TerminalPlacement)
+        },
+        on_click=actions.toggle_terminal,
+        icon(icon_terminal),
       ),
     )
   }
-  let page : Array[@html.Html] = [
-    @html.div(class="topbar codex-topbar", topbar),
-    actions.transcript,
-    actions.composer,
-  ]
-  if self.archive_confirm is Some(confirm) {
-    page.push(
-      @composer.WorktreeArchiveDialog::{
-        refusal: confirm.refusal,
-        conversation_noun: "task",
-        cancel: dispatch(CancelArchiveDiscard),
-        confirm: dispatch(ConfirmArchiveDiscard),
-      }.render(),
-    )
-  }
-  if self.permission_picker.confirmation_dialog(dispatch) is Some(dialog) {
-    page.push(dialog)
-  }
-  page
+  topbar
+}
+
+///|
+pub fn State::archive_dialog(
+  self : State,
+  locale~ : @i18n.Locale,
+  emit : @cmd.Emit[Msg],
+) -> @html.Html {
+  @composer.worktree_archive_dialog(
+    locale~,
+    id="worktree-archive-dialog",
+    self.archive_confirm.map(confirm => @composer.WorktreeArchiveDialog::{
+      refusal: confirm.refusal,
+      conversation_noun: "task",
+      cancel: emit(CancelArchiveDiscard),
+      confirm: emit(ConfirmArchiveDiscard),
+    }),
+  )
 }
 
 ///|
@@ -528,11 +535,9 @@ test "Codex archived catalog contributes restore inputs" {
     true,
     State().activity.frontier(),
   )
-  let entries = state.archived_sidebar_entries(@interop.ChannelId::Local)
-  assert_eq(entries.length(), 1)
-  guard entries[0] is @section.Conversation(row) else {
-    fail("expected an archived conversation input")
-  }
+  let rows = state.archived_catalog().rows(@interop.ChannelId::Local)
+  assert_eq(rows.length(), 1)
+  let row = rows[0]
   assert_false(row.openable)
   assert_true(row.trailing is [@conversation.Restore(..)])
 }
@@ -540,7 +545,7 @@ test "Codex archived catalog contributes restore inputs" {
 ///|
 test "Codex threads join their registered project's shared row" {
   let data : Array[Json] = []
-  for number = 1; number <= 6; number = number + 1 {
+  for number in 1..<=6 {
     data.push({
       "id": "thread-\{number}",
       "projectRoot": "/work/openseek",
@@ -562,7 +567,6 @@ test "Codex threads join their registered project's shared row" {
   assert_eq(conversations.length(), 6)
   assert_true(conversations[0].input.nested)
   assert_eq(state.project_conversations(context, "/work/other").length(), 0)
-  assert_eq(state.loose_entries(context).length(), 0)
 }
 
 ///|
@@ -730,11 +734,10 @@ test "background Codex activity follows its thread instead of selection" {
   assert_true(rows[1].input.run_mark is @conversation.NoRunMark)
 
   for
-    outcome in [
+    (wire_status, expected) in [
       ("completed", @conversation.CompletedMark),
       ("failed", @conversation.FailedMark),
     ] {
-    let (wire_status, expected) = outcome
     let stale_frontier = running.activity.frontier()
     let turn : Json = { "id": "turn-1", "status": wire_status, "items": [] }
     let completed = running.with_notification(
@@ -781,4 +784,17 @@ test "background Codex activity follows its thread instead of selection" {
     let read = opened.project_conversations(context, "/work/openseek")
     assert_true(read[0].input.run_mark is @conversation.NoRunMark)
   }
+}
+
+///|
+/// Label for the shell-owned file panel control, including unavailable roots.
+pub fn State::files_toggle_label(
+  self : State,
+  channel : @interop.ChannelId,
+  locale~ : @i18n.Locale = English,
+) -> String {
+  let workspace = self
+    .active_placement(channel)
+    .bind(placement => placement.checkout_root())
+  ui(locale, if workspace is Some(_) { ShowFiles } else { FilesDirectory })
 }

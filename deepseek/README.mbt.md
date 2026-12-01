@@ -6,29 +6,30 @@ testing compatible chat behavior without network access. The typed model list
 also covers Kimi K2.7 Code and Z.AI GLM 5.3 models where their request policies
 differ from DeepSeek's.
 
-The HTTP client lives in `bobzhang/openseek/deepseek/client`.
+The HTTP client lives in `moonbitlang/openseek/deepseek/client`.
 
 ## API Shape
 
 - `Model`: provider-tagged chat models, e.g. `Deepseek(V4Pro)`,
-  `Kimi(K27Code)`, and `Glm(G53)`, with `Show` for wire strings and `Debug` for
-  inspection.
-- `Model::api_key(matches)`: resolves the key a command main should send for
-  this model — an explicit `--api-key` first, then the provider-specific
-  option (`--deepseek-api-key` / `--kimi-api-key` / `--glm-api-key`, which the
-  command tables back with `DEEPSEEK` / `KIMI` / `GLM`), and `None` when
-  neither is set. It is the
-  shared answer to *where a key may come from*; whether a missing one is fatal,
-  and what to say about it, is left to each command main. This is the one place
-  in the package that reads parsed CLI options, and it lives here because the
-  model tag is what decides which provider a key belongs to.
+  `Deepseek(V4Flash)` (the canonical `deepseek-flash` wire name), `Kimi(K27Code)`,
+  and `Glm(G53)`, with `Show` for wire strings and `Debug` for inspection.
+- `Model::api_key_env()`: names the environment variable for this model's
+  credential. CLI commands use `@cli.resolve_api_key(model, matches)` to
+  select a key from parsed arguments and environment variables.
 - `ThinkingMode`: typed thinking control (`No`, `High`, or `Max`), translated
   to each provider's supported request policy.
 - `Role`: `System`, `User`, `Assistant`, and `Tool(tool_call_id)`, with `Show`
   for wire strings and `Debug` for inspection.
-- `ChatMessage(role, content=..., tool_calls?, reasoning_content?)`: one typed
-  chat message constructor. Use `Assistant` with `tool_calls` for the assistant
+- `ChatMessage(role, content=[Text(...)], tool_calls?, reasoning_content?)`: one typed
+  chat message constructor. `content=[...]` supplies an ordered array of
+  `Text(...)`, `File(file_id=...)`, and `ImageUrl(url=...)` parts for user/tool messages.
+  Request encoders reject invalid content with `ChatMessageError`.
+  Use `Assistant` with `tool_calls` for the assistant
   message that must be sent back after DeepSeek requests native tool calls.
+- `Content`: wraps the message's ordered parts. `content.text()` concatenates
+  every text fragment without separators and skips files; `content.iter()`
+  visits every part. `content.is_text_only()` distinguishes pure text from
+  content with files when text equality alone would lose information.
 - `ResponseFormat`: optional assistant content constraint. Leave absent for
   normal text; pass `JsonObject` only when the assistant content must be a JSON
   object.
@@ -122,7 +123,7 @@ classDiagram
 
   class ChatMessage {
     +Role role
-    +String content
+    +Content content
     +ToolCall[] tool_calls
     +String? reasoning_content
     +ChatMessage(Role, content, tool_calls, reasoning_content)
@@ -192,7 +193,7 @@ DeepSeek tool calling uses the same flow described in the
 [official API docs](https://api-docs.deepseek.com/guides/tool_calls): send
 `tools` with a chat request, read `response.tool_calls`, append the assistant
 tool-call message, execute each local function, then append
-`ChatMessage(Tool(call.id), content=result)` before the next request.
+`ChatMessage(Tool(call.id), content=[Text(result)])` before the next request.
 
 ### `ToolDefinition` vs `ToolCall`
 
@@ -208,11 +209,11 @@ The usual sequence is:
 1. Define available tools with `ToolDefinition(...)`.
 2. Send them with `Client::chat(..., tools=[...])`.
 3. Decode DeepSeek's response into `ToolCall` values.
-4. Append `ChatMessage(Assistant, content=response.content,
+4. Append `ChatMessage(Assistant, content=[Text(response.content)],
    tool_calls=response.tool_calls)` so the conversation records the model's
    requested calls.
 5. Execute each local function after parsing `ToolCall.arguments`.
-6. Append each result as `ChatMessage(Tool(call.id), content=result)`.
+6. Append each result as `ChatMessage(Tool(call.id), content=[Text(result)])`.
 
 ```mermaid
 sequenceDiagram
@@ -229,7 +230,7 @@ sequenceDiagram
   loop each ToolCall
     Caller->>Tool: parse arguments and execute
     Tool-->>Caller: result text
-    Caller->>Caller: append ChatMessage(Tool(call.id), content=result)
+    Caller->>Caller: append ChatMessage(Tool(call.id), content=[Text(result)])
   end
   Caller->>API: next chat request with tool results
 ```
@@ -238,10 +239,10 @@ sequenceDiagram
 ///|
 test "encode chat request values" {
   let body = @deepseek.encode_chat_request(model=Deepseek(V4Flash)) <| [
-    ChatMessage(User, content="write a MoonBit test"),
+    ChatMessage(User, content=[Text("write a MoonBit test")]),
   ]
   json_inspect(body, content={
-    "model": "deepseek-v4-flash",
+    "model": "deepseek-flash",
     "messages": [{ "role": "user", "content": "write a MoonBit test" }],
     "stream": false,
   })
@@ -261,8 +262,8 @@ test "encode tool-enabled chat request" {
       }),
     ],
   ) <| [
-    ChatMessage(User, content="read README.mbt.md"),
-    ChatMessage(Assistant, content="", tool_calls=[
+    ChatMessage(User, content=[Text("read README.mbt.md")]),
+    ChatMessage(Assistant, content=[Text("")], tool_calls=[
       ToolCall(
         id="call_1",
         name="read",
@@ -271,7 +272,7 @@ test "encode tool-enabled chat request" {
     ]),
   ]
   json_inspect(body, content={
-    "model": "deepseek-v4-flash",
+    "model": "deepseek-flash",
     "messages": [
       { "role": "user", "content": "read README.mbt.md" },
       {
@@ -315,10 +316,10 @@ test "encode json-object response request" {
     model=Deepseek(V4Flash),
     response_format=JsonObject,
   ) <| [
-    ChatMessage(User, content="return {\"ok\":true}"),
+    ChatMessage(User, content=[Text("return {\"ok\":true}")]),
   ]
   json_inspect(body, content={
-    "model": "deepseek-v4-flash",
+    "model": "deepseek-flash",
     "messages": [{ "role": "user", "content": "return {\"ok\":true}" }],
     "stream": false,
     "response_format": { "type": "json_object" },

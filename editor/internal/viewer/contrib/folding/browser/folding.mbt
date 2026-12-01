@@ -21,10 +21,11 @@
 /// (`folding.ts:54-59`). Provider identity and folded-import state are absent
 /// with those unported features; `line_count` remains part of the persisted
 /// shape for source fidelity.
+#derive(Debug)
 struct FoldingStateMemento {
   collapsed_regions : Array[FoldingLineMemento]?
-  line_count : Int?
-} derive(Debug)
+  line_count : Int32?
+}
 
 ///|
 /// Receives how many ranges a provider computed and whether the limit
@@ -32,8 +33,8 @@ struct FoldingStateMemento {
 /// takes the computed count and the applied limit, `None` standing for the
 /// source's `false` ("not limited").
 pub(all) struct FoldingLimitReporter {
-  limit : () -> Int
-  update : (Int, Int?) -> Unit
+  limit : () -> Int32
+  update : (Int32, Int32?) -> Unit
 }
 
 ///|
@@ -42,7 +43,7 @@ pub(all) struct FoldingLimitReporter {
 /// (`folding.ts`): whether any selection starts within the given inclusive
 /// line range.
 struct SelectedLines {
-  starts_inside : (Int, Int) -> Bool
+  starts_inside : (Int32, Int32) -> Bool
 }
 
 ///|
@@ -68,7 +69,7 @@ pub const FOLDING_CONTROLLER_ID : String = "editor.contrib.folding"
 ///|
 /// The controller's `mouseDownInfo` (`folding.ts:112`).
 pub(all) struct FoldingMouseDownInfo {
-  line_number : Int
+  line_number : Int32
   icon_clicked : Bool
 }
 
@@ -163,8 +164,3 @@ pub fn FoldingController::clear_local(self : FoldingController) -> Unit {
   self.mouse_down_info = None
   self.restoring_view_state = false
 }
-
-///|
-#deprecated("Use `Debug::to_repr` via the trait or `Repr(value)` instead", skip_current_package=true)
-#doc(hidden)
-pub extend FoldingStateMemento with Debug::{to_repr}

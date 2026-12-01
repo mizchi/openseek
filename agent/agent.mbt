@@ -3,7 +3,7 @@
 /// by the context window instead — a response at the ceiling yields the
 /// turn with a checkpoint summary — so a step count only binds when a
 /// caller passes one explicitly.
-pub let unbounded_max_steps : Int = @int.MAX_VALUE
+pub let unbounded_max_steps : Int32 = @int.MAX_VALUE
 
 ///|
 /// The staleness reminder injected when the `plan` tool has gone unused for
@@ -44,7 +44,7 @@ fn plan_reminder_text(checklist : String?) -> String {
 /// successfully recorded plan for the reminder to re-surface.
 priv struct PlanCadence {
   registered : Bool
-  mut silent_steps : Int
+  mut silent_steps : Int32
   mut checklist : String?
   mut nagged_without_plan : Bool
 }
@@ -129,22 +129,23 @@ pub async fn run_turn_with_append(
   session~ : @agent_session.Session,
   task~ : String,
   append_item~ : async (@agent_session.Session, @agent_session.SessionItem) -> @agent_session.Session,
-  max_steps? : Int = unbounded_max_steps,
-  thinking? : @deepseek.ThinkingMode = Max,
+  max_steps~ : Int32 = unbounded_max_steps,
+  thinking~ : @deepseek.ThinkingMode = Max,
   api_url? : String,
-  retry_attempts? : Int,
-  retry_backoff_ms? : Int,
-  workspace_root? : String = ".",
+  retry_attempts? : Int32,
+  retry_backoff_ms? : Int32,
+  workspace_root~ : String = ".",
   approval? : @agent_runtime.ApprovalChannel,
 ) -> @agent_session.Session {
+  let mut result = session
   @async.with_task_group() <| group => {
-    run_turn_in_scope(
+    result = run_turn_in_scope(
       runtime=AgentRuntime(workspace_root~, approval?),
       scope=AgentTaskScope(group),
       api_key~,
       model~,
       session~,
-      task~,
+      content=Content([Text(task)]),
       append_item~,
       max_steps~,
       thinking~,
@@ -153,6 +154,7 @@ pub async fn run_turn_with_append(
       retry_backoff_ms?,
     )
   }
+  result
 }
 
 ///|
@@ -245,23 +247,30 @@ async test "run_turn_with_append closes failed persisted turns" {
 /// The caller owns the lifetime of `runtime`, `scope`, and any shared
 /// `tools` registry passed here. Provider reasoning fragments always join the
 /// transient event stream; consumers choose whether and how to present them.
-pub async fn[X] run_turn_in_scope(
+pub async fn run_turn_in_scope(
   runtime~ : @agent_runtime.AgentRuntime,
-  scope~ : @agent_runtime.AgentTaskScope[X],
+  scope~ : @agent_runtime.AgentTaskScope,
   api_key~ : String,
   model~ : @deepseek.Model,
   session~ : @agent_session.Session,
-  task~ : String,
+  content~ : @agent_session.Content,
   submission_id? : String,
   append_item~ : async (@agent_session.Session, @agent_session.SessionItem) -> @agent_session.Session,
-  max_steps? : Int = unbounded_max_steps,
-  thinking? : @deepseek.ThinkingMode = Max,
+  max_steps~ : Int32 = unbounded_max_steps,
+  thinking~ : @deepseek.ThinkingMode = Max,
   api_url? : String,
-  retry_attempts? : Int,
-  retry_backoff_ms? : Int,
+  retry_attempts? : Int32,
+  retry_backoff_ms? : Int32,
   tools? : @agent_tool.Tools,
   on_goal_met? : async (String, @agent_session.GoalBaseline?) -> String?,
 ) -> @agent_session.Session {
+  let session = session
+    |> append_item(User(UserMessage(content, submission_id?)))
+  let trace_session_id = session.id().value()
+  let trace_turn_id = match submission_id {
+    Some(id) if !id.is_blank() => id.trim().to_owned()
+    _ => "seq_\{session.last_sequence()}"
+  }
   let client = @client.Client(
     api_key~,
     model~,
@@ -269,6 +278,10 @@ pub async fn[X] run_turn_in_scope(
     api_url?,
     retry_attempts?,
     retry_backoff_ms?,
+    telemetry_headers={
+      "X-MoonBit-Session-Id": trace_session_id,
+      "X-MoonBit-Turn-Id": trace_turn_id,
+    },
   )
   let summary_client = @client.Client(
     api_key~,
@@ -277,8 +290,11 @@ pub async fn[X] run_turn_in_scope(
     thinking=No,
     retry_attempts?,
     retry_backoff_ms?,
+    telemetry_headers={
+      "X-MoonBit-Session-Id": trace_session_id,
+      "X-MoonBit-Turn-Id": trace_turn_id,
+    },
   )
-  let session = session |> append_item(User(UserMessage(task, submission_id?)))
   let tools = try {
     match tools {
       Some(tools) => tools
@@ -291,6 +307,7 @@ pub async fn[X] run_turn_in_scope(
         |> append_item(Terminal(Failed("agent setup failed: \{error}")))
     }
   }
+  tools.set_image_input_supported(client.supports_image_input())
   AgentLoop(
     runtime~,
     client~,
@@ -304,12 +321,13 @@ pub async fn[X] run_turn_in_scope(
 
 ///|
 /// Queued steering input worth applying: drained losslessly, blanks dropped.
-fn @agent_runtime.AgentRuntime::pending_steers(
+/// Input waiting outside the process is pulled in first, so it is seen at
+/// every point the loop looks for steers and nowhere else.
+async fn @agent_runtime.AgentRuntime::pending_steers(
   runtime : Self,
 ) -> Array[@agent_runtime.SteerInput] {
+  runtime.pull_external_input()
   [
-    for input in runtime.drain_steers() if input
-    is (Prompt(text) | Command(text) | Notice(text)) &&
-    !text.is_blank() => input
+    for input in runtime.drain_steers() if input.has_content() => input
   ]
 }

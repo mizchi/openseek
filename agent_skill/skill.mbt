@@ -1,45 +1,61 @@
 ///|
 /// One workspace skill: a markdown playbook the model can pull into context
 /// when its task matches. Skills are advertised to the model as a name, a
-/// one-line description, and the file path to `read` — the body itself stays
+/// one-line description, and the file path to read — the body itself stays
 /// out of the prompt until the model decides it is relevant, so a large
 /// skill library costs a few listing lines, not its full text.
+#derive(Debug)
 struct Skill {
   name : String
   description : String
   path : String
-} derive(Debug)
-
-///|
-fn Skill::Skill(name~ : String, description~ : String, path~ : String) -> Skill {
-  { name, description, path, }
 }
 
 ///|
-/// Parse `name:` and `description:` from a markdown frontmatter block — the
-/// lines between a leading `---` and the next `---`. Anything missing falls
-/// back to `fallback_name` / empty: a malformed header demotes the skill's
-/// listing quality, it never hides the skill.
-fn parse_frontmatter(text : String, fallback_name : String) -> (String, String) {
-  let mut name = fallback_name
-  let mut description = ""
+/// Read `name` and `description` from a markdown frontmatter block: the YAML
+/// between a leading `---` line and the next `---` line, the block the skill
+/// registry validates when a skill is published. A missing, unclosed or
+/// malformed block, or a value that is not a string, falls back to
+/// `fallback_name` / empty: a broken header demotes the skill's listing
+/// quality, it never hides the skill. The description is the listing's
+/// one-line summary, so a block scalar's line breaks become spaces.
+pub fn parse_frontmatter(
+  text : String,
+  fallback_name : String,
+) -> (String, String) {
+  let fallback = (fallback_name, "")
   let lines = [..text.split("\n")]
   guard lines is [first, .. rest] && first.trim() == "---" else {
-    return (name, description)
+    return fallback
   }
+  let header : Array[String] = []
+  let mut closed = false
   for line in rest {
     if line.trim() == "---" {
+      closed = true
       break
     }
-    if line.split_once(":") is Some((key, value)) {
-      let key = key.trim()
-      let value = value.trim()
-      match key {
-        "name" => if value != "" { name = "\{value}" }
-        "description" => description = "\{value}"
-        _ => ()
-      }
-    }
+    header.push("\{line}")
+  }
+  guard closed else { return fallback }
+  let documents = @yaml.Yaml::load_from_string(header.join("\n")) catch {
+    _ => return fallback
+  }
+  guard documents is [Map(fields)] else { return fallback }
+  let name = match fields.get("name") {
+    Some(String(name)) if !name.trim().is_empty() => name
+    _ => fallback_name
+  }
+  let description = match fields.get("description") {
+    Some(String(description)) =>
+      description
+      .split("\n")
+      .map(line => line.trim())
+      .filter(line => !line.is_empty())
+      .map(line => "\{line}")
+      .collect()
+      .join(" ")
+    _ => ""
   }
   (name, description)
 }
@@ -88,7 +104,7 @@ pub async fn discover_skills(dir : String) -> Array[Skill] {
 
 ///|
 async fn add_skill_file(skills : Array[Skill], path : String) -> Unit {
-  let text = @fs.read_file(path).text() catch { _ => return }
+  let text = @fs.read_text(path) catch { _ => return }
   let fallback = match file_stem(path) {
     "SKILL" => {
       // For <name>/SKILL.md layouts the directory carries the name — its
@@ -105,7 +121,7 @@ async fn add_skill_file(skills : Array[Skill], path : String) -> Unit {
     stem => stem
   }
   let (name, description) = parse_frontmatter(text, fallback)
-  skills.push(Skill(name~, description~, path~))
+  skills.push({ name, description, path, })
 }
 
 ///|
@@ -118,13 +134,13 @@ pub fn merge_skills(
   base : ArrayView[Skill],
   overrides~ : ArrayView[Skill],
 ) -> Array[Skill] {
-  let merged = overrides.to_owned()
   let taken : Set[String] = Set([ for skill in overrides => skill.name ])
-  for skill in base {
-    if !taken.contains(skill.name) {
-      merged.push(skill)
-    }
-  }
+  let merged = [
+    ..overrides,
+    ..[
+      for skill in base if !taken.contains(skill.name) => skill
+    ],
+  ]
   merged.sort_by((a, b) => a.name.compare(b.name))
   merged
 }
@@ -150,10 +166,7 @@ pub fn skills_prompt_section(skills : Array[Skill]) -> String? {
   let section =
     $|## Skills
     $|
-    $|Reusable skills are available. When a task matches one, read its file with the read tool BEFORE doing the work, then follow it. Listed skill files are pre-approved reads even when they sit outside the working directory.
+    $|Reusable skills are available. When a task matches one, read its file through mbtx (filename="@builtin/read.mbtx", args=[the file path]) BEFORE doing the work, then follow it. Listed skill files are pre-approved reads even when they sit outside the working directory.
     $|\{listing}
   Some(section)
 }
-
-///|
-pub extend Skill with Debug::{to_repr}

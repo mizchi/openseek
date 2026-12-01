@@ -76,7 +76,7 @@ fn assert_decode_error(arguments : Json, expected : String) -> Unit raise {
 /// or their own scenario note stay in their own tests below.
 test "decode rejects malformed plans and names the broken rule" {
   assert_decode_error(Json::empty_object(), "arguments.steps to be an array")
-  assert_decode_error(Json::null(), "arguments to be an object")
+  assert_decode_error(null, "arguments to be an object")
   assert_decode_error(
     { "steps": [], "note": "extra" },
     "arguments to have only the steps field",
@@ -129,7 +129,7 @@ test "decode rejects more than MAX_STEPS steps" {
       { "title": "step \{i}", "status": "pending" }
     }
   ]
-  assert_decode_error({ "steps": steps.to_json() }, "at most 20 steps, got 21")
+  assert_decode_error({ "steps": Json(steps) }, "at most 20 steps, got 21")
 }
 
 ///|

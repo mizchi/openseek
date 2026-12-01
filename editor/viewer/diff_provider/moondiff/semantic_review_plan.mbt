@@ -1,43 +1,48 @@
 ///|
+#derive(Eq, Debug)
 pub(all) enum SemanticReviewStatus {
   Identical
   Changed
   Reordered
   NoStructuralChanges
   IgnoredOnly
-} derive(Eq, Debug)
+}
 
 ///|
 /// One physical source range owned by a semantic section. Line numbers are
 /// one-based for display; section DiffEditors use local model coordinates.
+#derive(Eq, Debug)
 pub(all) struct SemanticReviewSourceRange {
-  start_line_number : Int
-  line_count : Int
-} derive(Eq, Debug)
+  start_line_number : Int32
+  line_count : Int32
+}
 
 ///|
+#derive(Eq, Debug)
 pub(all) enum SemanticReviewSectionKind {
   Whole
   Matched
   Deleted
   Inserted
-} derive(Eq, Debug)
+}
 
 ///|
 /// The provider used inside one section DiffEditor. Inserted and deleted
 /// declarations use Line because one model is intentionally empty; matched
 /// and whole fragments retain MoonDiff's local intraline result.
+#derive(Eq, Debug)
 pub(all) enum SemanticReviewDiff {
   Line
   Fragment(@diff.DocumentDiff)
-} derive(Eq, Debug)
+}
 
 ///|
 /// One independently rendered semantic section. It carries source slices and
 /// a fragment-local diff only; no global two-sided line order is synthesized.
+#derive(Eq, Debug)
 pub(all) struct SemanticReviewSection {
   key : String
-  identity : Int?
+  identity : Int32?
   kind : SemanticReviewSectionKind
   old_range : SemanticReviewSourceRange?
   new_range : SemanticReviewSourceRange?
@@ -47,19 +52,20 @@ pub(all) struct SemanticReviewSection {
   original_source : String
   modified_source : String
   diff : SemanticReviewDiff
-} derive(Eq, Debug)
+}
 
 ///|
 /// Main sections follow MoonDiff's new-side order. Deleted sections remain a
 /// separate old-side ordered group, so reordered identities never cross in a
 /// single DiffEditor mapping.
+#derive(Eq, Debug)
 pub(all) struct SectionedSemanticReviewPlan {
   requested : MoonDiffMode
   status : SemanticReviewStatus
   reordered : Bool
   main_sections : Array[SemanticReviewSection]
   deleted_sections : Array[SemanticReviewSection]
-} derive(Eq, Debug)
+}
 
 ///|
 fn semantic_status(status : @mbtdiff.DiffStatus) -> SemanticReviewStatus {
@@ -132,7 +138,7 @@ fn normalized_source_lines(source : String) -> Array[String] {
   while index < chars.length() {
     match chars[index] {
       '\r' => {
-        lines.push(String::from_array(chars[line_start:index].to_owned()))
+        lines.push(String::from_array(chars[line_start:index]))
         index += 1
         if index < chars.length() && chars[index] == '\n' {
           index += 1
@@ -140,14 +146,14 @@ fn normalized_source_lines(source : String) -> Array[String] {
         line_start = index
       }
       '\n' => {
-        lines.push(String::from_array(chars[line_start:index].to_owned()))
+        lines.push(String::from_array(chars[line_start:index]))
         index += 1
         line_start = index
       }
       _ => index += 1
     }
   }
-  lines.push(String::from_array(chars[line_start:chars.length()].to_owned()))
+  lines.push(String::from_array(chars[line_start:chars.length()]))
   lines
 }
 
@@ -227,7 +233,7 @@ fn whole_section(
 
 ///|
 fn top_level_section(
-  identity : Int,
+  identity : Int32,
   section : @mbtdiff.DiffSection,
   old_lines : Array[String],
   new_lines : Array[String],
@@ -386,10 +392,10 @@ pub fn compute_sectioned_semantic_review_plan(
   old_source : String,
   new_source : String,
   mode : MoonDiffMode,
-  old_name? : String = "old",
-  new_name? : String = "new",
-  ignore_comments? : Bool = true,
-  ignore_tests? : Bool = true,
+  old_name~ : String = "old",
+  new_name~ : String = "new",
+  ignore_comments~ : Bool = true,
+  ignore_tests~ : Bool = true,
 ) -> SectionedSemanticReviewPlan? {
   let diff_mode = match mode {
     Line => return None

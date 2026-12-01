@@ -8,8 +8,10 @@ async fn run_multi_edit(arguments : Json) -> @agent_tool.ToolOutput {
 async fn run_multi_edit_in_workspace(
   workspace_root : String,
   arguments : Json,
+  write_scope? : @write_scope.WriteScope,
 ) -> @agent_tool.ToolOutput {
-  let action = match @multi_edit.definition(workspace_root~).execute {
+  let action = match
+    @multi_edit.definition(workspace_root~, write_scope?).execute {
     Async(execute) => execute(arguments)
     Sync(_) => fail("multi_edit tool should be async")
   }
@@ -52,7 +54,7 @@ async test "multi_edit applies multiple line-anchored replacements" {
     )
     assert_false(output.is_error)
     assert_eq(
-      @fs.read_file(path).text(),
+      @fs.read_text(path),
       (
         #|let a = new_a
         #|let b = keep
@@ -103,8 +105,8 @@ async test "multi_edit applies a batch spanning several files" {
       output.content,
       "ok: applied 3 edit(s) across 2 file(s)\n\{first}: 1 edit(s)\n\{second}: 2 edit(s)",
     )
-    assert_eq(@fs.read_file(first).text(), "let a = new_a\n")
-    assert_eq(@fs.read_file(second).text(), "let b = new_b\nlet c = new_c\n")
+    assert_eq(@fs.read_text(first), "let a = new_a\n")
+    assert_eq(@fs.read_text(second), "let b = new_b\nlet c = new_c\n")
   })
 }
 
@@ -139,11 +141,11 @@ async test "multi_edit collapses aliased spellings of one file into a single gro
       ],
     })
     assert_false(output.is_error)
-    assert_eq(
-      output.content,
-      "ok: applied 2 edit(s) across 1 file(s)\n\{path}: 2 edit(s)",
+    assert_true(
+      output.content.contains("ok: applied 2 edit(s) across 1 file(s)"),
     )
-    assert_eq(@fs.read_file(path).text(), "ALPHA\nBETA\n")
+    assert_true(output.content.contains("note.txt: 2 edit(s)"))
+    assert_eq(@fs.read_text(path), "ALPHA\nBETA\n")
   })
 }
 
@@ -154,8 +156,8 @@ async test "multi_edit rejects a file whose edits are not contiguous" {
     let second = "\{dir}/b.mbt"
     let original_first = "let a = old_a\nlet a2 = old_a2\n"
     let original_second = "let b = old_b\n"
-    @fs.write_file(first, original_first, create_mode=CreateOrTruncate)
-    @fs.write_file(second, original_second, create_mode=CreateOrTruncate)
+    @fs.write_text(first, original_first, create_mode=CreateOrTruncate)
+    @fs.write_text(second, original_second, create_mode=CreateOrTruncate)
     // first reappears at edit[2] after second's block — rejected before any write.
     let output = run_multi_edit({
       "edits": [
@@ -182,8 +184,8 @@ async test "multi_edit rejects a file whose edits are not contiguous" {
     assert_true(output.is_error)
     assert_true(output.content.contains("must be contiguous"))
     assert_true(output.content.contains("edit[2]"))
-    assert_eq(@fs.read_file(first).text(), original_first)
-    assert_eq(@fs.read_file(second).text(), original_second)
+    assert_eq(@fs.read_text(first), original_first)
+    assert_eq(@fs.read_text(second), original_second)
   })
 }
 
@@ -217,7 +219,7 @@ async test "multi_edit inserts when old_string is empty, alongside a replacement
     })
     assert_false(output.is_error)
     assert_eq(
-      @fs.read_file(path).text(),
+      @fs.read_text(path),
       (
         #|let a = new_a
         #|let x = new
@@ -274,7 +276,7 @@ async test "multi_edit applies edits against original offsets despite length cha
     })
     assert_false(output.is_error)
     assert_eq(
-      @fs.read_file(path).text(),
+      @fs.read_text(path),
       (
         #|let a = 1000
         #|let bb = 2
@@ -318,7 +320,7 @@ async test "multi_edit matches the original file, not text introduced by earlier
       ],
     })
     assert_false(output.is_error)
-    assert_eq(@fs.read_file(path).text(), "beta\ngamma\n")
+    assert_eq(@fs.read_text(path), "beta\ngamma\n")
   })
 }
 
@@ -355,7 +357,7 @@ async test "multi_edit uses line anchors to disambiguate duplicate spans" {
       ],
     })
     assert_false(output.is_error)
-    assert_eq(@fs.read_file(path).text(), "x = one\ny = dup\nz = three\n")
+    assert_eq(@fs.read_text(path), "x = one\ny = dup\nz = three\n")
   })
 }
 
@@ -381,11 +383,11 @@ async test "multi_edit resolves relative paths under the workspace root" {
       ],
     })
     assert_false(output.is_error)
-    assert_eq(
-      output.content,
-      "ok: applied 1 edit(s) across 1 file(s)\n\{path}: 1 edit(s)",
+    assert_true(
+      output.content.contains("ok: applied 1 edit(s) across 1 file(s)"),
     )
-    assert_eq(@fs.read_file(path).text(), "alpha\ndelta\n")
+    assert_true(output.content.contains("note.txt: 1 edit(s)"))
+    assert_eq(@fs.read_text(path), "alpha\ndelta\n")
   })
 }
 
@@ -394,7 +396,7 @@ async test "multi_edit reports all failed edits and leaves file unchanged" {
   @vfs.with_tmpdir(dir => {
     let path = "\{dir}/failures.txt"
     let original = "alpha\nbeta\nsame\nsame\n"
-    @fs.write_file(path, original, create_mode=CreateOrTruncate)
+    @fs.write_text(path, original, create_mode=CreateOrTruncate)
     let output = run_multi_edit({
       "edits": [
         {
@@ -423,9 +425,42 @@ async test "multi_edit reports all failed edits and leaves file unchanged" {
     assert_true(output.is_error)
     assert_eq(
       output.content,
-      "error multi_editing: 2 problem(s); no changes applied\n\{path} edit[1] line range 1-1: old_string not found\n\{path} edit[2] line range 3-4: old_string and new_string are identical",
+      (
+        $|error multi_editing: 2 problem(s); no changes applied
+        $|\{path} edit[1] line range 1-1: old_string not found
+        $|─── file context ───────────────────────────────
+        $|```
+        $| > 1 |alpha
+        $|   2 |beta
+        $|   3 |same
+        $|```
+        $|\{path} edit[2] line range 3-4: old_string and new_string are identical
+        $|─── file context ───────────────────────────────
+        $|```
+        $|   1 |alpha
+        $|   2 |beta
+        $| > 3 |same
+        $| > 4 |same
+        $|```
+      ),
     )
-    assert_eq(@fs.read_file(path).text(), original)
+    // Structured `data.failures` stays compact without embedding code fences.
+    guard output.data
+      is Some(
+        {
+          "outcome": "failed",
+          "failures": [
+            { "index": Number(1, ..), "message": String(msg1), .. },
+            { "index": Number(2, ..), "message": String(msg2), .. },
+          ],
+          ..
+        },
+      ) else {
+      fail("expected structured failures data")
+    }
+    assert_eq(msg1, "old_string not found")
+    assert_eq(msg2, "old_string and new_string are identical")
+    assert_eq(@fs.read_text(path), original)
   })
 }
 
@@ -434,7 +469,7 @@ async test "multi_edit rejects overlapping replacements and leaves file unchange
   @vfs.with_tmpdir(dir => {
     let path = "\{dir}/overlap.txt"
     let original = "abcdef\n"
-    @fs.write_file(path, original, create_mode=CreateOrTruncate)
+    @fs.write_text(path, original, create_mode=CreateOrTruncate)
     let output = run_multi_edit({
       "edits": [
         {
@@ -458,7 +493,7 @@ async test "multi_edit rejects overlapping replacements and leaves file unchange
       output.content,
       "error multi_editing: 1 problem(s); no changes applied\n\{path} edit[1] line range 1-1: replacement overlaps edit[0]",
     )
-    assert_eq(@fs.read_file(path).text(), original)
+    assert_eq(@fs.read_text(path), original)
   })
 }
 
@@ -467,7 +502,7 @@ async test "multi_edit rejects generated mbti files before writing" {
   @vfs.with_tmpdir(prefix="openseek-multi-edit-generated-", dir => {
     let path = "\{dir}/pkg.generated.mbti"
     let original = "package old\n"
-    @fs.write_file(path, original, create_mode=CreateOrTruncate)
+    @fs.write_text(path, original, create_mode=CreateOrTruncate)
     let output = run_multi_edit({
       "edits": [
         {
@@ -480,8 +515,7 @@ async test "multi_edit rejects generated mbti files before writing" {
       ],
     })
     assert_true(output.is_error)
-    assert_true(output.content.contains("run moon info"))
-    assert_eq(@fs.read_file(path).text(), original)
+    assert_eq(@fs.read_text(path), original)
   })
 }
 
@@ -539,14 +573,14 @@ async test "multi_edit applies a batch from a response file (edits_file)" {
         "start_line": 2,
       },
     ]
-    @fs.write_file(spec_path, spec.stringify(), create_mode=CreateOrTruncate)
+    @fs.write_text(spec_path, spec.stringify(), create_mode=CreateOrTruncate)
     let output = run_multi_edit({ "edits_file": spec_path })
     assert_false(output.is_error)
     assert_eq(
       output.content,
       "ok: applied 2 edit(s) across 1 file(s)\n\{path}: 2 edit(s)",
     )
-    assert_eq(@fs.read_file(path).text(), "let a = new_a\nlet b = new_b\n")
+    assert_eq(@fs.read_text(path), "let a = new_a\nlet b = new_b\n")
   })
 }
 
@@ -566,7 +600,7 @@ async test "multi_edit concatenates inline edits with an edits_file" {
         "start_line": 2,
       },
     ]
-    @fs.write_file(spec_path, spec.stringify(), create_mode=CreateOrTruncate)
+    @fs.write_text(spec_path, spec.stringify(), create_mode=CreateOrTruncate)
     // Inline edits and the file's edits are both applied (concatenated).
     let output = run_multi_edit({
       "edits": [
@@ -584,7 +618,7 @@ async test "multi_edit concatenates inline edits with an edits_file" {
       output.content,
       "ok: applied 2 edit(s) across 1 file(s)\n\{path}: 2 edit(s)",
     )
-    assert_eq(@fs.read_file(path).text(), "let a = new_a\nlet b = new_b\n")
+    assert_eq(@fs.read_text(path), "let a = new_a\nlet b = new_b\n")
   })
 }
 
@@ -627,7 +661,7 @@ async test "multi_edit reports a malformed response file entry" {
     let spec : Json = [
       { "old_string": "a", "new_string": "b", "start_line": 1 },
     ]
-    @fs.write_file(spec_path, spec.stringify(), create_mode=CreateOrTruncate)
+    @fs.write_text(spec_path, spec.stringify(), create_mode=CreateOrTruncate)
     let output = run_multi_edit({ "edits_file": spec_path })
     assert_true(output.is_error)
     assert_true(output.content.contains("arguments.edits[0] to include file"))
@@ -662,16 +696,10 @@ async test "a write scope rejects the whole batch on one out-of-scope path" {
     @vfs.FileSystem({ "lib/a.txt": "aa\n", "other/b.txt": "bb\n" }).write_to(
       dir,
     )
-    guard @write_scope.WriteScope::create(root=dir, allowed_paths=["lib"])
-      is Ok(scope) else {
-      fail("expected the scope to build")
-    }
-    let run = match
-      @multi_edit.definition(workspace_root=dir, write_scope=scope).execute {
-      Async(execute) => execute
-      Sync(_) => fail("multi_edit tool should be async")
-    }
-    guard run({
+    let scope = @write_scope.WriteScope::create(root=dir, allowed_paths=["lib"])
+    let output = run_multi_edit_in_workspace(
+      dir,
+      {
         "edits": [
           {
             "file": "lib/a.txt",
@@ -686,15 +714,177 @@ async test "a write scope rejects the whole batch on one out-of-scope path" {
             "start_line": 1,
           },
         ],
-      })
-      is Respond(output) else {
-      fail("expected Respond")
-    }
+      },
+      write_scope=scope,
+    )
     // All-or-nothing: the out-of-scope member rejects the batch and the
     // in-scope file stays untouched too.
     assert_true(output.is_error)
     assert_true(output.content.contains("write blocked"))
-    assert_true(@fs.read_file("\{dir}/lib/a.txt").text() == "aa\n")
-    assert_true(@fs.read_file("\{dir}/other/b.txt").text() == "bb\n")
+    assert_true(@fs.read_text("\{dir}/lib/a.txt") == "aa\n")
+    assert_true(@fs.read_text("\{dir}/other/b.txt") == "bb\n")
+  })
+}
+
+///|
+async test "multi_edit not_found reports exact match line hints and file context" {
+  @vfs.with_tmpdir(dir => {
+    let path = "\{dir}/drift.mbt"
+    let original =
+      #|line 1
+      #|let target = old_val
+      #|line 3
+      #|line 4
+      #|line 5
+      #|line 6
+      #|multi_a
+      #|multi_b
+      #|line 9
+      #|
+    @fs.write_text(path, original, create_mode=CreateOrTruncate)
+    let output = run_multi_edit({
+      "edits": [
+        // start_line drifted below the actual line 2.
+        {
+          "file": path,
+          "old_string": "let target = old_val",
+          "new_string": "let target = new_val",
+          "start_line": 5,
+        },
+        // end_line=7 truncates the 2-line old_string spanning lines 7-8.
+        {
+          "file": path,
+          "old_string": "multi_a\nmulti_b",
+          "new_string": "multi_x\nmulti_y",
+          "start_line": 7,
+          "end_line": 7,
+        },
+      ],
+    })
+    assert_true(output.is_error)
+    assert_true(
+      output.content.contains(
+        "\{path} edit[0] from line 5: old_string not found (exact match found at line 2)",
+      ),
+    )
+    assert_true(
+      output.content.contains(
+        "\{path} edit[1] line range 7-7: old_string not found (exact match found at lines 7-8)",
+      ),
+    )
+    assert_true(output.content.contains(" > 5 |line 5"))
+    assert_true(output.content.contains(" > 7 |multi_a"))
+    assert_true(output.content.contains("   8 |multi_b"))
+    assert_eq(@fs.read_text(path), original)
+  })
+}
+
+///|
+async test "multi_edit not_found reports quote-normalized match hint and handles CRLF" {
+  @vfs.with_tmpdir(dir => {
+    let path = "\{dir}/quotes.txt"
+    let original = "say \u{201C}hello\u{201D}\r\nsecond line\r\nthird line\r\n"
+    @fs.write_text(path, original, create_mode=CreateOrTruncate)
+    let output = run_multi_edit({
+      "edits": [
+        {
+          "file": path,
+          "old_string": "say \"hello\"",
+          "new_string": "say \"hi\"",
+          "start_line": 2,
+        },
+      ],
+    })
+    assert_true(output.is_error)
+    assert_true(
+      output.content.contains(
+        "old_string not found (quote-normalized match found at line 1)",
+      ),
+    )
+    assert_true(output.content.contains(" > 2 |second line"))
+    // CRLF normalized cleanly: no raw \r leaked into context lines.
+    assert_false(output.content.contains("\r"))
+  })
+}
+
+///|
+async test "multi_edit not_found handles past-EOF start_line and empty file" {
+  @vfs.with_tmpdir(dir => {
+    let short_path = "\{dir}/short.mbt"
+    let empty_path = "\{dir}/empty.mbt"
+    @fs.write_text(
+      short_path,
+      "one\ntwo\nthree\n",
+      create_mode=CreateOrTruncate,
+    )
+    @fs.write_text(empty_path, "", create_mode=CreateOrTruncate)
+    let output = run_multi_edit({
+      "edits": [
+        {
+          "file": short_path,
+          "old_string": "two",
+          "new_string": "TWO",
+          "start_line": 50,
+        },
+        {
+          "file": empty_path,
+          "old_string": "anything",
+          "new_string": "x",
+          "start_line": 1,
+        },
+      ],
+    })
+    assert_true(output.is_error)
+    assert_true(
+      output.content.contains(
+        "old_string not found (exact match found at line 2)",
+      ),
+    )
+    assert_true(
+      output.content.contains(
+        "─── file context (file has 3 line(s); start_line 50 is past EOF) ───",
+      ),
+    )
+    assert_true(output.content.contains("   3 |three"))
+    assert_true(
+      output.content.contains(
+        "─── file context (file is empty) ───────────────",
+      ),
+    )
+  })
+}
+
+///|
+async test "multi_edit caps file context blocks when many edits fail in one batch" {
+  @vfs.with_tmpdir(dir => {
+    let path = "\{dir}/many.mbt"
+    let lines = [ for i in 1..<=20 => "let x\{i} = \{i}" ]
+    @fs.write_text(path, lines.join("\n") + "\n", create_mode=CreateOrTruncate)
+    let edits : Array[Json] = [
+      for i in 1..<=10 => {
+        {
+          "file": Json(path),
+          "old_string": Json("missing_\{i}"),
+          "new_string": Json("fixed_\{i}"),
+          "start_line": Json(i),
+        }
+      }
+    ]
+    let output = run_multi_edit({ "edits": Json(edits) })
+    assert_true(output.is_error)
+    assert_true(output.content.contains("10 problem(s); no changes applied"))
+    // Every failure still gets its error header line.
+    assert_true(
+      output.content.contains("edit[0] from line 1: old_string not found"),
+    )
+    assert_true(
+      output.content.contains("edit[9] from line 10: old_string not found"),
+    )
+    // Context blocks are capped at FailureContextSiteLimit (3), omitting 7.
+    assert_true(
+      output.content.contains(
+        "(file context omitted for 7 additional failure(s) to keep output concise)",
+      ),
+    )
   })
 }

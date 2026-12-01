@@ -6,7 +6,7 @@ five-second foreground grace period and moves to the background automatically.
 
 Reads return the currently available output and status without waiting for the
 job to finish. If the result is needed and there is no other work, call
-`job_wait({"job_ids":["bg-3"]})` alone first, then read with `job_output`.
+`job_wait({"job_ids":["AZTjwSNFeryN7wEjRWeJqw"]})` alone first, then read with `job_output`.
 Completion notices still use the runtime's existing publication path.
 
 `wait_ms` has been removed. Calls that still supply it receive an actionable
@@ -14,11 +14,11 @@ error directing the caller to `job_wait`; no wait duration is guessed or polled.
 
 ## Result Shape
 
-Output first, one `<system>` footer line last (the `read` tool convention):
+Output first, one `<system>` footer line last (the read workflow convention):
 
 ```text
 <recent output…>
-<system>job=bg-3 running truncated=true total_chars=48210 shown_chars=12000</system>
+<system>job=AZTjwSNFeryN7wEjRWeJqw running truncated=true total_chars=48210 shown_chars=12000</system>
 ```
 
 - The body is a **bounded tail window** (most recent output), never the full
@@ -55,3 +55,11 @@ Two invariants drove the implementation:
    job is terminal, the *full* retained output is scanned once and that
    classification is cached. This catches a denial line earlier than the final
    displayed tail, with the same guidance appended and the footer still last.
+
+The system footer includes the actual `output_file` path and
+`output_persistent` when file retention is configured. External readers can
+tail this file without polling the model. Read failures are tool errors, and
+capture failures explicitly identify incomplete logs.
+
+Use the full opaque job ID returned by `mbtx`; the Jobs panel’s short label is
+for display only. “Copy job ID” copies the complete job ID.

@@ -6,7 +6,7 @@
 /// (`markerDecorationsService.ts:216`). A producer sets a marker's `end_column`
 /// to this to request the full-line first-non-whitespace snap. Int max stands in
 /// for the JS float sentinel.
-let max_value_column : Int = 2147483647
+let max_value_column : Int32 = 2147483647
 
 ///|
 /// Severity of a marker, with Monaco's load-bearing bit values
@@ -14,17 +14,18 @@ let max_value_column : Int = 2147483647
 /// and `Hint` drives a distinct decoration-range branch, so the values matter;
 /// `value` exposes them. Kept local rather than reusing
 /// `@language.DiagnosticSeverity` (which has no `Hint` and no bit values).
+#derive(Eq, Debug)
 pub(all) enum MarkerSeverity {
   Hint
   Info
   Warning
   Error
-} derive(Eq, Debug)
+}
 
 ///|
 /// The marker severity's bit value (`Hint=1, Info=2, Warning=4, Error=8`),
 /// `markers.ts:56-61`.
-fn MarkerSeverity::value(self : MarkerSeverity) -> Int {
+fn MarkerSeverity::value(self : MarkerSeverity) -> Int32 {
   match self {
     Hint => 1
     Info => 2
@@ -64,10 +65,11 @@ fn MarkerSeverity::to_diagnostic_severity(
 ///|
 /// Marker tag, `MarkerTag` (`markers.ts:51`). Bit values drive nothing here but
 /// are kept faithful via `value`.
+#derive(Eq, Debug)
 pub(all) enum MarkerTag {
   Unnecessary
   Deprecated
-} derive(Eq, Debug)
+}
 
 ///|
 /// Inverse bridge for the `to_diagnostic` shim.
@@ -82,52 +84,20 @@ fn MarkerTag::to_diagnostic_tag(self : MarkerTag) -> @language.DiagnosticTag {
 /// Pre-sanitize marker input, `IMarkerData` (`markers.ts:109`). Monaco's
 /// `code?: string | { value; target }` object form (code links) is reduced to
 /// `String?` — the link target is out of scope (deviation).
+#derive(Eq, Debug)
 struct MarkerData {
   code : String?
   severity : MarkerSeverity
   message : String
   source : String?
-  start_line_number : Int
-  start_column : Int
-  end_line_number : Int
-  end_column : Int
-  model_version_id : Int?
+  start_line_number : Int32
+  start_column : Int32
+  end_line_number : Int32
+  end_column : Int32
+  model_version_id : Int32?
   related_information : Array[RelatedInformation]?
   tags : Array[MarkerTag]?
   origin : String?
-} derive(Eq, Debug)
-
-///|
-/// Builds marker input from the required fields, leaving the optional metadata
-/// (`code`, `source`, `tags`, …) defaulted to absent.
-fn new_marker_data(
-  severity~ : MarkerSeverity,
-  message~ : String,
-  start_line_number~ : Int,
-  start_column~ : Int,
-  end_line_number~ : Int,
-  end_column~ : Int,
-  code? : String,
-  source? : String,
-  model_version_id? : Int,
-  related_information? : Array[RelatedInformation],
-  tags? : Array[MarkerTag],
-  origin? : String,
-) -> MarkerData {
-  {
-    code,
-    severity,
-    message,
-    source,
-    start_line_number,
-    start_column,
-    end_line_number,
-    end_column,
-    model_version_id,
-    related_information,
-    tags,
-    origin,
-  }
 }
 
 ///|
@@ -182,6 +152,7 @@ fn MarkerData::to_marker(
 /// separate line/column fields (Monaco stores them flat). `start_column` is
 /// mutable because `_createDecorationRange` snaps it for full-line markers
 /// (`markerDecorationsService.ts:220`).
+#derive(Eq, Debug)
 pub struct Marker {
   owner : String
   resource : @base_common.Uri
@@ -189,15 +160,15 @@ pub struct Marker {
   code : String?
   message : String
   source : String?
-  mut start_column : Int
-  start_line_number : Int
-  end_line_number : Int
-  end_column : Int
-  model_version_id : Int?
+  mut start_column : Int32
+  start_line_number : Int32
+  end_line_number : Int32
+  end_column : Int32
+  model_version_id : Int32?
   related_information : Array[RelatedInformation]?
   tags : Array[MarkerTag]?
   origin : String?
-} derive(Eq, Debug)
+}
 
 ///|
 /// The marker's line/column span as a `Range` (Monaco's `Range.lift(marker)`).
@@ -225,8 +196,8 @@ fn Marker::has_tag(self : Marker, tag : MarkerTag) -> Bool {
 priv struct MarkerReadOptions {
   owner : String?
   resource : @base_common.Uri?
-  severities : Int?
-  take : Int?
+  severities : Int32?
+  take : Int32?
   ignore_resource_filters : Bool
 }
 
@@ -236,9 +207,9 @@ priv struct MarkerReadOptions {
 fn MarkerReadOptions::MarkerReadOptions(
   owner? : String,
   resource? : @base_common.Uri,
-  severities? : Int,
-  take? : Int,
-  ignore_resource_filters? : Bool = false,
+  severities? : Int32,
+  take? : Int32,
+  ignore_resource_filters~ : Bool = false,
 ) -> MarkerReadOptions {
   { owner, resource, severities, take, ignore_resource_filters, }
 }

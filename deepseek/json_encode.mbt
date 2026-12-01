@@ -11,6 +11,10 @@ fn thinking_json_fields(
   thinking : ThinkingMode?,
 ) -> Array[(String, Json)] {
   match (model, thinking) {
+    // A user-configured endpoint gets no thinking field: it is not one of the
+    // families whose field this build knows, and an unknown field is a 400 on
+    // the gateways that reject them.
+    (Custom(_, ..), _) => []
     (Kimi(_), _) | (Deepseek(_) | Glm(_), None) => []
     (Glm(_), Some(mode)) => {
       let effort = match mode {
@@ -32,9 +36,31 @@ fn thinking_json_fields(
 }
 
 ///|
+/// The optional request fields both chat encoders write, in wire order: a
+/// response format, the stream usage option, and the tool list. Each is omitted
+/// when absent / empty.
+fn optional_request_fields(
+  tools : Array[ToolDefinition],
+  stream : Bool,
+  response_format : ResponseFormat?,
+) -> Array[(String, Json)] {
+  [
+    ..if response_format is Some(format) {
+      [("response_format", ({ "type": "\{format}" } : Json))]
+    },
+    ..if stream {
+      [("stream_options", ({ "include_usage": true } : Json))]
+    },
+    ..if tools.length() > 0 {
+      [("tools", Json(tools))]
+    },
+  ]
+}
+
+///|
 /// Encodes a `ChatMessage` as a chat-completions `messages[]` entry.
 ///
-/// Assistant messages whose `content` is empty but carry tool calls are
+/// Assistant messages whose combined text is empty but carry tool calls are
 /// encoded with JSON `content: null`, as the API requires.
 ///
 /// Assistant `reasoning_content` is always replayed: DeepSeek requires it
@@ -44,10 +70,21 @@ fn thinking_json_fields(
 /// See: https://api-docs.deepseek.com/guides/thinking_mode#thinking-mode-with-tool-calls
 /// See: https://platform.kimi.ai/docs/guide/use-kimi-k2-thinking-model#using-the-kimi-k2-7-code-model
 impl ToJson for ChatMessage with fn to_json(message : ChatMessage) -> Json {
-  let content = match message.role {
-    Assistant if message.tool_calls.length() > 0 && message.content == "" =>
-      Json::null()
-    _ => Json(message.content)
+  // Request encoders validate first, so system/assistant content contains
+  // only text. Those roles require a string: concatenate without separators.
+  // A single text part keeps the existing string encoding for every role;
+  // user/tool messages otherwise retain the original array and part order.
+  let content = match (message.role, message.content.0) {
+    (_, [Text(text)]) => Json(text)
+    (System | Assistant, _) => Json(message.content.text())
+    (_, parts) => Json(parts)
+  }
+  let content = if message.role is Assistant &&
+    content is String("") &&
+    !message.tool_calls.is_empty() {
+    null
+  } else {
+    content
   }
   Json(
     Map(
@@ -58,7 +95,7 @@ impl ToJson for ChatMessage with fn to_json(message : ChatMessage) -> Json {
           [("tool_call_id", Json(tool_call_id))]
         },
         ..if message.tool_calls.length() > 0 {
-          [("tool_calls", ([ for call in message.tool_calls => call ] : Json))]
+          [("tool_calls", Json(message.tool_calls))]
         },
         ..if message.role is Assistant &&
           message.reasoning_content is Some(reasoning) {
@@ -102,28 +139,23 @@ impl ToJson for ToolCall with fn to_json(call : ToolCall) -> Json {
 ///
 /// `response_format`, `tools`, and `thinking` are omitted when empty / `None`.
 pub fn encode_chat_request(
-  tools? : Array[ToolDefinition] = [],
+  tools~ : Array[ToolDefinition] = [],
   thinking? : ThinkingMode,
-  stream? : Bool = false,
+  stream~ : Bool = false,
   response_format? : ResponseFormat,
-  model? : Model = Deepseek(V4Pro),
+  model~ : Model = Deepseek(V4Pro),
   messages : Array[ChatMessage],
-) -> Json {
+) -> Json raise ChatMessageError {
+  for message in messages {
+    message.validate_content()
+  }
   Json(
     Map(
       [
         ("model", Json(Show::to_string(model))),
-        ("messages", ([ for message in messages => message ] : Json)),
+        ("messages", Json(messages)),
         ("stream", Json(stream)),
-        ..if response_format is Some(format) {
-          [("response_format", ({ "type": "\{format}" } : Json))]
-        },
-        ..if stream {
-          [("stream_options", ({ "include_usage": true } : Json))]
-        },
-        ..if tools.length() > 0 {
-          [("tools", ([ for tool in tools => tool ] : Json))]
-        },
+        ..optional_request_fields(tools, stream, response_format),
         ..thinking_json_fields(model, thinking),
       ],
     ),
@@ -132,7 +164,7 @@ pub fn encode_chat_request(
 
 ///|
 test "tool messages include tool call id" {
-  let body = ChatMessage(Tool("call_123"), content="tool result")
+  let body = ChatMessage(Tool("call_123"), content=[Text("tool result")])
   json_inspect(body, content={
     "role": "tool",
     "content": "tool result",
@@ -199,7 +231,7 @@ test "tool definitions omit strict when unset and keep their key order" {
 test "assistant tool calls preserve reasoning content" {
   let body = ChatMessage(
     Assistant,
-    content="",
+    content=[Text("")],
     tool_calls=[
       ToolCall(
         id="call_123",
@@ -230,7 +262,7 @@ test "assistant tool calls preserve reasoning content" {
 test "assistant reasoning content is always replayed" {
   let body = ChatMessage(
     Assistant,
-    content="The tests pass.",
+    content=[Text("The tests pass.")],
     reasoning_content="checked the test output",
   )
   json_inspect(body, content={
@@ -242,7 +274,7 @@ test "assistant reasoning content is always replayed" {
 
 ///|
 test "assistant tool call messages preserve content when present" {
-  let body = ChatMessage(Assistant, content="I will check that now.", tool_calls=[
+  let body = ChatMessage(Assistant, content=[Text("I will check that now.")], tool_calls=[
     ToolCall(
       id="call_123",
       name="get_weather",
@@ -272,7 +304,7 @@ test "tool call arguments pass through as opaque strings" {
     name="write",
     arguments="not even valid json{",
   )
-  let body = ChatMessage(Assistant, content="", tool_calls=[call])
+  let body = ChatMessage(Assistant, content=[Text("")], tool_calls=[call])
   json_inspect(body, content={
     "role": "assistant",
     "content": null,

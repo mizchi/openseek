@@ -5,21 +5,24 @@
 ///|
 /// Exact rendered height of one model line after projection. A wrapped line is
 /// taller than the base line height; a hidden line is exactly zero.
+#derive(Eq, Debug)
 pub(all) struct CodeEditorModelLineHeight {
-  line_number : Int
+  line_number : Int32
   height_in_px : Double
-} derive(Eq, Debug)
+}
 
 ///|
 /// Actual non-owned zone geometry in model coordinates.
+#derive(Eq, Debug)
 pub(all) struct CodeEditorForeignZoneHeight {
-  after_line_number : Int
+  after_line_number : Int32
   height_in_px : Double
-} derive(Eq, Debug)
+}
 
 ///|
 /// Scroll and content facts captured in the same geometry read. Content and
 /// scroll height exclude every zone id supplied to `geometry_snapshot`.
+#derive(Eq, Debug)
 pub(all) struct CodeEditorScrollContentFacts {
   scroll_top : Double
   scroll_left : Double
@@ -29,25 +32,25 @@ pub(all) struct CodeEditorScrollContentFacts {
   content_height : Double
   scroll_width : Double
   scroll_height : Double
-} derive(Eq, Debug)
+}
 
 ///|
 /// Immutable code-editor geometry for one model version and layout read.
 /// A higher-level diff package adapts this value to its own alignment engine;
 /// the kernel does not depend on that package.
 pub struct CodeEditorGeometrySnapshot {
-  model_version : Int
+  model_version : Int32
   line_height : Double
   model_line_heights : Array[CodeEditorModelLineHeight]
   foreign_zone_heights : Array[CodeEditorForeignZoneHeight]
-  line_max_columns : Array[Int]
+  line_max_columns : Array[Int32]
   scroll_content : CodeEditorScrollContentFacts
 }
 
 ///|
 pub fn CodeEditorGeometrySnapshot::model_version(
   self : CodeEditorGeometrySnapshot,
-) -> Int {
+) -> Int32 {
   self.model_version
 }
 
@@ -75,7 +78,7 @@ pub fn CodeEditorGeometrySnapshot::foreign_zone_heights(
 ///|
 pub fn CodeEditorGeometrySnapshot::line_max_columns(
   self : CodeEditorGeometrySnapshot,
-) -> Array[Int] {
+) -> Array[Int32] {
   self.line_max_columns.copy()
 }
 
@@ -88,13 +91,12 @@ pub fn CodeEditorGeometrySnapshot::scroll_content(
 
 ///|
 fn code_editor_foreign_zone_geometry(
-  layout_infos : Array[(String, Int, Double)],
+  layout_infos : Array[(String, Int32, Double)],
   excluded_zone_ids : Array[String],
 ) -> (Array[CodeEditorForeignZoneHeight], Double) {
   let foreign : Array[CodeEditorForeignZoneHeight] = []
   let mut excluded_height = 0.0
-  for info in layout_infos {
-    let (id, after_line_number, raw_height) = info
+  for (id, after_line_number, raw_height) in layout_infos {
     let height_in_px = raw_height.max(0.0)
     if excluded_zone_ids.contains(id) {
       excluded_height += height_in_px
@@ -124,7 +126,7 @@ pub fn CodeEditorWidget::geometry_snapshot(
   let line_height = self.configuration.snapshot().font_info.line_height.to_double()
   let converter = view_model.coordinates_converter()
   let model_line_heights : Array[CodeEditorModelLineHeight] = []
-  let line_max_columns : Array[Int] = []
+  let line_max_columns : Array[Int32] = []
   for line_number in 1..<=model.get_line_count() {
     let max_column = model.get_line_max_column(line_number)
     line_max_columns.push(max_column)
@@ -180,13 +182,13 @@ pub fn CodeEditorWidget::geometry_snapshot(
 /// One managed zone replacement specification. The caller owns the element;
 /// the code editor owns only its registration for the returned id's lifetime.
 pub(all) struct ManagedCodeEditorViewZoneSpec {
-  after_line_number : Int
+  after_line_number : Int32
   height_in_px : Double
   dom_node : @rdom.Element
   show_in_hidden_areas : Bool
   margin_dom_node : @rdom.Element?
   min_width_in_px : Double?
-  ordinal : Int?
+  ordinal : Int32?
   suppress_mouse_down : Bool
   on_dom_node_top : ((Double) -> Unit raise)?
   on_dom_node_layout : ((Bool, Double) -> Unit raise)?
@@ -195,14 +197,14 @@ pub(all) struct ManagedCodeEditorViewZoneSpec {
 
 ///|
 pub fn ManagedCodeEditorViewZoneSpec::ManagedCodeEditorViewZoneSpec(
-  after_line_number : Int,
+  after_line_number : Int32,
   height_in_px : Double,
   dom_node : @rdom.Element,
-  show_in_hidden_areas? : Bool = true,
+  show_in_hidden_areas~ : Bool = true,
   margin_dom_node? : @rdom.Element,
   min_width_in_px? : Double,
-  ordinal? : Int,
-  suppress_mouse_down? : Bool = true,
+  ordinal? : Int32,
+  suppress_mouse_down~ : Bool = true,
   on_dom_node_top? : (Double) -> Unit raise,
   on_dom_node_layout? : (Bool, Double) -> Unit raise,
   on_zone_registered? : (String, @editor_browser.ViewZone) -> Unit,
@@ -226,7 +228,7 @@ pub fn ManagedCodeEditorViewZoneSpec::ManagedCodeEditorViewZoneSpec(
 fn apply_managed_view_zones_transaction(
   previous_ids : Array[String],
   specs : Array[ManagedCodeEditorViewZoneSpec],
-  generation : Int,
+  generation : Int32,
   transact : ((@editor_browser.ViewZoneChangeAccessor) -> Unit raise) -> Unit,
 ) -> Array[String] {
   let ids : Array[String] = []
@@ -285,7 +287,7 @@ pub fn CodeEditorWidget::apply_managed_view_zones(
   self : CodeEditorWidget,
   previous_ids : Array[String],
   specs : Array[ManagedCodeEditorViewZoneSpec],
-  generation : Int,
+  generation : Int32,
 ) -> Array[String] {
   if self.disposed || self.current_code_browser_data() is None {
     return []
@@ -309,7 +311,7 @@ pub struct StableCodeEditorViewportState {
 ///|
 pub fn StableCodeEditorViewportState::anchor_line_number(
   self : StableCodeEditorViewportState,
-) -> Int {
+) -> Int32 {
   self.anchor_position.line_number
 }
 
@@ -407,14 +409,7 @@ fn CodeEditorWidget::managed_view_zone_top(
   }
   guard self.get_view_model() is Some(view_model) else { return None }
   let whitespaces = view_model.get_whitespaces()
-  let mut target_index = -1
-  for index in 0..<whitespaces.length() {
-    if whitespaces[index].id == zone_id {
-      target_index = index
-      break
-    }
-  }
-  if target_index < 0 {
+  guard whitespaces.search_by(w => w.id == zone_id) is Some(target_index) else {
     return None
   }
   let after_view_line_number = whitespaces[target_index].after_line_number

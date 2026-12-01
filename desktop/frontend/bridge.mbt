@@ -15,6 +15,8 @@ fn notification_msg(
   notification : @protocol.Notification,
 ) -> Msg? {
   match notification {
+    SessionShareProgress(payload) =>
+      Some(ExportDialog(HostProgress(channel, payload)))
     AuthChanged(payload) =>
       // The desktop window's own relay registration (Settings → Remote
       // access). A remote device's auth changes are its host's business,
@@ -71,7 +73,7 @@ fn notification_msg(
               channel~,
               root~,
               generation=payload.generation,
-              message=payload.message,
+              message=@fileeditor.Diagnostic(payload.message),
             ),
           ),
         ),
@@ -80,9 +82,11 @@ fn notification_msg(
     // Terminal notifications go straight to the terminal component emitter
     // and never enter the application message enum.
     TerminalOutput(_) | TerminalExit(_) => None
-    UpdateDownloaded(_) =>
+    UpdateDownloaded(payload) =>
+      // The host names the version it actually staged; its download-time
+      // re-check may have found a newer release than the frontend's check.
       if channel is Local {
-        Some(UpdateDownloaded)
+        Some(UpdateDownloaded(version=payload.version))
       } else {
         None
       }
@@ -124,6 +128,7 @@ fn notification_msg(
       }
     CodexServerRequest(payload) =>
       if payload is Object(fields) &&
+        @jsonx.json_text(fields, "response_token") is Some(response_token) &&
         fields.get("request_id") is Some(request_id) &&
         @jsonx.json_text(fields, "method") is Some(method_) &&
         fields.get("params") is Some(params) &&
@@ -131,7 +136,9 @@ fn notification_msg(
         Some(
           Codex(
             channel~,
-            @codex.Msg::server_request(request_id, method_, params, generation),
+            @codex.Msg::server_request(
+              response_token, request_id, method_, params, generation,
+            ),
           ),
         )
       } else {
@@ -173,14 +180,34 @@ fn device_msg(
   notification : @protocol.Notification,
 ) -> DeviceMsg? {
   match notification {
-    // The payload's stage says how much of the host is up; every stage asks
-    // this client for the same resync, so the signal alone is the message.
-    AgentConnected(_) => Some(BridgeReady)
+    // The handshake. A host on this build's protocol revision is ready to be
+    // re-read; any other revision, or none, is a host this client must not
+    // drive, so it is refused before any request is sent.
+    AgentConnected({ protocol: Some(revision), }) if revision ==
+      @protocol.HostProtocolRevision => Some(BridgeReady)
+    AgentConnected(_) => Some(HostMismatched)
+    PreviewOpen(payload) => Some(PreviewRequested(payload))
+    CloudMcp(payload) => Some(CloudMcpEvent(payload))
+    UserQuestions(payload) => Some(QuestionsChanged(payload))
+    AgentApprovals(payload) =>
+      Some(
+        ApprovalsChanged({
+          generation: payload.generation,
+          approvals: recover_approvals(payload.approvals),
+        }),
+      )
     AgentStarted(payload) => started_msg(channel, payload)
     AgentEvent(payload) => engine_msg(payload)
     AgentError(payload) => error_msg(payload)
     AgentFinished(payload) => finished_msg(payload)
     SessionEvent(payload) => session_event_msg(channel, payload)
+    AgentPrediction(payload) =>
+      Some(
+        PredictionReceived(
+          session=payload.session,
+          prediction=payload.prediction,
+        ),
+      )
     SubrunProgress(payload) =>
       Some(
         SubrunProgressed(
@@ -204,6 +231,7 @@ fn device_msg(
           prompt_tokens: payload.prompt_tokens,
           completion_tokens: payload.completion_tokens,
           cost_usd: payload.cost_usd,
+          unaccounted: payload.unaccounted,
           started_at: payload.started_at,
           finished_at: payload.finished_at,
         }),
@@ -218,11 +246,22 @@ fn device_msg(
         }
         paths.push(resource)
       }
-      Some(ProjectsChanged(paths))
+      let chat_root : Result[@common.Uri, String]? = match payload.chat_root {
+        Some(Ready(path)) => {
+          guard @resource.of_path(channel, path) is Some(root) else {
+            return None
+          }
+          Some(Ok(root))
+        }
+        Some(Failed(message)) => Some(Err(message))
+        None => None
+      }
+      Some(ProjectsChanged(paths, chat_root~))
     }
     WorkspaceSettingsChanged(payload) =>
       workspace_settings_changed_msg(channel, payload)
     WorktreeChanged(payload) => worktree_changed_msg(channel, payload)
+    SessionArtifactsChanged(payload) => Some(ArtifactsChanged(payload.session))
     SettingsChanged(payload) =>
       Some(
         HostSettingsLoaded(
@@ -280,25 +319,16 @@ fn session_changed_msg(
 /// decoded into root messages here alongside connection and window events.
 fn bridge_event(dispatch : @cmd.Emit[Msg], event : @bridge.Event) -> @cmd.Cmd {
   match event {
+    @bridge.Event::Ssh(value) => dispatch(Ssh(Event(value)))
     @bridge.Event::Notification(channel~, notification~) =>
-      match notification {
-        TerminalOutput(payload) =>
-          @terminal.output(channel, payload.id, payload.sequence, payload.data)
-        TerminalExit(payload) =>
-          @terminal.SessionExited(channel~, id=payload.id, code=payload.code)
-          |> Terminal
-          |> dispatch
-        _ =>
-          if notification_msg(channel, notification) is Some(msg) {
-            dispatch(msg)
-          } else {
-            @cmd.none
-          }
-      }
+      bridge_notification(dispatch, channel, notification)
     @bridge.Event::Unavailable(channel~, message~) =>
       dispatch(FromDevice(channel, BridgeUnavailable(message)))
     @bridge.Event::ChannelDown(channel~, websocket_epoch~) =>
       dispatch(FromDevice(channel, ChannelDown(websocket_epoch~)))
+    @bridge.Event::AccountUnauthorized(channel~, websocket_epoch~, token~) =>
+      dispatch(DeviceAccountExpired(channel, websocket_epoch, token))
+    @bridge.Event::SystemAppearanceChanged => fetch_system_appearance(dispatch)
     @bridge.Event::BrowserEvent(payload~) =>
       if browser_event_msg(payload) is Some(msg) {
         dispatch(msg)
@@ -322,19 +352,25 @@ fn bridge_event(dispatch : @cmd.Emit[Msg], event : @bridge.Event) -> @cmd.Cmd {
 fn DeviceState::bridge_subscription(
   self : DeviceState,
   dispatch : @cmd.Emit[Msg],
+  account : @protocol.AccountSession?,
 ) -> @sub.Sub {
   let bridge_dispatch : @cmd.Emit[@bridge.Event] = event => {
     bridge_event(dispatch, event)
   }
   match self.channel {
     Local => @bridge.local_connection(bridge_dispatch)
-    Remote(device) =>
+    Remote(device) => {
+      guard account is Some(_) || device == "host" else { return @sub.none }
+      // Dropping the subscription closes the socket without a down event.
+      guard !(self.bridge is HostIncompatible) else { return @sub.none }
       @bridge.remote_connection(
         device_id=device,
         websocket_epoch=self.websocket_epoch,
         reconnect_attempt=self.reconnect_attempt,
         dispatch=bridge_dispatch,
+        account=if device == "host" { None } else { account },
       )
+    }
   }
 }
 
@@ -346,7 +382,11 @@ fn Model::bridge_subscriptions(
   self : Model,
   dispatch : @cmd.Emit[Msg],
 ) -> @sub.Sub {
-  @sub.batch(self.devices.map(dev => dev.bridge_subscription(dispatch)))
+  @sub.batch(
+    self.devices
+    .filter(dev => !@interop.is_native_ssh(dev.channel))
+    .map(dev => dev.bridge_subscription(dispatch, self.account)),
+  )
 }
 
 ///|
@@ -387,9 +427,9 @@ test "update download notifications control only the local desktop flow" {
   assert_true(
     notification_msg(
       Local,
-      @protocol.Notification::UpdateDownloaded({ version: "test", }),
+      @protocol.Notification::UpdateDownloaded({ version: "0.2.2", }),
     )
-    is Some(UpdateDownloaded),
+    is Some(UpdateDownloaded(version="0.2.2")),
   )
   assert_true(
     notification_msg(
@@ -445,8 +485,8 @@ test "file-panel pushes carry their channel; auth.changed is Local-only" {
     is Some(
       FromDevice(
         Remote("d1"),
-        FilePanel(FsChanged(root=_, generation="page-a:7", changes=None))
-      )
+        FilePanel(FsChanged(root=_, generation="page-a:7", changes=None)),
+      ),
     ),
   )
   assert_true(
@@ -478,13 +518,13 @@ test "file-panel pushes carry their channel; auth.changed is Local-only" {
                 Modified(Relative("src/main.mbt")),
                 Renamed(
                   old=Relative("src/old.mbt"),
-                  new=Relative("src/new.mbt")
+                  new=Relative("src/new.mbt"),
                 ),
-              ]
-            )
-          )
-        )
-      )
+              ],
+            ),
+          ),
+        ),
+      ),
     ),
   )
   assert_true(
@@ -504,10 +544,10 @@ test "file-panel pushes carry their channel; auth.changed is Local-only" {
             channel=Remote("d1"),
             root=_,
             generation="page-a:7",
-            message="File watching stopped"
-          )
-        )
-      )
+            message=@fileeditor.Diagnostic("File watching stopped"),
+          ),
+        ),
+      ),
     ),
   )
   // A remote device's relay registration is its host's business.
@@ -538,7 +578,7 @@ const WsLostAfter = 3
 ///|
 /// Reconnect backoff: quick first retries, settling at 15s so an
 /// overnight-idle page keeps probing without hammering.
-fn reconnect_delay(failures : Int) -> Int {
+fn reconnect_delay(failures : Int32) -> Int32 {
   match failures {
     0 | 1 => 1_000
     2 => 2_000
@@ -561,12 +601,12 @@ fn fetch_runs(
   dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
   frontier : Array[RunSnapshotFrontier],
-  connection_generation : Int,
+  connection_generation : Int32,
 ) -> @cmd.Cmd {
   let dispatch = dispatch.map((msg : DeviceMsg) => FromDevice(channel, msg))
   let payload = runs_payload(frontier)
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let reply = @interop.bridge_request(
         channel, @commands.agent_runs, payload,
       ) catch {
@@ -576,37 +616,19 @@ fn fetch_runs(
       let recovered = reply.runs.filter_map(item => {
         RecoveredRun::from_started(channel, item)
       })
-      let recovered_settlements = reply.settled.filter_map(
+      let recovered_settlements = reply.settled.map(
         RecoveredSettlement::from_reply,
       )
       // Standing questions come back unfiltered: unlike a settlement, which is
       // history only its owner wants, a blocked turn is stopped right now and
       // whoever is looking at that session should be able to unblock it.
-      let recovered_approvals : Array[RecoveredApproval] = []
-      for item in reply.approvals {
-        recovered_approvals.push({
-          session: item.session,
-          approval: {
-            id: item.id,
-            run_id: item.run_id,
-            tool_name: item.tool_name,
-            detail: item.detail,
-            body: item.body,
-            // Replayed to a page that never sent a decision for it, so the
-            // card comes back answerable. A decision this page sent before it
-            // reloaded either reached the engine — and the question is gone
-            // from the host, so there is nothing here to replay — or it did
-            // not, and offering it again is the point.
-            answered: false,
-          },
-        })
-      }
       scheduler.add(
         dispatch(
           RunsLoaded(
             runs=recovered,
             settled=recovered_settlements,
-            approvals=recovered_approvals,
+            approvals=recover_approvals(reply.approvals),
+            approval_generation=reply.approval_generation,
             live~,
             frontier~,
             connection_generation~,
@@ -614,6 +636,7 @@ fn fetch_runs(
         ),
       )
     })
+    |> ignore
   })
 }
 
@@ -668,32 +691,16 @@ fn started_msg(
   // malformed and dropped. The durable `session_root` is genuinely optional,
   // and the host resolved it itself, so this is the decode boundary where its
   // absolute provenance is collapsed into the type.
-  let session = payload.session
-  guard !session.is_empty() &&
-    payload.model is Some(model) &&
-    EngineModel::parse(model) is Some(model) &&
-    payload.max_steps is Some(max_steps) else {
-    return None
-  }
-  let session_root = match payload.session_root {
-    Some(path) => {
-      guard @resource.of_path(channel, path) is Some(absolute) else {
-        return None
-      }
-      Some(absolute)
-    }
-    None => None
-  }
-  Some(
+  RecoveredRun::from_started(channel, payload).map(run => {
     Started(
-      run_id=payload.run_id,
-      session~,
-      model~,
-      max_steps~,
-      session_root~,
-      submission_id=payload.submission_id,
-    ),
-  )
+      run_id=run.run_id,
+      session=run.session,
+      model=run.model,
+      max_steps=run.max_steps,
+      session_root=run.session_root,
+      submission_id=run.submission_id,
+    )
+  })
 }
 
 ///|
@@ -707,7 +714,7 @@ fn RecoveredRun::from_started(
   let session = payload.session
   guard !session.is_empty() &&
     payload.model is Some(model) &&
-    EngineModel::parse(model) is Some(model) &&
+    parse_engine_model(model) is Some(model) &&
     payload.max_steps is Some(max_steps) else {
     return None
   }
@@ -737,13 +744,13 @@ fn RecoveredRun::from_started(
 /// transcript read answers, not one this reply has to prove.
 fn RecoveredSettlement::from_reply(
   payload : @protocol.RunSettlementPayload,
-) -> RecoveredSettlement? {
-  Some({
+) -> RecoveredSettlement {
+  {
     run_id: payload.run_id,
     session: payload.session,
     submission_id: payload.submission_id,
     status: payload.status,
-  })
+  }
 }
 
 ///|
@@ -774,13 +781,17 @@ fn session_event_msg(
 ///|
 fn engine_msg(payload : @protocol.AgentEventPayload) -> DeviceMsg? {
   guard !payload.session.is_empty() else { return None }
-  guard @transcript.decode_engine_event(payload.event) is Some(event) else {
+  // Versioned ownership snapshots are authoritative for permission questions.
+  if payload.event is (ApprovalRequested(..) | ApprovalResolved(..)) {
     return None
   }
-  // `run_id` is absent for events the engine emits before any run of its
-  // process lifetime (a compaction on a freshly spawned engine); those still
-  // route by `session`.
-  Some(Engine(payload.run_id, event, session=Some(payload.session)))
+  if payload.event is @wire.JobChanged(..) {
+    return Some(JobsChanged(payload.session))
+  }
+  if payload.event is @wire.McpStatus(..) {
+    return None
+  }
+  Some(Engine(payload.run_id, payload.event, session=payload.session))
 }
 
 ///|
@@ -838,42 +849,25 @@ fn diagnostics_msg(
 fn start_openseek(
   dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
-  task : String,
-  submission_id : String,
-  selected_model : EngineModel,
-  reasoning : OpenSeekReasoning,
-  max_steps : String,
-  session : String,
+  payload : @protocol.StartPayload,
   workspace~ : @common.Uri,
 ) -> @cmd.Cmd {
   guard @resource.belongs_to(workspace, channel) else { return @cmd.none }
-  let payload = start_payload(
-    task,
-    selected_model,
-    reasoning,
-    max_steps,
-    session,
-    submission_id,
-    workspace~,
-  )
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       // Behind anything already out for this session: the host serves one
       // command per session, so a prompt issued after a goal must not reach
       // the engine first and start its turn without it.
       @interop.in_ordered_lane(
-        @interop.session_command_lane(channel, session),
-        () => {
-          request_agent_start(
-            scheduler, dispatch, channel, payload, session, submission_id,
-          )
-        },
+        @interop.session_command_lane(channel, payload.session),
+        () => request_agent_start(scheduler, dispatch, channel, payload),
       ) catch {
         // Unreachable: the lane only ever wakes its waiters, never fails
         // them, and the work it runs is `noraise`. The type cannot say so.
         _ => ()
       }
     })
+    |> ignore
   })
 }
 
@@ -886,10 +880,38 @@ async fn request_agent_start(
   dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
   payload : @protocol.StartPayload,
-  session : String,
-  submission_id : String,
 ) -> Unit noraise {
+  let session = payload.session
+  // All frontend starts come from start_payload, which always assigns an id.
+  let submission_id = payload.submission_id.unwrap()
   let dispatch = dispatch.map((msg : DeviceMsg) => FromDevice(channel, msg))
+  try {
+    if payload.workspace is Some(workspace) &&
+      @mention_context.parse(payload.task) is Some(parsed) {
+      @composer.stage_attachments(
+        channel,
+        session,
+        workspace,
+        workspace,
+        parsed.mentions,
+      )
+    }
+  } catch {
+    error => {
+      // Attachment staging happens before agent.start is issued, so even a
+      // lost staging reply leaves the prompt definitely unsubmitted.
+      scheduler.add(
+        dispatch(
+          StartRejected(
+            session~,
+            submission_id~,
+            message=@interop.bridge_error_text(error),
+          ),
+        ),
+      )
+      return
+    }
+  }
   let reply = @interop.bridge_request(channel, @commands.agent_start, payload) catch {
     error => {
       let message = @interop.bridge_error_text(error)
@@ -919,7 +941,8 @@ async fn request_agent_start(
 }
 
 ///|
-/// The start payload. Optional fields are trimmed and omitted when blank.
+/// Construct a start once before routing it through either launch path.
+/// The complete base system prompt is forwarded verbatim, including empty text.
 /// `session` is required: every frontend conversation is minted with a
 /// durable id before it can submit a prompt, and the host rejects a blank id.
 /// It carries no `cwd` (`workspace`, the conversation's attached project,
@@ -928,19 +951,25 @@ async fn request_agent_start(
 /// resolved host-side from the settings store.
 fn start_payload(
   task : String,
-  selected_model : EngineModel,
-  reasoning : OpenSeekReasoning,
+  selected_model : @deepseek.Model,
+  reasoning : @protocol.Thinking,
   max_steps : String,
   session : String,
   submission_id : String,
   workspace~ : @common.Uri,
+  approval~ : @protocol.OpenSeekApproval,
+  system_prompt? : String,
+  images~ : Array[String] = [],
 ) -> @protocol.StartPayload {
   let session = session.trim().to_owned()
   {
     task,
+    images,
     submission_id: Some(submission_id),
-    model: Some(selected_model.wire()),
+    model: Some(selected_model.to_string()),
     thinking: selected_model.thinking(reasoning),
+    approval: Some(approval),
+    system_prompt,
     max_steps: parsed_max_steps(max_steps),
     session,
     workspace: Some(workspace.path),
@@ -951,7 +980,7 @@ fn start_payload(
 /// The max-steps composer field as a positive step count. The field is
 /// free-form text; anything that does not read as a sensible positive
 /// number is omitted so the engine applies its default.
-fn parsed_max_steps(text : String) -> Int? {
+fn parsed_max_steps(text : String) -> Int32? {
   let value = @string.parse_double(text.trim()) catch { _ => return None }
   if value >= 1.0 && value <= 1_000_000_000.0 {
     Some(value.to_int())
@@ -965,15 +994,16 @@ fn parsed_max_steps(text : String) -> Int? {
 fn fetch_sessions(
   dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
-  connection_generation : Int,
-  request_generation : Int,
+  connection_generation : Int32,
+  request_generation : Int32,
 ) -> @cmd.Cmd {
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       refresh_sessions_into(
         scheduler, dispatch, channel, connection_generation, request_generation,
       )
     })
+    |> ignore
   })
 }
 
@@ -985,8 +1015,8 @@ async fn refresh_sessions_into(
   scheduler : &@cmd.Scheduler,
   dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
-  connection_generation : Int,
-  request_generation : Int,
+  connection_generation : Int32,
+  request_generation : Int32,
 ) -> Unit noraise {
   let dispatch = dispatch.map((msg : DeviceMsg) => FromDevice(channel, msg))
   let reply = @interop.bridge_request(
@@ -995,7 +1025,34 @@ async fn refresh_sessions_into(
     @protocol.EmptyPayload::NoPayload,
   ) catch {
     error => {
-      scheduler.add(dispatch(SessionsFailed(@interop.bridge_error_text(error))))
+      if @interop.bridge_connection_lost(channel, error) {
+        return
+      }
+      scheduler.add(
+        dispatch(
+          SessionsFailed(
+            message=@interop.bridge_error_text(error),
+            connection_generation~,
+            request_generation~,
+          ),
+        ),
+      )
+      return
+    }
+  }
+  // A failed store is not an empty store. Report the host's cause and keep
+  // the last successful inventory instead of replacing it with missing rows.
+  for group in reply.groups {
+    if !group.error.is_empty() {
+      scheduler.add(
+        dispatch(
+          SessionsFailed(
+            message="\{group.workspace}: \{group.error}",
+            connection_generation~,
+            request_generation~,
+          ),
+        ),
+      )
       return
     }
   }
@@ -1019,8 +1076,8 @@ fn open_session(
   channel : @interop.ChannelId,
   session_id : String,
   workspace~ : @common.Uri?,
-  generation~ : Int,
-  archived? : Bool = false,
+  generation~ : Int32,
+  archived~ : Bool = false,
 ) -> @cmd.Cmd {
   let dispatch = dispatch.map((msg : DeviceMsg) => FromDevice(channel, msg))
   load_session_cmd(
@@ -1036,6 +1093,7 @@ fn open_session(
           watermark=view.watermark,
           goal=view.goal,
           goal_markers=view.goal_markers,
+          prediction=view.prediction,
           generation~,
         ),
       )
@@ -1065,8 +1123,8 @@ fn refresh_session(
   channel : @interop.ChannelId,
   session_id : String,
   workspace~ : @common.Uri?,
-  generation~ : Int,
-  archived? : Bool = false,
+  generation~ : Int32,
+  archived~ : Bool = false,
 ) -> @cmd.Cmd {
   let dispatch = dispatch.map((msg : DeviceMsg) => FromDevice(channel, msg))
   load_session_cmd(
@@ -1082,6 +1140,7 @@ fn refresh_session(
           watermark=view.watermark,
           goal=view.goal,
           goal_markers=view.goal_markers,
+          prediction=view.prediction,
           generation~,
         ),
       )
@@ -1107,7 +1166,7 @@ fn load_session_cmd(
     _ => ()
   }
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let reply = try {
         if archived {
           @interop.bridge_request(channel, @commands.session_load_archived, {
@@ -1128,60 +1187,7 @@ fn load_session_cmd(
       }
       scheduler.add(on_loaded(@transcript.session_from_reply(reply)))
     })
-  })
-}
-
-///|
-/// Everything a topbar export click needs after the view that created it is
-/// gone. Keeping the source channel and workspace together prevents a delayed
-/// command from being redirected by a later device or conversation switch.
-priv struct SessionExport {
-  channel : @interop.ChannelId
-  session : String
-  workspace : @common.Uri
-  title : String
-  archived : Bool
-}
-
-///|
-/// Open the native save dialog and ask the local host to freeze this exact
-/// durable conversation into a standalone visualizer document. A saved file
-/// that the platform cannot open is reported separately from an export error.
-fn SessionExport::command(
-  self : SessionExport,
-  dispatch : @cmd.Emit[Msg],
-) -> @cmd.Cmd {
-  guard self.channel is Local &&
-    @resource.belongs_to(self.workspace, self.channel) else {
-    return @cmd.none
-  }
-  @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
-      let reply : @protocol.SessionExportReply = @interop.bridge_request(
-        self.channel,
-        @commands.session_export,
-        {
-          session: self.session,
-          workspace: self.workspace.path,
-          title: self.title,
-          archived: self.archived,
-        },
-      ) catch {
-        error => {
-          scheduler.add(
-            dispatch(
-              HostActionFailed(
-                "Failed to export conversation: \{@interop.bridge_error_text(error)}",
-              ),
-            ),
-          )
-          return
-        }
-      }
-      if reply.path is Some(path) && !reply.opened {
-        scheduler.add(dispatch(SessionExportOpenFailed(path~)))
-      }
-    })
+    |> ignore
   })
 }
 
@@ -1197,11 +1203,18 @@ fn steer_openseek(
   submission_id : String,
   text : String,
   run_id : String,
+  images~ : Array[String] = [],
 ) -> @cmd.Cmd {
   let dispatch = dispatch.map((msg : DeviceMsg) => FromDevice(channel, msg))
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
-      let delivered = steer_delivered(channel, text, submission_id, run_id) catch {
+    @js.Promise::from_async(() => {
+      let delivered = steer_delivered(
+        channel,
+        text,
+        submission_id,
+        run_id,
+        images~,
+      ) catch {
         error => {
           scheduler.add(
             dispatch(
@@ -1221,6 +1234,7 @@ fn steer_openseek(
         )
       }
     })
+    |> ignore
   })
 }
 
@@ -1230,9 +1244,11 @@ async fn steer_delivered(
   text : String,
   submission_id : String,
   run_id : String,
+  images~ : Array[String] = [],
 ) -> Bool {
   let reply = @interop.bridge_request(channel, @commands.agent_steer, {
     text,
+    images,
     run_id: Some(run_id),
     submission_id: Some(submission_id),
   })
@@ -1241,6 +1257,7 @@ async fn steer_delivered(
 
 ///|
 fn queue_openseek(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
   session : String,
@@ -1250,7 +1267,7 @@ fn queue_openseek(
   let root_dispatch = dispatch
   let dispatch = dispatch.map((msg : DeviceMsg) => FromDevice(channel, msg))
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let accepted = try {
         let reply = @interop.bridge_request(channel, @commands.agent_queue, {
           action,
@@ -1272,7 +1289,16 @@ fn queue_openseek(
                     message="Queue action failed: \{@interop.bridge_error_text(error)}",
                   ),
                 )
-              QueueEdit(..) | QueueWithdraw(..) =>
+              QueueEdit(id~, ..) =>
+                dispatch(
+                  QueueEditRejected(
+                    session~,
+                    id~,
+                    run_id~,
+                    message="Queue action failed: \{@interop.bridge_error_text(error)}",
+                  ),
+                )
+              QueueWithdraw(..) =>
                 root_dispatch(
                   HostActionFailed(
                     "Queue action failed: \{@interop.bridge_error_text(error)}",
@@ -1294,12 +1320,44 @@ fn queue_openseek(
                   session~,
                   submission_id=id,
                   run_id~,
-                  message="The queued message is no longer available.",
+                  message=match locale {
+                    SimplifiedChinese => "队列中的消息已不可用。"
+                    TraditionalChinese => "佇列中的訊息已不可用。"
+                    Japanese =>
+                      "キュー内のメッセージは利用できなくなりました。"
+                    English => "The queued message is no longer available."
+                    Spanish => "El mensaje en cola ya no está disponible."
+                  },
                 ),
               )
-            QueueEdit(..) | QueueWithdraw(..) =>
+            QueueEdit(id~, ..) =>
+              dispatch(
+                QueueEditRejected(
+                  session~,
+                  id~,
+                  run_id~,
+                  message=match locale {
+                    SimplifiedChinese => "队列中的消息已不可用。"
+                    TraditionalChinese => "佇列中的訊息已不可用。"
+                    Japanese =>
+                      "キュー内のメッセージは利用できなくなりました。"
+                    English => "The queued message is no longer available."
+                    Spanish => "El mensaje en cola ya no está disponible."
+                  },
+                ),
+              )
+            QueueWithdraw(..) =>
               root_dispatch(
-                HostActionFailed("The queued message is no longer available."),
+                HostActionFailed(
+                  match locale {
+                    SimplifiedChinese => "队列中的消息已不可用。"
+                    TraditionalChinese => "佇列中的訊息已不可用。"
+                    Japanese =>
+                      "キュー内のメッセージは利用できなくなりました。"
+                    English => "The queued message is no longer available."
+                    Spanish => "El mensaje en cola ya no está disponible."
+                  },
+                ),
               )
           },
         )
@@ -1307,170 +1365,8 @@ fn queue_openseek(
         scheduler.add(dispatch(QueueAccepted(session~, action~, run_id~)))
       }
     })
+    |> ignore
   })
-}
-
-///|
-/// Ask a conversation's engine to compact (summarize and shrink) its history,
-/// carrying the same engine settings as a start: a conversation with no live
-/// serve process (resumed after a restart) gets one spawned on the durable
-/// session first. The engine reports the real progress through `compaction_*`
-/// events; this command only surfaces the immediate failure — the spawn
-/// failing, or the bridge call itself rejecting — as an error in the
-/// conversation on screen.
-fn compact_openseek(
-  dispatch : @cmd.Emit[Msg],
-  channel : @interop.ChannelId,
-  session~ : String,
-  model~ : EngineModel,
-  reasoning~ : OpenSeekReasoning,
-  max_steps~ : String,
-  workspace~ : @common.Uri,
-) -> @cmd.Cmd {
-  guard @resource.belongs_to(workspace, channel) else { return @cmd.none }
-  let dispatch = dispatch.map((msg : DeviceMsg) => FromDevice(channel, msg))
-  @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
-      // Compaction claims the same per-session slot as start and goal, so it
-      // waits behind them rather than colliding.
-      ignore(
-        @interop.bridge_request_in_order(
-          channel,
-          @commands.agent_compact,
-          {
-            session,
-            model: Some(model.wire()),
-            thinking: model.thinking(reasoning),
-            max_steps: parsed_max_steps(max_steps),
-            workspace: Some(workspace.path),
-          },
-          lane=@interop.session_command_lane(channel, session),
-        ) catch {
-          error => {
-            // Routed by session, not as a generic Error: the rejection must
-            // also clear the conversation's queued/compacting notice, which
-            // no compaction event will ever settle now.
-            scheduler.add(
-              dispatch(
-                CompactRejected(
-                  session~,
-                  message=@interop.bridge_error_text(error),
-                ),
-              ),
-            )
-            return
-          }
-        },
-      )
-    })
-  })
-}
-
-///|
-/// Set or clear a conversation's standing goal, carrying the same engine
-/// settings as a start: a conversation with no live serve process (resumed
-/// after a restart) gets one spawned on the durable session first. The
-/// durable `[goal]` marker commit is the confirmation that moves the UI;
-/// this command only surfaces the immediate failure — the spawn failing, or
-/// the bridge call rejecting — as an error in the conversation on screen.
-fn goal_openseek(
-  dispatch : @cmd.Emit[Msg],
-  channel : @interop.ChannelId,
-  session~ : String,
-  model~ : EngineModel,
-  reasoning~ : OpenSeekReasoning,
-  max_steps~ : String,
-  workspace~ : @common.Uri,
-  command : String,
-  text : String?,
-) -> @cmd.Cmd {
-  guard @resource.belongs_to(workspace, channel) else { return @cmd.none }
-  let payload = goal_payload(
-    session, model, reasoning, max_steps, workspace, text,
-  )
-  @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
-      @interop.in_ordered_lane(
-        @interop.session_command_lane(channel, session),
-        () => {
-          request_agent_goal(
-            scheduler, dispatch, channel, payload, session, command, text,
-          )
-        },
-      ) catch {
-        // Unreachable: the lane only ever wakes its waiters, never fails
-        // them, and the work it runs is `noraise`. The type cannot say so.
-        _ => ()
-      }
-    })
-  })
-}
-
-///|
-/// The `agent.goal` payload. `auto` is sent only when arming: an absent field
-/// is the manual default every host understands, including one that predates
-/// the toggle.
-fn goal_payload(
-  session : String,
-  model : EngineModel,
-  reasoning : OpenSeekReasoning,
-  max_steps : String,
-  workspace : @common.Uri,
-  text : String?,
-) -> @protocol.GoalPayload {
-  {
-    session,
-    text,
-    // Always manual. `auto` arms the engine's autonomous continuation, and
-    // the desktop cannot yet see the turns that continuation starts: serve
-    // announces them with `GoalContinue`, which this client drops, so the
-    // composer would offer Send during an autonomous turn and a prompt sent
-    // then would be settled by that turn's terminal event. Arming waits for
-    // the lifecycle work.
-    auto: None,
-    model: Some(model.wire()),
-    thinking: model.thinking(reasoning),
-    max_steps: parsed_max_steps(max_steps),
-    workspace: Some(workspace.path),
-  }
-}
-
-///|
-/// Send one `agent.goal`. A refusal and a call that never left both mean
-/// nothing landed, so both come back as `GoalRejected` carrying the text for
-/// the composer to hand back; only a command that went out unanswered is
-/// `GoalUndelivered`, which cannot say that.
-async fn request_agent_goal(
-  scheduler : &@cmd.Scheduler,
-  dispatch : @cmd.Emit[Msg],
-  channel : @interop.ChannelId,
-  payload : @protocol.GoalPayload,
-  session : String,
-  command : String,
-  text : String?,
-) -> Unit noraise {
-  let dispatch = dispatch.map((msg : DeviceMsg) => FromDevice(channel, msg))
-  // The caller holds this session's goal lane across the whole chain, so the
-  // request goes out plainly here — see `set_goal_in_new_worktree`, where the
-  // ordering has to cover the worktree preflight too.
-  ignore(
-    @interop.bridge_request(channel, @commands.agent_goal, payload) catch {
-      error => {
-        let message = @interop.bridge_error_text(error)
-        scheduler.add(
-          dispatch(
-            match @interop.bridge_failure(error) {
-              Refused | Unsent =>
-                GoalRejected(session~, command~, draft=text, message~)
-              Unknown =>
-                GoalUndelivered(session~, command~, draft=text, message~)
-            },
-          ),
-        )
-        return
-      }
-    },
-  )
 }
 
 ///|
@@ -1480,12 +1376,13 @@ async fn request_agent_goal(
 /// may be the very notification this page missed. Failures are likewise tied
 /// to the exact run so the optimistic Cancelling phase can be made retryable.
 fn cancel_openseek(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
   run_id : String,
 ) -> @cmd.Cmd {
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let reply : @protocol.CancelReply = @interop.bridge_request(
         channel,
         @commands.agent_cancel,
@@ -1498,7 +1395,13 @@ fn cancel_openseek(
                 channel,
                 CancelFailed(
                   run_id~,
-                  message="Failed to cancel the run: " +
+                  message=(match locale {
+                      SimplifiedChinese => "无法取消运行："
+                      TraditionalChinese => "無法取消執行："
+                      Japanese => "実行をキャンセルできません："
+                      English => "Failed to cancel the run: "
+                      Spanish => "No se pudo cancelar la ejecución: "
+                    }) +
                     @interop.bridge_error_text(error),
                 ),
               ),
@@ -1511,6 +1414,7 @@ fn cancel_openseek(
         scheduler.add(dispatch(FromDevice(channel, CancelNotOpen(run_id~))))
       }
     })
+    |> ignore
   })
 }
 
@@ -1529,6 +1433,7 @@ fn cancel_openseek(
 /// marked answered would strand it reading "Sending…" forever with the engine
 /// still blocked, and cancelling the run would be the only way out.
 fn approve_openseek(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
   session : String,
@@ -1537,7 +1442,7 @@ fn approve_openseek(
   allow~ : Bool,
 ) -> @cmd.Cmd {
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let reply : @protocol.ApprovalReply = @interop.bridge_request(
         channel,
         @commands.agent_approval,
@@ -1548,7 +1453,14 @@ fn approve_openseek(
           scheduler.add(
             dispatch(
               HostActionFailed(
-                "Failed to answer the approval request: " +
+                (match locale {
+                  SimplifiedChinese => "无法回复审批请求："
+                  TraditionalChinese => "無法回覆審批請求："
+                  Japanese => "承認要求に応答できません："
+                  English => "Failed to answer the approval request: "
+                  Spanish =>
+                    "No se pudo responder a la solicitud de aprobación: "
+                }) +
                 @interop.bridge_error_text(error),
               ),
             ),
@@ -1564,12 +1476,24 @@ fn approve_openseek(
         scheduler.add(
           dispatch(
             HostActionFailed(
-              "That approval request is no longer waiting — the turn it belonged to has ended.",
+              match locale {
+                SimplifiedChinese =>
+                  "该审批请求所属的任务轮次已结束，无需继续审批。"
+                TraditionalChinese =>
+                  "該審批請求所屬的任務輪次已結束，無需繼續審批。"
+                Japanese =>
+                  "この承認要求のターンは終了しているため、承認は不要です。"
+                English =>
+                  "That approval request is no longer waiting — the turn it belonged to has ended."
+                Spanish =>
+                  "Esta solicitud de aprobación ya no está pendiente: el turno al que pertenecía ha terminado."
+              },
             ),
           ),
         )
       }
     })
+    |> ignore
   })
 }
 
@@ -1580,7 +1504,7 @@ fn approve_openseek(
 /// toast and the app keeps running the current version.
 fn apply_update(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       // Self-update always targets the page's own desktop host, never a
       // focused remote device.
       ignore(
@@ -1599,6 +1523,7 @@ fn apply_update(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
       )
       scheduler.add(dispatch(UpdateApplied))
     })
+    |> ignore
   })
 }
 
@@ -1610,7 +1535,7 @@ fn close_window() -> @cmd.Cmd {
   @cmd.custom_cmd(_ => {
     let _ : @js.Value = @js.globalThis.apply_with_string(
       "close",
-      ([] : Array[@js.Value]),
+      ([] : FixedArray[@js.Value]),
     )
   })
 }
@@ -1620,11 +1545,12 @@ fn close_window() -> @cmd.Cmd {
 /// platform opener. Success needs no reply handling; a failure surfaces as
 /// an error toast.
 fn open_codex_config(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
 ) -> @cmd.Cmd {
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let _ : @protocol.EmptyReply = @interop.codex_request(
         channel,
         @commands.codex_config_open,
@@ -1634,7 +1560,14 @@ fn open_codex_config(
           scheduler.add(
             dispatch(
               CodexConfigOpenFailed(
-                "Codex config: " + @interop.bridge_error_text(error),
+                (match locale {
+                  SimplifiedChinese => "Codex 配置："
+                  TraditionalChinese => "Codex 配置："
+                  Japanese => "Codex 設定："
+                  English => "Codex config: "
+                  Spanish => "Configuración de Codex: "
+                }) +
+                @interop.bridge_error_text(error),
               ),
             ),
           )
@@ -1642,81 +1575,44 @@ fn open_codex_config(
         }
       }
     })
+    |> ignore
   })
 }
 
 ///|
 /// Ask the host to route a transcript-referenced path. Viewer-sized UTF-8 text
-/// inside the checkout returns an editor target, checkout-local directories
-/// return a Files-tree target, and other existing paths use the system default
+/// returns an absolute editor target, previewable documents on Desktop return
+/// a browser target, checkout-local directories return a Files-tree target,
+/// and other existing paths use the system default
 /// app. A relative path is taken against the conversation's working directory.
-/// Missing paths and outside text surface as errors.
+/// Missing paths surface as errors; external text uses the same editor route.
 fn open_file(
   dispatch : @cmd.Emit[Msg],
-  channel : @interop.ChannelId,
-  session : String,
-  generation : Int,
-  cwd~ : @common.Uri?,
+  context : FileOpenContext,
+  cwd : @common.Uri,
   path : String,
+  preview_browser~ : Bool,
 ) -> @cmd.Cmd {
-  match cwd {
-    Some(resource) if !@resource.belongs_to(resource, channel) =>
-      return @cmd.none
-    _ => ()
-  }
+  let channel = context.owner.channel
+  guard @resource.belongs_to(cwd, channel) else { return @cmd.none }
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
-      let reply = @interop.bridge_request(channel, @commands.host_open_path, {
-        session,
-        cwd: cwd.map(resource => resource.path),
+    @js.Promise::from_async(() => {
+      let command = if preview_browser && channel is Local {
+        @commands.host_open_path_preview
+      } else {
+        @commands.host_open_path
+      }
+      let reply = @interop.bridge_request(channel, command, {
+        session: context.owner.session,
+        cwd: Some(cwd.path),
         path,
       }) catch {
-        error => {
-          scheduler.add(
-            dispatch(
-              OpenFileFailed(
-                owner={ channel, session, },
-                generation~,
-                message=@interop.bridge_error_text(error),
-              ),
-            ),
-          )
-          return
-        }
+        error =>
+          @protocol.OpenPathReply::Refused(@interop.bridge_error_text(error))
       }
-      match reply {
-        Editor(target) =>
-          scheduler.add(
-            dispatch(
-              OpenFileAt(
-                owner={ channel, session, },
-                generation~,
-                path=target.path,
-                line=target.line,
-                column=target.column,
-              ),
-            ),
-          )
-        Directory(target) =>
-          scheduler.add(
-            dispatch(
-              OpenDirectoryAt(
-                owner={ channel, session, },
-                generation~,
-                path=target.path,
-              ),
-            ),
-          )
-        Refused(message) =>
-          scheduler.add(
-            dispatch(
-              OpenFileFailed(owner={ channel, session, }, generation~, message~),
-            ),
-          )
-        // The host already handed the path to the system opener.
-        Opened => ()
-      }
+      scheduler.add(dispatch(OpenPathResolved(context, reply)))
     })
+    |> ignore
   })
 }
 
@@ -1734,7 +1630,7 @@ fn reveal_file(
     return @cmd.none
   }
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let reply : @protocol.RevealPathReply = @interop.bridge_request(
         channel,
         @commands.host_reveal_path,
@@ -1751,5 +1647,54 @@ fn reveal_file(
         scheduler.add(dispatch(HostActionFailed(message)))
       }
     })
+    |> ignore
   })
+}
+
+///|
+fn recover_approvals(
+  items : Array[@protocol.PendingApprovalPayload],
+) -> Array[RecoveredApproval] {
+  items.map(item => {
+    session: item.session,
+    approval: {
+      id: item.id,
+      run_id: item.run_id,
+      tool_name: item.tool_name,
+      detail: item.detail,
+      body: @engine_session.approval_display_body(item.tool_name, item.body),
+      answered: item.answered,
+    },
+  })
+}
+
+///|
+fn bridge_notification(
+  dispatch : @cmd.Emit[Msg],
+  channel : @interop.ChannelId,
+  notification : @protocol.Notification,
+) -> @cmd.Cmd {
+  match notification {
+    TerminalOutput(payload) =>
+      @terminal.output(
+        @terminal.Host(channel),
+        payload.id,
+        payload.sequence,
+        payload.data,
+      )
+    TerminalExit(payload) =>
+      @terminal.SessionExited(
+        channel=@terminal.Host(channel),
+        id=payload.id,
+        code=payload.code,
+      )
+      |> Terminal
+      |> dispatch
+    _ =>
+      if notification_msg(channel, notification) is Some(msg) {
+        dispatch(msg)
+      } else {
+        @cmd.none
+      }
+  }
 }

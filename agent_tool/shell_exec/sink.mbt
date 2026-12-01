@@ -1,15 +1,14 @@
 ///|
 /// Default inline cap: output at or below this many characters is shown inline;
 /// larger output spills to a file and is rendered as a pointer plus a head
-/// preview. Matches the `shell` tool's foreground default so a command reads the
-/// same whether it runs in the foreground or the background.
-let default_inline_cap : Int = 12000
+/// preview. Callers can override this budget for their foreground output.
+let default_inline_cap : Int32 = 12000
 
 ///|
 /// Default hard cap: the sink retains at most this many characters of full
 /// output (across memory + the spill file), bounding disk even for a runaway
 /// producer. The size watchdog is expected to kill a job well before this.
-pub let default_hard_cap : Int = 20_000_000
+pub let default_hard_cap : Int32 = 20_000_000
 
 ///|
 /// One owner for a single command's merged stdout+stderr, with a single
@@ -23,17 +22,25 @@ pub let default_hard_cap : Int = 20_000_000
 ///
 /// With no `spill_path` the sink is memory-only: it keeps the head and drops the
 /// rest (bounded, never touches disk) — used by contexts that never need full
-/// large output (tests, the scope-less `collect_shell_output`).
+/// large output, such as tests and runtimes without a spill directory.
 priv struct ShellOutputSink {
   // The first `inline_cap` characters, for inline rendering without a file read.
+  lock : @async.Mutex
+  // The path exists even if seeding fails; retain it for inspecting partial
+  // output. This does not assert that any bytes have committed successfully.
+  mut file_created : Bool
+  mut failure : String?
+  mut last_output_at_ms : Int64?
   head : StringBuilder
-  mut head_chars : Int
+  // Each adoption can supply its own display rules for the same execution.
+  display_tails : Array[DisplayTail]
+  mut head_chars : Int32
   // Total decoded characters of full output (across memory + file), ≤ hard_cap.
-  mut total_chars : Int
+  mut total_chars : Int32
   // Trailing bytes of an incomplete UTF-8 sequence carried to the next chunk.
   mut pending : Bytes
   // Bumps whenever retained output grows, for poll change detection.
-  mut seq : Int
+  mut seq : Int32
   // Set once output was dropped at the hard cap.
   mut truncated : Bool
   // Set once any invalid (non-UTF-8 / binary) bytes were decoded lossily, so a
@@ -43,24 +50,30 @@ priv struct ShellOutputSink {
   // Full-output spill file, opened lazily once output exceeds `inline_cap` and a
   // spill path is configured. None → memory-only (small output, or no path).
   mut file : @fs.File?
-  // Bytes written to the file so far (== full output byte length once spilled).
+  // Bytes covered by successful writes. A failed write may leave additional
+  // partial bytes on disk; failure stays explicit and this cursor does not move.
   mut file_bytes : Int64
   // Where to spill; None → never spill (memory-only, head kept, rest dropped).
   spill_path : String?
-  inline_cap : Int
-  hard_cap : Int
+  inline_cap : Int32
+  hard_cap : Int32
 }
 
 ///|
 /// Create an empty sink. Non-positive caps are clamped to 1. With `spill_path`
 /// set, output past `inline_cap` spills there; without it the sink is memory-only.
 fn ShellOutputSink::ShellOutputSink(
-  inline_cap~ : Int,
-  hard_cap? : Int = default_hard_cap,
+  inline_cap~ : Int32,
+  hard_cap~ : Int32 = default_hard_cap,
   spill_path? : String,
 ) -> ShellOutputSink {
   {
+    lock: Mutex(),
+    file_created: false,
+    failure: None,
+    last_output_at_ms: None,
     head: StringBuilder(),
+    display_tails: [],
     head_chars: 0,
     total_chars: 0,
     pending: b"",
@@ -82,15 +95,14 @@ async fn ShellOutputSink::append_chunk(
   self : ShellOutputSink,
   chunk : Bytes,
 ) -> Unit {
-  let buffer = Buffer()
-  buffer.write_bytes(self.pending)
-  buffer.write_bytes(chunk)
-  let (text, rest, invalid) = split_valid_utf8(buffer.to_bytes())
+  self.lock.acquire()
+  defer self.lock.release()
+  let (text, rest, invalid) = split_valid_utf8(self.pending + chunk)
   self.pending = rest
   if invalid {
     self.had_invalid = true
   }
-  self.append_text(text)
+  self.append_locked(text)
 }
 
 ///|
@@ -102,6 +114,19 @@ async fn ShellOutputSink::append_text(
   self : ShellOutputSink,
   text : String,
 ) -> Unit {
+  self.lock.acquire()
+  defer self.lock.release()
+  self.append_locked(text)
+}
+
+///|
+async fn ShellOutputSink::append_locked(
+  self : ShellOutputSink,
+  text : String,
+) -> Unit {
+  if self.failure is Some(error) {
+    fail(error)
+  }
   guard text != "" else { return }
   guard !self.truncated else { return }
   let room_hard = self.hard_cap - self.total_chars
@@ -117,8 +142,8 @@ async fn ShellOutputSink::append_text(
   }
   // Full output → spill file. Open lazily the first time total output would pass
   // the inline cap, seeding the file with everything buffered so far (the head,
-  // which holds all output while total ≤ inline_cap). A file-open/write failure
-  // degrades to memory-only (the head) rather than losing the run.
+  // which holds all output while total ≤ inline_cap). A failed write is
+  // surfaced to the execution monitor, which stops the tracked process.
   if self.spill_path is Some(path) {
     if self.file is None &&
       self.total_chars + text.char_length() > self.inline_cap {
@@ -126,10 +151,26 @@ async fn ShellOutputSink::append_text(
     }
     if self.file is Some(file) {
       let bytes = @utf8.encode(text)
-      file.write_at(bytes, position=self.file_bytes) catch {
-        _ => ()
+      file.at(self.file_bytes).write(bytes) catch {
+        error => {
+          let error : Error = if error is TransportError(cause, ..) {
+            cause
+          } else {
+            error
+          }
+          let message = "failed to write output log: \{error}"
+          self.failure = Some(message)
+          fail(message)
+        }
       }
       self.file_bytes += bytes.length().to_int64()
+    }
+  }
+  // Observe only committed, retained text. A memory-only sink drops the
+  // suffix beyond its head; the display must not resurrect it.
+  if self.file is Some(_) {
+    for view in self.display_tails {
+      view.feed(text)
     }
   }
   // Head: keep the first inline_cap characters.
@@ -142,13 +183,21 @@ async fn ShellOutputSink::append_text(
     }
     self.head.write_string(piece)
     self.head_chars += piece.char_length()
+    if self.file is None {
+      for view in self.display_tails {
+        view.feed(piece)
+      }
+    }
   }
   self.total_chars += text.char_length()
   self.seq += 1
+  self.last_output_at_ms = Some(@env.now().reinterpret_as_int64())
 }
 
 ///|
-/// Open the spill file and seed it with the output buffered so far.
+/// Open the spill file and seed it with the output buffered so far. A failure
+/// is recorded on the sink and re-raised, so the execution monitor sees it and
+/// stops the tracked process.
 async fn ShellOutputSink::open_spill(
   self : ShellOutputSink,
   path : String,
@@ -156,35 +205,40 @@ async fn ShellOutputSink::open_spill(
   // ReadWrite so the same descriptor serves both the streaming writes and later
   // `read_all` reads (a create/write-only handle cannot be read). CreateOrTruncate
   // gives a fresh file (the path is unique per job id).
-  let file = @fs.open(path, mode=ReadWrite, create_mode=CreateOrTruncate) catch {
-    _ => return
-  }
-  let seed = @utf8.encode(self.head.to_string())
-  file.write_at(seed, position=0) catch {
-    _ => {
-      file.close()
-      return
+  try {
+    let file = @fs.open(path, mode=ReadWrite, create_mode=CreateOrTruncate)
+    self.file_created = true
+    errdefer file.close()
+    let seed = @utf8.encode(self.head.to_string())
+    file.at(0).write(seed)
+    self.file = Some(file)
+    self.file_bytes = seed.length().to_int64()
+  } catch {
+    error => {
+      let message = "failed to create output log: \{error}"
+      self.failure = Some(message)
+      fail(message)
     }
   }
-  self.file = Some(file)
-  self.file_bytes = seed.length().to_int64()
 }
 
 ///|
 /// Flush any incomplete trailing UTF-8 bytes at end of stream (decoded lossily),
 /// so a multi-byte character that never completed is surfaced rather than lost.
 async fn ShellOutputSink::finish(self : ShellOutputSink) -> Unit {
+  self.lock.acquire()
+  defer self.lock.release()
   guard self.pending.length() > 0 else { return }
   // A non-empty pending buffer at end of stream is an incomplete (or invalid)
   // sequence — strict decoding would have rejected it, so mark it binary.
   self.had_invalid = true
   let text = @utf8.decode_lossy(self.pending)
   self.pending = b""
-  self.append_text(text)
+  self.append_locked(text)
 }
 
 ///|
-/// Release the spill file descriptor. Reads after this fall back to the head.
+/// Release the write descriptor. Later reads reopen the retained file.
 fn ShellOutputSink::close(self : ShellOutputSink) -> Unit {
   if self.file is Some(file) {
     file.close()
@@ -197,8 +251,9 @@ fn ShellOutputSink::close(self : ShellOutputSink) -> Unit {
 /// the foreground (never adopted as a background job), so its temp file does not
 /// leak. Full output is no longer readable after this (the head remains).
 async fn ShellOutputSink::discard(self : ShellOutputSink) -> Unit {
-  guard self.file is Some(_) else { return }
+  guard self.file_created else { return }
   self.close()
+  self.file_created = false
   if self.spill_path is Some(path) {
     @fs.remove(path) catch {
       _ => ()
@@ -208,13 +263,45 @@ async fn ShellOutputSink::discard(self : ShellOutputSink) -> Unit {
 
 ///|
 /// Total full-output length in characters (≤ hard_cap).
-fn ShellOutputSink::size(self : ShellOutputSink) -> Int {
+fn ShellOutputSink::size(self : ShellOutputSink) -> Int32 {
   self.total_chars
 }
 
 ///|
+/// Foreground handoff can supply rules after output has already spilled.
+/// Replay the committed prefix once and subscribe under the append mutex so
+/// no chunk can be skipped or counted twice.
+async fn ShellOutputSink::track_display_tail(
+  self : ShellOutputSink,
+  rules : Array[(String, String)],
+  window : Int32,
+) -> DisplayTail {
+  let view = DisplayTail::new(rules, window.max(1))
+  self.lock.acquire()
+  defer self.lock.release()
+  if self.total_chars <= self.head_chars || self.spill_path() is None {
+    view.feed(self.head.to_string())
+  } else if self.spill_path() is Some(path) {
+    let file = @fs.open(path, mode=ReadOnly)
+    defer file.close()
+    let mut offset = 0L
+    let mut carry = b""
+    while offset < self.file_bytes {
+      let length = (self.file_bytes - offset).min(65536L).to_int()
+      let bytes = file.at(offset).read_exactly(length)
+      let (text, rest, _) = split_valid_utf8(carry + bytes)
+      view.feed(text)
+      carry = rest
+      offset += length.to_int64()
+    }
+  }
+  self.display_tails.push(view)
+  view
+}
+
+///|
 /// Output version, bumped whenever retained output grows.
-fn ShellOutputSink::seq(self : ShellOutputSink) -> Int {
+fn ShellOutputSink::seq(self : ShellOutputSink) -> Int32 {
   self.seq
 }
 
@@ -248,7 +335,7 @@ fn ShellOutputSink::over_inline_cap(self : ShellOutputSink) -> Bool {
 ///|
 /// The spill file's path, if output spilled to disk; `None` for memory-only.
 fn ShellOutputSink::spill_path(self : ShellOutputSink) -> String? {
-  if self.file is Some(_) {
+  if self.file_created {
     self.spill_path
   } else {
     None
@@ -258,47 +345,70 @@ fn ShellOutputSink::spill_path(self : ShellOutputSink) -> String? {
 ///|
 /// The full retained output. Reads the spill file when output spilled; otherwise
 /// returns the in-memory head (which is the full output for a small command). On
-/// a read error it degrades to the head rather than raising.
+/// a read error it raises rather than disguising a stale head as full output.
 async fn ShellOutputSink::read_all(self : ShellOutputSink) -> String {
-  match self.file {
-    Some(file) => {
-      let bytes = file.read_exactly_at(self.file_bytes.to_int(), position=0) catch {
-        _ => return self.head.to_string()
-      }
-      @utf8.decode_lossy(bytes)
+  let (path, committed, head) = {
+    self.lock.acquire()
+    defer self.lock.release()
+    let path = if self.file_bytes == 0L && self.failure is Some(_) {
+      None
+    } else {
+      self.spill_path()
     }
-    None => self.head.to_string()
+    (path, self.file_bytes, self.head.to_string())
+  }
+  match path {
+    Some(path) => {
+      // Only appenders advance the committed cursor. A separate reader can
+      // read this immutable prefix without backpressuring the pipe writer.
+      let file = @fs.open(path, mode=ReadOnly)
+      defer file.close()
+      @utf8.decode_lossy(file.at(0).read_exactly(committed.to_int()))
+    }
+    None => head
   }
 }
 
 ///|
 /// The last `n` characters of full output — a window onto the *recent* output of
 /// a (possibly still-running) job, read from the tail of the spill file so a
-/// poller sees progress rather than the unchanging prefix. Degrades to the head
-/// on a read error or a memory-only sink.
-async fn ShellOutputSink::read_tail(self : ShellOutputSink, n : Int) -> String {
+/// poller sees progress rather than the unchanging prefix. Read errors raise.
+async fn ShellOutputSink::read_tail(
+  self : ShellOutputSink,
+  n : Int32,
+) -> String {
   guard n > 0 else { return "" }
-  match self.file {
-    Some(file) => {
-      // Read a byte window sized for `n` UTF-8 chars (≤ 4 bytes each) from the
-      // file tail, decode lossily (a partial lead byte at the window start
-      // becomes a replacement char, dropped when we keep the last `n`), then keep
-      // the last `n` characters.
-      let want = n.to_int64() * 4 + 4
-      let start = (self.file_bytes - want).max(0)
-      let len = (self.file_bytes - start).to_int()
-      let bytes = file.read_exactly_at(len, position=start) catch {
-        _ => return self.head.to_string()
-      }
-      last_chars(@utf8.decode_lossy(bytes), n)
-    }
-    None => last_chars(self.head.to_string(), n)
+  self.lock.acquire()
+  defer self.lock.release()
+  if self.spill_path() is Some(path) {
+    let file = @fs.open(path, mode=ReadOnly)
+    defer file.close()
+    let want = n.to_int64() * 4 + 4
+    let start = (self.file_bytes - want).max(0)
+    let bytes = file.at(start).read_exactly((self.file_bytes - start).to_int())
+    last_chars(@utf8.decode_lossy(bytes), n)
+  } else {
+    last_chars(self.head.to_string(), n)
+  }
+}
+
+///|
+/// Serialize adoption with output writes. No configured path explicitly means
+/// a memory-only embedding; a configured path must be materialized successfully.
+async fn ShellOutputSink::materialize(self : ShellOutputSink) -> Unit {
+  self.lock.acquire()
+  defer self.lock.release()
+  if self.failure is Some(error) {
+    fail(error)
+  }
+  if !self.file_created && self.spill_path is Some(path) {
+    self.open_spill(path)
   }
 }
 
 ///|
 /// The last `n` characters of `text` (or all of it if shorter).
-fn last_chars(text : String, n : Int) -> String {
+fn last_chars(text : String, n : Int32) -> String {
   let len = text.char_length()
   if len <= n {
     text
@@ -312,7 +422,7 @@ fn last_chars(text : String, n : Int) -> String {
 
 ///|
 /// First `n` characters of `text` (assumes `n < text.char_length()`).
-fn prefix_chars(text : String, n : Int) -> String {
+fn prefix_chars(text : String, n : Int32) -> String {
   match text.offset_of_nth_char(n) {
     Some(end) => "\{text[:end]}"
     None => text
@@ -326,19 +436,17 @@ fn prefix_chars(text : String, n : Int) -> String {
 /// rather than held for a completion that can never be valid.
 fn split_valid_utf8(bytes : Bytes) -> (String, Bytes, Bool) {
   let end = bytes.length() - incomplete_suffix_len(bytes)
-  let tail = Buffer()
-  tail.write_bytes(bytes[end:])
   // Strict-decode the complete prefix; on invalid bytes fall back to lossy and
   // report it, so the caller can preserve the "binary output" error. A valid
   // prefix (the common case) decodes once.
   let (text, invalid) = (@utf8.decode(bytes[:end]), false) catch {
     _ => (@utf8.decode_lossy(bytes[:end]), true)
   }
-  (text, tail.to_bytes(), invalid)
+  (text, bytes[end:].to_owned(), invalid)
 }
 
 ///|
-fn incomplete_suffix_len(bytes : Bytes) -> Int {
+fn incomplete_suffix_len(bytes : Bytes) -> Int32 {
   let len = bytes.length()
   let lookback = len.min(3)
   for i in 0..<lookback {
@@ -365,17 +473,17 @@ fn incomplete_suffix_len(bytes : Bytes) -> Int {
 }
 
 ///|
-fn utf8_sequence_len(b : Int) -> Int {
+fn utf8_sequence_len(b : Int32) -> Int32 {
   match b {
-    0xF0..=0xF4 => 4
-    0xE0..=0xEF => 3
-    0xC2..=0xDF => 2
+    0xF0..<=0xF4 => 4
+    0xE0..<=0xEF => 3
+    0xC2..<=0xDF => 2
     _ => 0
   }
 }
 
 ///|
-fn continuation_range(lead : Int, j : Int) -> (Int, Int) {
+fn continuation_range(lead : Int32, j : Int32) -> (Int32, Int32) {
   match (j, lead) {
     (1, 0xE0) => (0xA0, 0xBF)
     (1, 0xED) => (0x80, 0x9F)
@@ -399,7 +507,9 @@ async test "small output stays in memory, no file" {
 
 ///|
 async test "output over the inline cap spills; read_all returns everything, head previews" {
-  let path = "/tmp/openseek-sink-spill-1.out"
+  let dir = @fs.tmpdir(prefix="openseek-sink-spill-")
+  defer @fs.remove(dir, recursive=true)
+  let path = "\{dir}/spill.out"
   let sink = ShellOutputSink::ShellOutputSink(
     inline_cap=4,
     hard_cap=1000,
@@ -417,7 +527,9 @@ async test "output over the inline cap spills; read_all returns everything, head
 
 ///|
 async test "the spill file is seeded with output buffered before the spill" {
-  let path = "/tmp/openseek-sink-spill-2.out"
+  let dir = @fs.tmpdir(prefix="openseek-sink-seed-")
+  defer @fs.remove(dir, recursive=true)
+  let path = "\{dir}/spill.out"
   let sink = ShellOutputSink::ShellOutputSink(
     inline_cap=4,
     hard_cap=1000,
@@ -429,6 +541,37 @@ async test "the spill file is seeded with output buffered before the spill" {
   assert_eq(sink.read_all(), "abcdef") // seed + new chunk, in order
   assert_eq(sink.head(), "abcd")
   sink.close()
+}
+
+///|
+async test "spill write failures retain the underlying file error" {
+  let dir = @fs.tmpdir(prefix="openseek-sink-write-error-")
+  defer @fs.remove(dir, recursive=true)
+  let path = "\{dir}/spill.out"
+  let sink = ShellOutputSink::ShellOutputSink(inline_cap=1, spill_path=path)
+  defer sink.close()
+  sink.append_text("ab")
+  guard sink.file is Some(file) else { fail("expected an open spill file") }
+  file.close()
+  sink.file = Some(@fs.open(path, mode=ReadOnly))
+  let failure = try {
+    sink.append_text("c")
+    None
+  } catch {
+    Failure(message) => Some(message)
+    error => raise error
+  }
+  guard failure is Some(message) else { fail("expected a write failure") }
+  guard sink.failure is Some(recorded) else {
+    fail("expected the sink to retain the write failure")
+  }
+  assert_true(
+    recorded.has_prefix(
+      "failed to write output log: impl @io.BinaryWriter for @fs.FileView: ",
+    ),
+  )
+  assert_true(message.contains(recorded))
+  assert_eq(sink.size(), 2)
 }
 
 ///|

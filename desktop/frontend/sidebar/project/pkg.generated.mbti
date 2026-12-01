@@ -6,44 +6,81 @@ import {
   "moonbit-community/rabbita/cmd",
   "moonbit-community/rabbita/html",
   "moonbitlang/core/debug",
+  "openseek_desktop/frontend/action_menu",
+  "openseek_desktop/frontend/i18n",
   "openseek_desktop/frontend/sidebar/conversation",
 }
 
 // Values
-pub fn component(@rabbita.Val[Input], Actions) -> @rabbita.Val[Array[(String, @html.Html)]]
+pub fn component(@rabbita.Val[Input], Actions, @rabbita.Val[@i18n.Locale], @rabbita.Val[@conversation.Search], focus? : Focus) -> @rabbita.Val[(String, @html.Html)]
+
+pub fn disclosure_branch(String, String, @html.Html, Array[@html.Html], Map[String, @html.Html], collapsed~ : Bool, active? : Bool) -> @html.Html
+
+pub fn disclosure_label(String, String, String, collapsed~ : Bool, @cmd.Cmd, channel? : String) -> @html.Html
+
+pub fn new_conversation_button(String, @cmd.Cmd, disabled? : Bool) -> @html.Html
 
 // Errors
 
 // Types and methods
 pub(all) struct Actions {
   new_conversation : (Id) -> @cmd.Cmd
+  import_conversation : (Id) -> @cmd.Cmd
   open_settings : (Id) -> @cmd.Cmd
   detach : (Id) -> @cmd.Cmd
+  host_details : (Id) -> @cmd.Cmd
   conversation : @conversation.Actions
 }
 
+pub(all) struct Focus {
+  scope : String
+  folded : @rabbita.Val[Bool]
+  toggle : @cmd.Cmd
+}
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Host {
+  name : String
+  online : Bool
+  details : Bool
+}
+pub fn Host::equal(Self, Self) -> Bool
+pub fn Host::not_equal(Self, Self) -> Bool
+pub fn Host::to_repr(Self) -> @debug.Repr
+
+#derive(Eq, Hash, @debug.Debug)
 pub(all) struct Id {
   source : String
   channel : String
   root : String
-} derive(Eq, Hash, @debug.Debug)
+}
 pub fn Id::Id(source~ : String, channel~ : String, root~ : String) -> Self
 pub fn Id::channel(Self) -> String
+pub fn Id::equal(Self, Self) -> Bool
+pub fn Id::hash(Self) -> Int32
+pub fn Id::hash_combine(Self, Hasher) -> Unit
 pub fn Id::key(Self) -> String
+pub fn Id::not_equal(Self, Self) -> Bool
 pub fn Id::root(Self) -> String
 pub fn Id::source(Self) -> String
+pub fn Id::to_repr(Self) -> @debug.Repr
 
+#derive(Eq, @debug.Debug)
 pub(all) struct Input {
   id : Id
   title : String
   label : String
+  host : Host?
   activation : String?
   can_start : Bool
   managed : Bool
   conversations : Array[@conversation.Input]
-  empty_label : String?
-} derive(Eq, @debug.Debug)
+}
+pub fn Input::equal(Self, Self) -> Bool
 pub fn Input::id(Self) -> Id
+pub fn Input::menu_entries(Self, Actions, locale? : @i18n.Locale) -> Array[@action_menu.Entry]
+pub fn Input::not_equal(Self, Self) -> Bool
+pub fn Input::to_repr(Self) -> @debug.Repr
 
 // Type aliases
 

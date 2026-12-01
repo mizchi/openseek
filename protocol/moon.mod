@@ -1,17 +1,13 @@
-name = "bobzhang/openseek_protocol"
+name = "moonbitlang/openseek_protocol"
 
-version = "0.1.1"
-
-import {
-  "moonbitlang/async@0.21.2",
-}
+version = "0.4.4"
 
 readme = "README.mbt.md"
 
-repository = "https://github.com/bobzhang/openseek"
+repository = "https://github.com/moonbitlang/openseek"
 
 license = "Apache-2.0"
 
-description = "Typed engine event stream: the openseek run/serve stdout wire contract."
+description = "Typed engine event stream: the openseek serve stdout wire contract, rendered as text by openseek run."
 
-warnings = "+implicit_impl_as_method"
+warnings = "+implicit_impl_as_method+test_unqualified_package"

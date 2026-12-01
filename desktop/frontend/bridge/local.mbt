@@ -1,6 +1,9 @@
-// The desktop window's injected Proton connection. The request API and event
-// actors appear independently, so installation waits for the complete surface
-// before registering listeners or attaching to the host notification actor.
+// The desktop window's injected Proton connection. Proton installs the whole
+// `__MoonBit__` runtime — the request API, the extension events, and the
+// application events — synchronously when the page's V8 context is created,
+// before any page script runs. Installation therefore checks the surface
+// exactly once: a page that lacks it was never granted the bridge, and no
+// amount of waiting would change that.
 
 ///|
 priv struct LocalBridgeSub {
@@ -20,10 +23,9 @@ fn LocalBridgeSub::LocalBridgeSub(
 const LocalBridgeKey = "host-bridge:local"
 
 ///|
-/// Wait for Proton to inject the bridge, wire this connection's events, and
-/// attach to the host. The 25ms retries add up to roughly three seconds.
-/// Unloading makes every already queued retry harmless.
-fn LocalBridgeSub::install(self : LocalBridgeSub, attempt : Int) -> @cmd.Cmd {
+/// Wire this connection's events and attach to the host, or report the
+/// bridge unavailable right away when the page has no complete runtime.
+fn LocalBridgeSub::install(self : LocalBridgeSub) -> @cmd.Cmd {
   @cmd.custom_cmd(scheduler => {
     guard self.active else { return }
     guard @interop.openseek_api() is Some(request_api) &&
@@ -34,18 +36,14 @@ fn LocalBridgeSub::install(self : LocalBridgeSub, attempt : Int) -> @cmd.Cmd {
       @interop.js_prop(request_api, "agent.start") is Some(_) &&
       @interop.js_prop(extension_events, "on") is Some(_) &&
       @interop.js_prop(application_events, "on") is Some(_) else {
-      if attempt > 120 {
-        scheduler.add(
-          (self.dispatch)(
-            Unavailable(
-              channel=@interop.ChannelId::Local,
-              message="Bridge unavailable",
-            ),
+      scheduler.add(
+        (self.dispatch)(
+          Unavailable(
+            channel=@interop.ChannelId::Local,
+            message="Bridge unavailable",
           ),
-        )
-      } else {
-        scheduler.add(@cmd.delay(self.install(attempt + 1), 25))
-      }
+        ),
+      )
       return
     }
     self.wire(scheduler, extension_events, application_events)
@@ -61,7 +59,7 @@ fn LocalBridgeSub::open_host_connection(
   scheduler : &@cmd.Scheduler,
   api : @js.Value,
 ) -> Unit {
-  @js.async_run(() => {
+  @js.Promise::from_async(() => {
     let _ : @js.Value = @interop.js_method_promise(
       api,
       "host.connect",
@@ -81,6 +79,7 @@ fn LocalBridgeSub::open_host_connection(
       }
     }
   })
+  |> ignore
 }
 
 ///|
@@ -118,6 +117,10 @@ fn LocalBridgeSub::wire(
   extension_events : @js.Value,
   application_events : @js.Value,
 ) -> Unit {
+  self.subscribe(extension_events, "openseek.ssh.event", event => {
+    guard event_payload(event) is Some(payload) else { return }
+    scheduler.add((self.dispatch)(Ssh(Json(payload))))
+  })
   // Proton needs one listener per notification kind, so the listeners derive
   // directly from the shared catalog.
   for kind_ in @protocol.NotificationKind::all() {
@@ -136,10 +139,17 @@ fn LocalBridgeSub::wire(
     }
     self.subscribe(extension_events, "openseek." + method_, handler)
   }
+  self.subscribe(extension_events, "openseek.app.system_appearance_changed", _ => {
+    scheduler.add((self.dispatch)(SystemAppearanceChanged))
+  })
   // Native browser-view events are intentionally window-local rather than
-  // shared protocol notifications. The parent frontend owns their UI decode.
+  // shared protocol notifications. Decode the shared payload before dispatch;
+  // unknown kinds and malformed events never enter the application's model.
   self.subscribe(extension_events, "openseek.browser.event", event => {
-    guard event_payload(event) is Some(payload) else { return }
+    guard event_payload(event) is Some(fields) else { return }
+    let payload : @protocol.BrowserEventPayload = @json.from_json(Json(fields)) catch {
+      _ => return
+    }
     scheduler.add((self.dispatch)(BrowserEvent(payload~)))
   })
   // Application events use `__MoonBit__.app.on`; keep their command id typed
@@ -151,7 +161,7 @@ fn LocalBridgeSub::wire(
     }
     scheduler.add((self.dispatch)(MenuCommand(command_id~)))
   })
-  // The notification extension stamps the owning run id in `payload`.
+  // The payload is a local run ID or an account-scoped Cloud conversation key.
   self.subscribe(extension_events, "notification.click", event => {
     guard event_payload(event) is Some(payload) &&
       payload.get("payload") is Some(String(run_id)) &&
@@ -171,10 +181,10 @@ fn LocalBridgeSub::update_dispatch(
 }
 
 ///|
-/// Retire every Proton listener and make queued injection retries inert.
+/// Retire every Proton listener and make a still-pending attach harmless.
 fn LocalBridgeSub::unload(self : LocalBridgeSub) -> Unit {
   self.active = false
   for unsubscribe in self.unsubscribers {
-    let _ : @js.Value = unsubscribe.apply(([] : Array[@js.Value]))
+    let _ : @js.Value = unsubscribe.apply(([] : FixedArray[@js.Value]))
   }
 }

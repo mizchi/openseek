@@ -18,16 +18,15 @@ const MinReviewSectionHeight = 96
 let git_graph_resize_installed : Ref[Bool] = Ref(false)
 
 ///|
-let git_graph_resizing : Ref[Bool] = Ref(false)
+let git_graph_resizing : Ref[@dom.Element?] = Ref(None)
 
 ///|
-fn set_git_graph_split(height : Int) -> Unit {
-  guard document_element() is Some(root) else { return }
-  let style : @js.Value = @js.Value::cast_from(root).get_with_string("style")
-  let _ : @js.Value = style.apply_with_string("setProperty", [
-    @js.Value::cast_from("--review-changes-height"),
-    @js.Value::cast_from("\{height}px"),
-  ])
+fn set_git_graph_split(height : Int32) -> Unit {
+  guard @dom.document().get_document_element() is Some(root) &&
+    root.to_html_element() is Some(html) else {
+    return
+  }
+  html.get_style().set_property("--review-changes-height", "\{height}px")
 }
 
 ///|
@@ -45,15 +44,14 @@ fn request_git_graph_resize_mount() -> @cmd.Cmd {
         guard event.to_mouse_event() is Some(mouse) &&
           mouse.get_button() == 0 &&
           event.target().to_element() is Some(element) &&
-          element.closest("#\{GitGraphResizeHandleId}") is Some(_) else {
+          element.closest("#\{GitGraphResizeHandleId}") is Some(handle) else {
           return
         }
         event.prevent_default()
-        git_graph_resizing.val = true
-        set_root_class("is-resizing-review")
+        begin_drag(git_graph_resizing, handle, "row")
       })
       @interop.add_capture_listener(document, "mousemove", event => {
-        guard git_graph_resizing.val &&
+        guard git_graph_resizing.val is Some(_) &&
           event.to_mouse_event() is Some(mouse) &&
           @dom.document().get_element_by_id(GitGraphLayoutId).to_option()
           is Some(layout) else {
@@ -61,7 +59,7 @@ fn request_git_graph_resize_mount() -> @cmd.Cmd {
         }
         let rect = layout.get_bounding_client_rect()
         let height = drag_size(
-          mouse.get_client_y().to_double() - rect.get_top(),
+          mouse.get_client_y() - rect.get_top(),
           floor=MinReviewSectionHeight.to_double(),
           max=rect.get_height() - MinReviewSectionHeight.to_double(),
         )
@@ -77,7 +75,7 @@ fn request_git_graph_resize_mount() -> @cmd.Cmd {
 }
 
 ///|
-fn adjust_git_graph_split(delta : Int) -> Unit {
+fn adjust_git_graph_split(delta : Int32) -> Unit {
   guard @dom.document().get_element_by_id(GitGraphLayoutId).to_option()
     is Some(layout) &&
     @dom.document().get_element_by_id(GitGraphChangesSectionId).to_option()

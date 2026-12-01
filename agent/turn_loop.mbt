@@ -25,6 +25,10 @@ priv struct AgentLoop {
   /// handler uses it to persist a terminal failure/interruption even when the
   /// local loop state is behind the last durable session.
   mut last_session : @agent_session.Session
+  /// The latest provider response's usage, until `append` records it on the
+  /// first non-replay `Assistant` item — so every `usage` event lands in the
+  /// log exactly once, whichever path records the response.
+  mut unrecorded_usage : @deepseek.Usage?
 }
 
 ///|
@@ -60,6 +64,7 @@ fn AgentLoop::AgentLoop(
         definition.is_control(),
     ),
     last_session: session,
+    unrecorded_usage: None,
   }
 }
 
@@ -126,8 +131,8 @@ let ceiling_skip_note : String = "skipped: the turn is yielding at the context c
 ///     │   ├─ salvaged ── (done │ continue │ yield)
 ///     │   └─ close the batch with skip notes ── yield
 ///     └─ tool batch ── handle_tool_calls ── (continue │ done │ budget yield)
-///   nobreak ── Terminal(Failed("max steps exhausted"))
-///   catch   ── Terminal(Interrupted │ Failed) ── re-raise
+///   nobreak ── Terminal(MaxStepsExhausted)
+///   errdefer ── Terminal(Interrupted │ Failed) ── propagate exit
 ///
 /// "seal │ continue": finishing consults the checkpoint policy — a turn that
 /// completes at the ceiling checkpoints first, and a steer landing during that
@@ -135,10 +140,12 @@ let ceiling_skip_note : String = "skipped: the turn is yielding at the context c
 async fn AgentLoop::run(
   self : Self,
   session : @agent_session.Session,
-  max_steps : Int,
+  max_steps : Int32,
 ) -> @agent_session.Session {
   self.last_session = session
-  try {
+  let mut failure : Error? = None
+  errdefer self.seal_unwinding_turn(failure)
+  let outcome = try {
     for step in 0..<max_steps; session = session {
       let session = self.prepare_step(session)
       let response = self.chat(step)
@@ -280,37 +287,45 @@ async fn AgentLoop::run(
     } nobreak {
       // A goal met in the last step's batch still needs its durable clear.
       let session = self.flush_goal_tombstone(session)
-      let session = self.append(
-        session,
-        Terminal(Failed("max steps exhausted")),
-      )
+      let session = self.append(session, Terminal(MaxStepsExhausted))
       @emit.emit(MaxStepsExhausted)
       session
     }
   } catch {
-    error => self.seal_unwinding_turn(error)
+    error => Err(error)
+  } noraise {
+    session => Ok(session)
+  }
+  match outcome {
+    Ok(session) => session
+    Err(error) => {
+      failure = Some(error)
+      raise error
+    }
   }
 }
 
 ///|
-/// Record the terminal a dying turn implies, then let the error keep
-/// propagating — this never returns normally. Every append here is best
-/// effort: the store may already be gone, and the caller's error outranks
-/// anything that fails on the way out.
-async fn[T] AgentLoop::seal_unwinding_turn(self : Self, error : Error) -> T {
-  let terminal : @agent_session.SessionItem = if @async.is_being_cancelled() ||
-    @async.is_cancellation_error(error) {
-    Terminal(Interrupted("cancelled"))
-  } else {
-    Terminal(Failed("agent failed: \{error}"))
+/// Persist the terminal on either error or cancellation. A cancellation signal
+/// bypasses catch, so this runs from the enclosing errdefer and cannot itself
+/// be cancelled.
+/// Every append is best effort: cleanup must not replace the original exit.
+async fn AgentLoop::seal_unwinding_turn(
+  self : Self,
+  failure : Error?,
+) -> Unit nocancel {
+  let terminal : @agent_session.SessionItem = match failure {
+    Some(error) => Terminal(Failed("agent failed: \{error}"))
+    None => Terminal(Interrupted("cancelled"))
   }
-  // Best-effort: a goal met in the dying batch keeps its durable clear
-  // when the store still accepts appends.
-  let session = self.flush_goal_tombstone(self.last_session) catch {
-    _ => self.last_session
-  }
-  ignore(self.append(session, terminal) catch { _ => session })
-  raise error
+  @async.protect_from_cancel(() => {
+    // Best-effort: a goal met in the dying batch keeps its durable clear
+    // when the store still accepts appends.
+    let session = self.flush_goal_tombstone(self.last_session) catch {
+      _ => self.last_session
+    }
+    ignore(self.append(session, terminal) catch { _ => session })
+  })
 }
 
 ///|
@@ -319,6 +334,13 @@ async fn AgentLoop::append(
   session : @agent_session.Session,
   item : @agent_session.SessionItem,
 ) -> @agent_session.Session {
+  let item : @agent_session.SessionItem = match (item, self.unrecorded_usage) {
+    (Assistant(message), Some(usage)) if !message.is_replay() => {
+      self.unrecorded_usage = None
+      Assistant(message.with_usage(usage))
+    }
+    _ => item
+  }
   let next = (self.append_item)(session, item)
   self.last_session = next
   next
@@ -334,7 +356,7 @@ async fn AgentLoop::append_runtime_notice(
   content : String,
 ) -> @agent_session.Session {
   let next = self.append(session, Runtime(RuntimeNotice(content)))
-  self.messages.push(ChatMessage(User, content~))
+  self.messages.push(ChatMessage(User, content=[Text(content)]))
   next
 }
 
@@ -357,7 +379,7 @@ async fn AgentLoop::record_assistant(
   self.messages.push(
     ChatMessage(
       Assistant,
-      content=response.content,
+      content=[Text(response.content)],
       tool_calls?,
       reasoning_content?,
     ),
@@ -368,13 +390,21 @@ async fn AgentLoop::record_assistant(
 ///|
 fn AgentLoop::push_finished_message(self : Self, answer : String) -> Unit {
   if !answer.is_blank() {
-    self.messages.push(ChatMessage(Assistant, content=answer))
+    self.messages.push(ChatMessage(Assistant, content=[Text(answer)]))
   }
 }
 
 ///|
+priv struct SteerMessage {
+  kind : String
+  content : @agent_session.Content
+  submission_id : String?
+  item : @agent_session.SessionItem
+}
+
+///|
 /// Fold steering input into the conversation: each becomes a durable session
-/// item and a model-visible chat message. Prompt/command steering persists as a
+/// item and a model-visible chat message. Prompt steering persists as a
 /// user message; a background notice persists as a `RuntimeNotice` (so on resume
 /// it renders as a system notice, not user input). All emit `steer_applied`; the
 /// `kind` field distinguishes them.
@@ -384,13 +414,23 @@ async fn AgentLoop::apply_steer_inputs(
   inputs : ArrayView[@agent_runtime.SteerInput],
 ) -> @agent_session.Session {
   for input in inputs; current = session {
-    let (kind, text, item) : (String, String, @agent_session.SessionItem) = match
-      input {
-      Prompt(text) => ("prompt", text, User(UserMessage(text)))
-      Command(text) => ("command", text, User(UserMessage(text)))
-      Notice(text) => ("notice", text, Runtime(RuntimeNotice(text)))
+    let steer : SteerMessage = match input {
+      Prompt(content, submission_id~) =>
+        {
+          kind: "prompt",
+          content,
+          submission_id,
+          item: User(UserMessage(content, submission_id?)),
+        }
+      Notice(text) =>
+        {
+          kind: "notice",
+          content: Content([Text(text)]),
+          submission_id: None,
+          item: Runtime(RuntimeNotice(text)),
+        }
     }
-    let next = self.append(current, item)
+    let next = self.append(current, steer.item)
     // A goal-baseline notice is transport for the durable pairing record:
     // it must land in the session (adjacent to its marker) but carries
     // nothing for the model — a commit sha as user input is pure noise —
@@ -400,8 +440,16 @@ async fn AgentLoop::apply_steer_inputs(
       @agent_session.parse_goal_baseline(text) is Some(_) {
       continue next
     }
-    self.messages.push(ChatMessage(User, content=text))
-    @emit.emit(SteerApplied(kind~, content=text))
+    self.messages.push(
+      ChatMessage(User, content=@agent_session.to_deepseek_parts(steer.content)),
+    )
+    @emit.emit(
+      SteerApplied(
+        kind=steer.kind,
+        content=steer.content,
+        submission_id=steer.submission_id,
+      ),
+    )
     if input is Notice(text) {
       self.goal_cadence.observe_notice(text)
     }
@@ -422,6 +470,16 @@ async fn AgentLoop::prepare_step(
   // Steering first: user-visible mid-turn input should be applied before plan
   // reminders or the next model request.
   let session = self.apply_steer_inputs(session, self.runtime.pending_steers())
+  // A broken outside source is reported here and only here: this turn is
+  // making another request regardless, so the notice cannot keep it running.
+  let session = match self.runtime.take_external_input_failure() {
+    Some(reason) =>
+      self.append_runtime_notice(
+        session,
+        "Messages from other agents can no longer be read (\{reason}). Carry on with the task as it stands.",
+      )
+    None => session
+  }
   // A goal met without a finish attempt still gets its owed review before
   // the next model request (the finish seams handle the met-then-finish
   // shapes; this covers met-then-keep-working). AFTER the steers: a queued
@@ -448,7 +506,7 @@ async fn AgentLoop::prepare_step(
 }
 
 ///|
-async fn AgentLoop::chat(self : Self, step : Int) -> @deepseek.ChatResponse {
+async fn AgentLoop::chat(self : Self, step : Int32) -> @deepseek.ChatResponse {
   @emit.emit(AgentStep(step=step + 1))
   let response = self.client.chat(
     self.messages,
@@ -472,6 +530,7 @@ async fn AgentLoop::chat(self : Self, step : Int) -> @deepseek.ChatResponse {
       },
     ),
   )
+  self.unrecorded_usage = Some(response.usage)
   response.log_and_reasoning_content()
 }
 
@@ -616,10 +675,10 @@ async fn AgentLoop::handle_tool_calls(
 async fn AgentLoop::prefetch_concurrent_results(
   self : Self,
   response : @deepseek.ChatResponse,
-) -> Map[Int, @agent_tool.ToolAction] {
-  let results : Map[Int, @agent_tool.ToolAction] = Map([])
-  let groups : Array[Array[(Int, @agent_tool.AgentToolCall)]] = []
-  let current : Array[(Int, @agent_tool.AgentToolCall)] = []
+) -> Map[Int32, @agent_tool.ToolAction] {
+  let results : Map[Int32, @agent_tool.ToolAction] = Map([])
+  let groups : Array[Array[(Int32, @agent_tool.AgentToolCall)]] = []
+  let current : Array[(Int32, @agent_tool.AgentToolCall)] = []
   fn flush() -> Unit {
     if current.length() >= 2 {
       groups.push(current.copy())
@@ -644,8 +703,6 @@ async fn AgentLoop::prefetch_concurrent_results(
       continue
     }
     let call = @agent_tool.AgentToolCall(native) catch {
-      error if @async.is_being_cancelled() ||
-        @async.is_cancellation_error(error) => raise error
       _ => {
         flush()
         continue
@@ -662,8 +719,7 @@ async fn AgentLoop::prefetch_concurrent_results(
     let worst_prior = last_index.to_int64() * max_tool_result_chars.to_int64()
     guard self.next_call_fits(response.usage, worst_prior) else { continue }
     @async.with_task_group() <| scope => {
-      for entry in group {
-        let (index, call) = entry
+      for (index, call) in group {
         scope.spawn_bg(() => {
           results.set(index, @agent_tool.execute_tool_call(call, self.tools))
         })
@@ -678,7 +734,7 @@ async fn AgentLoop::execute_tool_call(
   self : Self,
   session : @agent_session.Session,
   response : @deepseek.ChatResponse,
-  call_index : Int,
+  call_index : Int32,
   native_call : @deepseek.ToolCall,
   tool_call : @agent_tool.AgentToolCall,
   spent_result_chars~ : Int64,
@@ -693,6 +749,48 @@ async fn AgentLoop::execute_tool_call(
   if tool_call.name == "goal" && self.goal_cadence.tool_registered {
     return self.handle_goal_tool_call(session, native_call, tool_call)
   }
+  // Nested-call metadata must survive a cancellation anywhere between the
+  // execution and the durable append of its result: a completed mutation with
+  // no recorded trace is the one outcome the transcript may never show. On an
+  // error exit the recovery below runs first and persists whatever the slot
+  // holds; the slot is then cleared on every exit, which on success happens
+  // only after the result (which carries the trace itself) has been recorded.
+  defer {
+    ignore(self.tools.take_program_trace())
+    ignore(self.tools.take_program_output())
+  }
+  errdefer (if self.tools.take_program_trace() is Some(data) {
+    @async.protect_from_cancel(() => {
+      let mut content = "programmatic tool call interrupted or failed"
+      let images = match self.tools.take_program_output() {
+        Some(output) => {
+          content += output.content
+          output.images
+        }
+        None => []
+      }
+      // Same rule as the `Respond` path: a route without image input never
+      // records images, or replaying the session would fail on that route.
+      let images = if images.is_empty() || self.client.supports_image_input() {
+        images
+      } else {
+        content += "\nerror: this model route does not support image tool results"
+        []
+      }
+      self.record_tool_result(
+        session,
+        tool_call_id=native_call.id,
+        tool_name=tool_call.name,
+        content~,
+        images~,
+        is_error=true,
+        data~,
+      )
+      |> ignore
+    }) catch {
+      _ => ()
+    }
+  })
   let result = match prefetched {
     // Already executed concurrently with its batch siblings; recording and
     // accounting proceed exactly as for a fresh execution.
@@ -706,11 +804,9 @@ async fn AgentLoop::execute_tool_call(
       } else if last_step || self.at_soft_context_ceiling(response.usage) {
         ("error: cannot wait without budget for another model step", true)
       } else {
-        try self.wait_for_jobs(ids) catch {
-          error if @async.is_being_cancelled() ||
-            @async.is_cancellation_error(error) => {
-            // Preserve cancellation even if the session store is unavailable.
-            @async.protect_from_cancel(() => {
+        errdefer (if @async.is_being_cancelled() {
+          @async.protect_from_cancel(() => {
+            ignore(
               self.record_tool_result(
                 session,
                 tool_call_id=native_call.id,
@@ -719,11 +815,11 @@ async fn AgentLoop::execute_tool_call(
                 is_error=true,
               ) catch {
                 _ => session
-              }
-            })
-            |> ignore
-            raise error
-          }
+              },
+            )
+          })
+        })
+        try self.wait_for_jobs(ids) catch {
           error => ("error: \{error}", true)
         } noraise {
           content => (content, false)
@@ -814,7 +910,7 @@ async fn AgentLoop::execute_tool_call(
           ToolResult(
             tool_call_id=native_call.id,
             tool_name=tool_call.name,
-            content="aborted: \{reason}",
+            content=[Text("aborted: \{reason}")],
             is_error=true,
           ),
         ),
@@ -827,24 +923,38 @@ async fn AgentLoop::execute_tool_call(
       return FinishAgentLoop(session)
     }
     Respond(output) => {
-      // Clamp once, here, so the durable item, the in-flight model message
-      // (via record_tool_result), and the live JSONL/TUI event all carry
-      // the SAME bounded content — a log that disagrees with what the
-      // model saw defeats the cap for live consumers.
-      let content = clamp_tool_result_content(output.content)
+      // Bound text once for the durable item and model message. The live
+      // JSONL/TUI event carries its text projection; durable events carry
+      // the complete ordered multimodal content.
+      let (content, images, is_error) = if !output.images.is_empty() &&
+        !self.client.supports_image_input() {
+        (
+          "error: this model route does not support image tool results",
+          [],
+          true,
+        )
+      } else {
+        (
+          clamp_tool_result_content(output.content),
+          output.images,
+          output.is_error,
+        )
+      }
       let session = self.record_tool_result(
         session,
         tool_call_id=native_call.id,
         tool_name=tool_call.name,
         content~,
-        is_error=output.is_error,
+        images~,
+        is_error~,
         brief?=output.brief,
+        data?=output.data,
       )
       self.plan_cadence.record_plan_success(tool_call, output)
       log_tool_result(
         native_call,
         tool_call,
-        is_error=output.is_error,
+        is_error~,
         content~,
         brief=output.brief,
       )
@@ -930,8 +1040,8 @@ async fn AgentLoop::salvage_control_calls_at_ceiling(
   self : Self,
   session : @agent_session.Session,
   response : @deepseek.ChatResponse,
-  from? : Int = 0,
-  spent_result_chars? : Int64 = 0,
+  from~ : Int32 = 0,
+  spent_result_chars~ : Int64 = 0,
   last_step~ : Bool,
 ) -> AgentStepOutcome? {
   // The registry must declare a call's tool a CONTROL tool: that is how
@@ -1016,7 +1126,7 @@ async fn AgentLoop::salvage_control_calls_at_ceiling(
 /// incomplete. The clamp therefore only ever fires on custom tool
 /// registrations, which is what gives the soft-tier batch budget a real
 /// per-call bound.
-let max_tool_result_chars : Int = 60_000
+let max_tool_result_chars : Int32 = 60_000
 
 ///|
 let tool_result_truncation_marker : String = "\n[truncated: result exceeded the 60000-char cap]"
@@ -1026,7 +1136,7 @@ let tool_result_truncation_marker : String = "\n[truncated: result exceeded the 
 /// last event is not one — the batch budget's accounting unit.
 fn recorded_result_chars(session : @agent_session.Session) -> Int64 {
   if session.events().peek() is Some(event) && event.item() is Tool(result) {
-    result.content().length().to_int64()
+    result.content().text().length().to_int64()
   } else {
     0
   }
@@ -1043,7 +1153,7 @@ fn clamp_tool_result_content(content : String) -> String {
   // the per-call figure soft_batch_fits budgets with.
   let marker = tool_result_truncation_marker
   let body_budget = max_tool_result_chars - marker.length()
-  "\{content.clamped_view(end=body_budget)}\{marker}"
+  "\{content[:body_budget]}\{marker}"
 }
 
 ///|
@@ -1068,15 +1178,34 @@ async fn AgentLoop::record_tool_result(
   tool_call_id~ : String,
   tool_name~ : String,
   content~ : String,
-  is_error? : Bool = false,
+  images~ : Array[@protocol.Image] = [],
+  is_error~ : Bool = false,
   brief? : String,
+  data? : Json,
 ) -> @agent_session.Session {
-  let content = clamp_tool_result_content(content)
+  let parts : Array[@protocol.ContentPart] = [
+    Text(clamp_tool_result_content(content)),
+    ..images.map(image => @protocol.ContentPart::Image(image)),
+  ]
   let session = self.append(
     session,
-    Tool(ToolResult(tool_call_id~, tool_name~, content~, is_error~, brief?)),
+    Tool(
+      ToolResult(
+        tool_call_id~,
+        tool_name~,
+        content=parts,
+        is_error~,
+        brief?,
+        data?,
+      ),
+    ),
   )
-  self.messages.push(ChatMessage(Tool(tool_call_id), content~))
+  self.messages.push(
+    ChatMessage(
+      Tool(tool_call_id),
+      content=@agent_session.to_deepseek_parts(Content(parts)),
+    ),
+  )
   session
 }
 
@@ -1095,8 +1224,8 @@ async fn AgentLoop::record_tool_result(
 /// synthetic (its reasoning lives on the batch's covered assistant
 /// message; re-attaching it would duplicate what Kimi preserves there).
 /// Run the owed goal-met review, if any, and append its notice. A no-op
-/// without a pending review or a callback. Failure folding: external
-/// cancellation re-raises; any other reviewer failure becomes an
+/// without a pending review or a callback. Failure folding: cancellation
+/// bypasses the catch and unwinds; any reviewer failure becomes an
 /// `[review] unavailable` notice — the gate is advisory and must never
 /// break the turn.
 async fn AgentLoop::run_pending_review(
@@ -1114,8 +1243,6 @@ async fn AgentLoop::run_pending_review(
   // (Pre-launch economy is separate: a replacement observed before this
   // point already cleared the pending slot and no audit was spawned.)
   let notice = callback(goal, baseline) catch {
-    error if @async.is_being_cancelled() || @async.is_cancellation_error(error) =>
-      raise error
     error =>
       Some(
         "[review] unavailable: \{@agent_tool.brief_line("\{error}", limit=200)}",
@@ -1196,7 +1323,7 @@ async fn AgentLoop::continue_into_goal_check(
       ),
     )
     self.messages.push(
-      ChatMessage(Assistant, content=kept_answer, reasoning_content?),
+      ChatMessage(Assistant, content=[Text(kept_answer)], reasoning_content?),
     )
     session
   } else {
@@ -1273,9 +1400,9 @@ async fn AgentLoop::finish_turn(
   session : @agent_session.Session,
   answer : String,
   usage~ : @deepseek.Usage,
-  spent_result_chars? : Int64 = 0,
+  spent_result_chars~ : Int64 = 0,
   reasoning_content? : String,
-  answer_already_durable? : Bool = false,
+  answer_already_durable~ : Bool = false,
 ) -> FinishOutcome {
   // A met claim reaching a seal that skipped the review continuation (the
   // last bounded step) still gets its audit: the model cannot react this

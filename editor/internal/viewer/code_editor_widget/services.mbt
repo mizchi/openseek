@@ -8,11 +8,13 @@
 /// projects these services into a `@hover.HoverParticipantServices` when it
 /// builds a hover computer.
 struct CodeEditorServices {
+  localization : @localization.Localization
   languages : @languages.LanguageHandle
   marker_decorations : @markers.MarkerDecorationsHandle
   agent_feedback : @agent_feedback_api.AgentFeedbackHandle
   location_opener : @navigation_api.LocationOpenerHandle?
   text_model_resolver : @navigation_api.TextModelResolverHandle?
+  resource_path_label : (@base_common.Uri) -> String?
   quick_diff : @quick_diff_api.QuickDiffHandle
   log_service : @log.LogHandle
   /// Concrete defaults owned by this exact bundle. Caller-supplied handles
@@ -30,11 +32,13 @@ struct CodeEditorServices {
 /// `services` argument creates the same shape internally and transfers only
 /// that internal bundle's lifetime to the CodeEditorWidget.
 pub fn CodeEditorServices::CodeEditorServices(
+  localization~ : @localization.Localization = Localization(),
   languages? : @languages.LanguageHandle,
   markers? : @markers.MarkerDecorationsSource,
   agent_feedback? : @agent_feedback_api.AgentFeedbackHandle,
   location_opener? : @navigation_api.LocationOpenerHandle,
   text_model_resolver? : @navigation_api.TextModelResolverHandle,
+  resource_path_label~ : (@base_common.Uri) -> String? = _ => None,
   quick_diff? : @quick_diff_api.QuickDiffHandle,
   log_service? : @log.LogHandle,
 ) -> CodeEditorServices {
@@ -75,11 +79,13 @@ pub fn CodeEditorServices::CodeEditorServices(
     None => @quick_diff.QuickDiffService().quick_diff_handle()
   }
   {
+    localization,
     languages,
     marker_decorations,
     agent_feedback,
     location_opener,
     text_model_resolver,
+    resource_path_label,
     quick_diff,
     log_service,
     owned_marker_decorations,
@@ -98,16 +104,13 @@ pub fn CodeEditorServices::dispose(self : CodeEditorServices) -> Unit {
     return
   }
   self.disposed = true
-  match self.owned_marker_decorations {
-    Some(service) => service.dispose()
-    None => ()
+  if self.owned_marker_decorations is Some(service) {
+    service.dispose()
   }
-  match self.owned_markers {
-    Some(service) => service.dispose()
-    None => ()
+  if self.owned_markers is Some(service) {
+    service.dispose()
   }
-  match self.owned_agent_feedback {
-    Some(service) => service.dispose()
-    None => ()
+  if self.owned_agent_feedback is Some(service) {
+    service.dispose()
   }
 }

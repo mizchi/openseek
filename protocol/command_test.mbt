@@ -13,10 +13,14 @@ fn cmd(line : String) -> Result[@openseek_protocol.Command, String] {
 /// spelling the same command differently, which is what they did.
 fn all_commands() -> Array[@openseek_protocol.Command] {
   [
-    Prompt(text="do it", submission_id=None),
-    Prompt(text="do it exactly once", submission_id=Some("page-1-submission-2")),
-    Steer(kind=Prompt, text="also fix docs"),
-    Steer(kind=Command, text="<user_shell_command>"),
+    Prompt(content=Content([Text("do it")]), submission_id=None),
+    Prompt(
+      content=Content([Text("do it exactly once")]),
+      submission_id=Some("page-1-submission-2"),
+    ),
+    Steer(content=Content([Text("also fix docs")]), submission_id=None),
+    JobsSnapshot(request_id="jobs-1"),
+    JobStop(request_id="stop-1", generation="runtime-1", job_id="bg-1"),
     Compact,
     Cancel,
     GoalSet(text="ship it", auto=false),
@@ -68,42 +72,65 @@ test "every command round-trips through to_json and parse" {
 }
 
 ///|
-/// The desktop has always sent `steer` with no `kind`, and works because this
-/// falls back to `Prompt`. The rule lived in the engine's decoder and nowhere
-/// the desktop could see it; it is now the protocol's, and tested.
-test "a steer without a kind is a prompt steer" {
-  debug_inspect(
+/// `kind` has one value left, so a line with it and a line without it are the
+/// same steer. The retired `"command"` kind is refused by name rather than
+/// read as user text: it carried a `!` shell result, and a controller still
+/// sending it must learn that the result is now an ordinary message.
+test "a steer reads with or without its kind, and refuses the retired one" {
+  let expected : Result[@openseek_protocol.Command, String] = Ok(
+    Steer(content=Content([Text("go left")]), submission_id=None),
+  )
+  @debug.assert_eq(
     cmd(
       (
         #|{"command":"steer","text":"go left"}
       ),
     ),
+    expected,
+  )
+  @debug.assert_eq(
+    cmd(
+      (
+        #|{"command":"steer","kind":"prompt","text":"go left"}
+      ),
+    ),
+    expected,
+  )
+  debug_inspect(
+    cmd(
+      (
+        #|{"command":"steer","kind":"command","text":"<user_shell_command>"}
+      ),
+    ),
     content=(
-      #|Ok(Steer(kind=Prompt, text="go left"))
+      #|Err("unknown steer kind: command")
     ),
   )
 }
 
 ///|
-/// The tag is absent rather than null, so the line an untagged controller
-/// writes is byte for byte what every controller wrote before the field.
+/// The optional correlation tag is omitted rather than encoded as null.
 test "prompt omits submission_id unless the controller tagged it" {
   inspect(
-    (Prompt(text="do it", submission_id=None) : @openseek_protocol.Command)
-    .to_json()
-    .stringify(),
-    content=(
-      #|{"command":"prompt","text":"do it"}
-    ),
-  )
-  inspect(
     (
-      Prompt(text="do it", submission_id=Some("page-1-submission-2")) :
+      Prompt(content=Content([Text("do it")]), submission_id=None) :
       @openseek_protocol.Command)
     .to_json()
     .stringify(),
     content=(
-      #|{"command":"prompt","text":"do it","submission_id":"page-1-submission-2"}
+      #|{"command":"prompt","content":"do it"}
+    ),
+  )
+  inspect(
+    (
+      Prompt(
+        content=Content([Text("do it")]),
+        submission_id=Some("page-1-submission-2"),
+      ) : @openseek_protocol.Command)
+    .to_json()
+    .stringify(),
+    content=(
+      #|{"command":"prompt","content":"do it","submission_id":"page-1-submission-2"}
     ),
   )
 }
@@ -205,4 +232,114 @@ test "a rejected command explains itself in the engine's own words" {
       #|Err("expected a {\"command\": ...} object")
     ),
   )
+}
+
+///|
+test "steer preserves an optional submission id and refuses malformed ids" {
+  let command : @openseek_protocol.Command = Steer(
+    content=Content([Text("same text")]),
+    submission_id=Some("steer-2"),
+  )
+  assert_eq(@openseek_protocol.Command::parse(command.to_json()), Ok(command))
+  assert_true(
+    cmd(
+      (
+        #|{"command":"steer","text":"same text","submission_id":"steer-2"}
+      ),
+    )
+    is Ok(
+      Steer(content=Content([Text("same text")]), submission_id=Some("steer-2")),
+    ),
+  )
+  for bad in [null, Json(7), Json(false)] {
+    assert_eq(
+      @openseek_protocol.Command::parse({
+        "command": "steer",
+        "text": "same text",
+        "submission_id": bad,
+      }),
+      Err("expected a string \"submission_id\" field"),
+    )
+  }
+  let untagged : @openseek_protocol.Command = Steer(
+    content=Content([Text("same text")]),
+    submission_id=None,
+  )
+  @debug.assert_eq(untagged.to_json(), {
+    "command": "steer",
+    "content": "same text",
+  })
+}
+
+///|
+test "message commands preserve ordered content on the wire" {
+  let image = @openseek_protocol.Image::from_base64(
+    media_type="image/png",
+    "iVBORw0KGgo=",
+  )
+  let content : @openseek_protocol.Content = Content([
+    Text("before"),
+    Image(image),
+    Text("after"),
+  ])
+  for
+    command in [
+      @openseek_protocol.Command::Prompt(content~, submission_id=Some("mixed")),
+      Steer(content~, submission_id=Some("mixed-steer")),
+    ] {
+    let json = command.to_json()
+    assert_true(
+      json
+      is {
+        "content": [
+          { "type": "text", "text": "before", .. },
+          {
+            "type": "image",
+            "media_type": "image/png",
+            "data": "iVBORw0KGgo=",
+            ..
+          },
+          { "type": "text", "text": "after", .. },
+        ],
+        ..
+      },
+    )
+    assert_false(json is { "text": _, .. })
+    assert_false(json is { "images": _, .. })
+    assert_eq(@openseek_protocol.Command::parse(json), Ok(command))
+  }
+}
+
+///|
+test "legacy command images decode to content while malformed content is rejected" {
+  for command in ["prompt", "steer"] {
+    let decoded = @openseek_protocol.Command::parse({
+      "command": command,
+      "text": "before",
+      "images": ["data:image/png;base64,iVBORw0KGgo="],
+    })
+    let content = match decoded {
+      Ok(Prompt(content~, ..) | Steer(content~, ..)) => content
+      _ => fail("expected legacy message content")
+    }
+    assert_true(content.0 is [Text("before"), Image(_)])
+    for malformed in [null, 7, [{ "type": "image", "data": "bad" }]] {
+      assert_true(
+        @openseek_protocol.Command::parse({
+          "command": command,
+          "content": malformed,
+          "text": "fallback",
+        })
+        is Err(_),
+      )
+    }
+    assert_true(
+      @openseek_protocol.Command::parse({
+        "command": command,
+        "text": "",
+        "images": null,
+      })
+      is Err(_),
+    )
+  }
 }

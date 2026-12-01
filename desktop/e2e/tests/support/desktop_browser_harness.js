@@ -1,18 +1,93 @@
+import { posix } from 'node:path';
+import { readFileSync } from 'node:fs';
+import { extname, resolve, sep } from 'node:path';
+import { installNativeBridge } from './native_bridge.js';
+
+const officeFixtureCache = new Map();
+const officeFixture = name => {
+  let cached = officeFixtureCache.get(name);
+  if (cached === undefined) {
+    cached = readFileSync(new URL(`../../fixtures/office/${name}`, import.meta.url)).toString('base64');
+    officeFixtureCache.set(name, cached);
+  }
+  return cached;
+};
+
+const defaultOfficeFiles = () => ({
+  'docs/report.pdf': {
+    data_base64: officeFixture('two-pages.pdf'),
+    media_type: 'application/pdf',
+    sig: 'office:pdf',
+  },
+  'docs/encrypted.pdf': {
+    data_base64: officeFixture('encrypted.pdf'),
+    media_type: 'application/pdf',
+    sig: 'office:encrypted-pdf',
+  },
+  'docs/report.docx': {
+    data_base64: officeFixture('single-paragraph.docx'),
+    media_type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+    sig: 'office:report',
+  },
+  'docs/book1.xlsx': {
+    data_base64: officeFixture('book1.xlsx'),
+    media_type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+    sig: 'office:book1',
+  },
+});
+
+const defaultOfficePaths = new Set([
+  'docs/report.pdf',
+  'docs/encrypted.pdf',
+  'docs/report.docx',
+  'docs/book1.xlsx',
+]);
+
 export class DesktopBrowserHarness {
   constructor(page) {
     this.page = page;
+    this.ticketStatus = 200;
+    // `HostProtocolRevision` in desktop/protocol; another value is an
+    // incompatible host build.
+    this.hostProtocol = 18;
+    this.pauseTicket = null;
+    this.ticketRequests = [];
+    this.issuedTickets = new Map();
+    this.socketTickets = [];
+    this.socketURLs = [];
     this.socket = null;
     this.requests = [];
     this.pageErrors = [];
     // Error and delay controls let tests exercise the product's real pending,
     // failed, and retry states without replacing its Rabbita update logic.
     this.rpcErrors = new Map();
+    this.rpcHandlers = new Map();
+    this.rpcMatchers = [];
+    this.connectionAvailable = true;
     this.rpcDelays = new Map();
+    this.systemDark = false;
+    this._officeFiles = null;
+    this._nativeBridge = null;
+    // The `JobView`s `jobs.list` answers for session-1, newest first; other
+    // sessions have none. Specs that read output use BackgroundJobsHarness.
+    this.jobs = [];
+    // What `git.branch` and `git.pull_request` answer for a conversation's
+    // checkout: by default it is not a repository.
+    this.gitBranch = {};
+    this.gitPullRequest = {};
+    // The pull requests and branches attached to each session, as
+    // `session.artifacts_list` reads them and `session.artifacts_remove`
+    // edits them.
+    this.sessionArtifacts = {};
+    // What `github.pull_request_summary` answers for each pull request address: by
+    // default GitHub has nothing to say about it.
+    this.githubPullRequestSummaries = {};
     this.textSearchMatches = [];
+    this.semanticSearchMatches = [];
     this.textSearchMatchCount = undefined;
-    this.textSearchLimitHit = false;
     this.directoryEntries = {};
     this.workspaces = ['/workspace'];
+    this.chatRoot = '/Users/test/Library/Application Support/SeekMoon/workspaces';
     // Per-workspace settings the Workspace Settings page reads and patches,
     // mirroring the host's `.openseek/settings.json` store. Keyed by
     // workspace path so a second project can never inherit another's
@@ -36,21 +111,35 @@ export class DesktopBrowserHarness {
       },
     ];
     this.archivedSessions = [];
+    // Optional handler `(params) => SessionSearchReply` for `session.search`.
+    this.sessionSearchHandler = null;
+    // The worktree checkout a live chat runs in, as `session.delete_check`
+    // reports it (`{worktree, dirty_paths, dirty_path_count}`); null for a
+    // chat without one. `session.delete` stops unless the request names that
+    // worktree and, for a dirty one, carries `force`.
+    this.sessionCheckout = null;
     this.hostSettings = {
       revision: 1,
       provider: 'deepseek',
-      custom_api_url: '',
-      has_deepseek_key: true,
-      has_glm_key: false,
-      has_custom_key: false,
+      providers: {
+        deepseek: { has_api_key: true },
+        glm: { has_api_key: false },
+        openrouter: { has_api_key: false },
+        custom: { has_api_key: false },
+      },
       followup_behavior: 'steer',
+      prompt_source: 'builtin_moonbit_guide',
+      custom_prompt: '',
     };
+    this.builtinSkillErrors = [];
     this.installedSkills = [
       {
         id: 'moonbit',
         name: 'MoonBit',
         description: 'Authoritative MoonBit guidance',
         source: '',
+        enabled: true,
+        builtin: false,
       },
     ];
     this.codexRequiresAuth = false;
@@ -128,10 +217,6 @@ export class DesktopBrowserHarness {
       ],
       logs: [],
     });
-    // Transcript images use the same fs.read_file RPC as text files, but the
-    // real host returns bytes plus a verified media type. Tests opt into that
-    // response per path instead of bypassing the product image loader.
-    this.binaryFiles = {};
     this.gitFilesByRevision = {
       [this.gitBaseline]: {
         'src/main.mbt': [
@@ -321,8 +406,8 @@ export class DesktopBrowserHarness {
             tool_calls: [
               {
                 id: 'read-1',
-                name: 'read',
-                arguments: JSON.stringify({ path: 'src/main.mbt' }),
+                name: 'mbtx',
+                arguments: JSON.stringify({ filename: '@builtin/read.mbtx', args: ['src/main.mbt:9:11'] }),
               },
             ],
           },
@@ -334,15 +419,16 @@ export class DesktopBrowserHarness {
           kind: 'tool_result',
           payload: {
             tool_call_id: 'read-1',
-            tool_name: 'read',
+            tool_name: 'mbtx',
             content: [
+              '=== "src/main.mbt" ===',
               ' 9 |fn main {',
               '10 |  println("hi")',
               '11 |}',
               '<system>start_line=9 shown_lines=3 total_lines=20 truncated=false</system>',
             ].join('\n'),
             is_error: false,
-            brief: 'read main.mbt (truncated)',
+            brief: 'mbtx (exit=0)',
           },
         },
       },
@@ -413,7 +499,7 @@ export class DesktopBrowserHarness {
             tool_name: 'mbtx',
             content: 'type mismatch',
             is_error: true,
-            brief: 'mbtx (build failed, exit=1)',
+            brief: 'mbtx build',
           },
         },
       },
@@ -426,7 +512,7 @@ export class DesktopBrowserHarness {
             tool_name: 'mbtx',
             content: 'runtime trap',
             is_error: true,
-            brief: 'mbtx (exit=1)',
+            brief: 'mbtx run',
           },
         },
       },
@@ -439,7 +525,6 @@ export class DesktopBrowserHarness {
             tool_name: 'mbtx',
             content: 'single-shot diagnostic',
             is_error: true,
-            brief: 'mbtx (exit=1)',
           },
         },
       },
@@ -447,27 +532,71 @@ export class DesktopBrowserHarness {
   }
 
   sessionGroups(sessions) {
+    const withPullRequests = sessions.map(session => {
+      if (Array.isArray(session.pull_requests)) return session;
+      const pullRequests = (this.sessionArtifacts[session.id] ?? [])
+        .filter(item => item.type === 'pull_request' && item.url)
+        .map(item => item.url);
+      return pullRequests.length > 0
+        ? { ...session, pull_requests: pullRequests }
+        : session;
+    });
     return {
       groups: [
         {
           workspace: '/workspace',
           name: 'Fixture',
           session_root: '/workspace/.openseek',
-          sessions,
+          sessions: withPullRequests,
           error: '',
         },
       ],
     };
   }
 
-  async install() {
+  async install({ offlineAssets = process.env.OPENSEEK_DESKTOP_OFFLINE_ASSETS } = {}) {
     this.page.on('pageerror', error => this.pageErrors.push(error.message));
+    // Keep the shared UI stylesheet independent of the font CDN so the
+    // asset and comment fixtures observe only the resources they exercise.
+    await this.page.route(url => url.origin === 'https://fonts.googleapis.com' && url.pathname === '/css2', route => route.abort());
+    if (offlineAssets) {
+      const root = resolve(offlineAssets);
+      const types = { '.js': 'text/javascript', '.mjs': 'text/javascript', '.css': 'text/css', '.html': 'text/html', '.json': 'application/json', '.svg': 'image/svg+xml', '.png': 'image/png', '.woff2': 'font/woff2', '.wasm': 'application/wasm' };
+      await this.page.route('http://127.0.0.1:5175/**', async route => {
+        const pathname = decodeURIComponent(new URL(route.request().url()).pathname);
+        const file = resolve(root, '.' + (pathname === '/' ? '/index.html' : pathname));
+        if (!file.startsWith(root + sep)) return route.fulfill({ status: 404, body: '' });
+        try { await route.fulfill({ contentType: types[extname(file)] || 'application/octet-stream', body: readFileSync(file) }); }
+        catch { await route.fulfill({ status: 404, body: '' }); }
+      });
+    }
+    // Match openseek-api: every page route (`/device/:device/*page`, `/cloud`
+    // and `/cloud/*page`) serves the one current document.
+    await this.page.route(url => url.pathname.startsWith('/device/') || url.pathname === '/cloud' ||
+      url.pathname.startsWith('/cloud/'), async route => {
+      if (!route.request().isNavigationRequest()) return route.continue();
+      if (offlineAssets) return route.fulfill({ contentType: 'text/html', body: readFileSync(resolve(offlineAssets, 'index.html')) });
+      const url = new URL('/index.html', route.request().url());
+      const response = await route.fetch({ url: url.href });
+      await route.fulfill({ response });
+    });
 
-    await this.page.route('**/v1/auth/me', route => route.fulfill({
+
+    await this.page.route('https://cloud.moonbitlang.com/**', route => route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ sessions: [] }) }));
+    await this.page.route('**/v2/devices/*/connect-ticket', async route => {
+      const request = { url: route.request().url(), headers: await route.request().allHeaders() };
+      this.ticketRequests.push(request);
+      if (this.pauseTicket) await this.pauseTicket;
+      const ticket = `wst_fixture-${this.ticketRequests.length}`;
+      if (this.ticketStatus === 200) this.issuedTickets.set(ticket, request);
+      await route.fulfill({ status: this.ticketStatus, contentType: 'application/json', body: JSON.stringify({ ticket, expires_in: 60 }) });
+    });
+    await this.page.route('**/v2/auth/session', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ token: 'ts_fixture-account', user: { user_id: '123', login: 'octocat', avatar_url: '' } }) }));
+    await this.page.route('**/v2/auth/me', route => route.fulfill({
       contentType: 'application/json',
-      body: JSON.stringify({ login: 'octocat', avatar_url: '' }),
+      body: JSON.stringify({ user_id: '123', login: 'octocat', avatar_url: '' }),
     }));
-    await this.page.route('**/v1/devices', route => route.fulfill({
+    await this.page.route('**/v2/devices', route => route.fulfill({
       contentType: 'application/json',
       body: JSON.stringify({
         devices: [
@@ -484,9 +613,18 @@ export class DesktopBrowserHarness {
     // The product browser bundle normally talks to a selected Desktop host.
     // This route replaces only that transport and leaves Rabbita, the views,
     // browser layout, DOM events, and focus behavior running unchanged.
-    await this.page.routeWebSocket('**/v1/devices/device-a/ws', socket => {
+    await this.page.routeWebSocket('**/v2/devices/device-a/ws?*', socket => {
+      const ticket = new URL(socket.url()).searchParams.get('ticket');
+      if (!this.issuedTickets.has(ticket)) throw new Error('WebSocket requires a freshly issued account ticket');
+      this.issuedTickets.delete(ticket);
+      this.socketTickets.push(ticket);
+      this.socketURLs.push(socket.url());
+      if (!this.connectionAvailable) {
+        socket.close({ code: 1001, reason: 'fixture offline' });
+        return;
+      }
       this.socket = socket;
-      socket.onMessage(message => {
+      socket.onMessage(async message => {
         const request = JSON.parse(message.toString());
         this.requests.push(request);
         if (request.id === undefined) {
@@ -497,7 +635,7 @@ export class DesktopBrowserHarness {
           ? {
               jsonrpc: '2.0',
               id: request.id,
-              result: this.replyFor(request),
+              result: await this.dispatchRpc(request),
             }
           : {
               jsonrpc: '2.0',
@@ -514,17 +652,131 @@ export class DesktopBrowserHarness {
       socket.send(JSON.stringify({
         jsonrpc: '2.0',
         method: 'agent.connected',
-        params: { stage: 'serving' },
+        // The handshake: this host's `HostProtocolRevision`.
+        params: this.connectedParams ?? { protocol: this.hostProtocol },
       }));
     });
   }
 
+  // Small real packages keep the browser fixture on the same binary path as
+  // Desktop's `fs.read_file` host reply. Lazily instantiate per harness so
+  // specs that do not touch Office files avoid disk reads and base64 encoding.
+  get officeFiles() {
+    if (this._officeFiles === null) {
+      this._officeFiles = defaultOfficeFiles();
+    }
+    return this._officeFiles;
+  }
+
+  set officeFiles(value) {
+    this._officeFiles = value;
+  }
+
+  onRpc(matcher, handler) {
+    if (typeof matcher === 'string') {
+      const stack = this.rpcHandlers.get(matcher) || [];
+      stack.push(handler);
+      this.rpcHandlers.set(matcher, stack);
+      return () => {
+        const index = stack.lastIndexOf(handler);
+        if (index >= 0) stack.splice(index, 1);
+      };
+    }
+    const entry = {
+      test: matcher instanceof RegExp ? method => matcher.test(method) : matcher,
+      handler,
+    };
+    this.rpcMatchers.push(entry);
+    return () => {
+      const index = this.rpcMatchers.lastIndexOf(entry);
+      if (index >= 0) this.rpcMatchers.splice(index, 1);
+    };
+  }
+
+  mockRpc(handlers) {
+    const cleanups = Object.entries(handlers).map(([method, handler]) =>
+      this.onRpc(method, typeof handler === 'function' ? handler : () => handler),
+    );
+    return () => {
+      for (const cleanup of cleanups) cleanup();
+    };
+  }
+
+  async installNative({ onRequest, onNotification } = {}) {
+    this._nativeBridge = await installNativeBridge(this.page, {
+      hostProtocol: this.hostProtocol,
+      onNotification,
+      onRequest: async request => {
+        this.requests.push(request);
+        if (onRequest) {
+          return onRequest(request, () => this.dispatchRpc(request));
+        }
+        return this.dispatchRpc(request);
+      },
+    });
+    return this._nativeBridge;
+  }
+
+  async emitNative(name, payload) {
+    if (this._nativeBridge) {
+      return this._nativeBridge.emit(name, payload);
+    }
+    return this.page.evaluate(
+      ([eventName, eventPayload]) => window.desktopEvent(eventName, eventPayload),
+      [name, payload],
+    );
+  }
+
+  dispatchRpc(request) {
+    const methodStack = this.rpcHandlers.get(request.method) || [];
+    const dispatchMethod = index => {
+      if (index >= 0) {
+        return methodStack[index](request, () => dispatchMethod(index - 1));
+      }
+      return this.replyFor(request);
+    };
+    const dispatchMatcher = index => {
+      if (index >= 0) {
+        const { test, handler } = this.rpcMatchers[index];
+        if (test(request.method, request)) {
+          return handler(request, () => dispatchMatcher(index - 1));
+        }
+        return dispatchMatcher(index - 1);
+      }
+      return dispatchMethod(methodStack.length - 1);
+    };
+    return dispatchMatcher(this.rpcMatchers.length - 1);
+  }
+
   replyFor(request) {
     switch (request.method) {
+      case 'app.system_appearance':
+        return { dark: this.systemDark };
+      case 'host.open_path':
+      case 'host.open_path_preview':
+        // File-open flows now ask the host to choose a surface before reading
+        // content. The shared fixtures open text files in the editor.
+        return {
+          opened: false,
+          editor_target: { path: posix.resolve(request.params.cwd, request.params.path) },
+        };
       case 'session.list':
         return this.sessionGroups(this.liveSessions);
       case 'session.list_archived':
         return this.sessionGroups(this.archivedSessions);
+      case 'session.search':
+        if (this.sessionSearchHandler) {
+          return this.sessionSearchHandler(request.params || {});
+        }
+        return {
+          hits: [],
+          errors: [],
+          has_more: false,
+          generation: request.params?.generation ?? 0,
+          cancelled: false,
+        };
+      case 'session.cancel_search':
+        return {};
       case 'session.load':
       case 'session.load_archived':
         return {
@@ -533,12 +785,15 @@ export class DesktopBrowserHarness {
             id: 'session-1',
             events: this.sessionEvents,
           },
+          prediction: null,
           watermark: this.sessionEvents.at(-1)?.sequence || 0,
         };
+      case 'user_questions.list':
+        return { generation: 0, requests: [] };
       case 'agent.runs':
-        return { runs: [], settled: [], approvals: [] };
+        return { runs: [], settled: [], approvals: [], approval_generation: 0 };
       case 'workspace.list':
-        return { workspaces: [...this.workspaces] };
+        return { workspaces: [...this.workspaces], chat_root: this.chatRoot };
       case 'workspace.add': {
         const path = request.params?.path;
         if (path && !this.workspaces.includes(path)) {
@@ -546,39 +801,49 @@ export class DesktopBrowserHarness {
         }
         return { workspaces: [...this.workspaces] };
       }
+      case 'jobs.list': {
+        const jobs = request.params.scope.session === 'session-1' ? this.jobs : [];
+        const { offset } = request.params;
+        return {
+          jobs: jobs.slice(offset, offset + 100),
+          next_offset: offset + 100 < jobs.length ? offset + 100 : null,
+          errors: [],
+          selected: null,
+        };
+      }
+      case 'app.info':
+        return { version: '0.0.0-fixture' };
+      case 'app.set_titlebar_style':
+        return { custom_overlay: false };
       case 'settings.get':
         return this.hostSettings;
       case 'settings.set': {
         const patch = request.params || {};
-        for (const key of [
-          'provider',
-          'custom_api_url',
-          'deepseek_api_key',
-          'glm_api_key',
-          'custom_api_key',
-        ]) {
-          if (patch[key] === undefined) {
-            continue;
+        for (const key of ['provider', 'followup_behavior', 'prompt_source', 'custom_prompt']) {
+          if (patch[key] != null) this.hostSettings[key] = patch[key];
+        }
+        for (const [name, edit] of Object.entries(patch.providers || {})) {
+          const provider = this.hostSettings.providers[name] ??= { has_api_key: false };
+          if (edit.api_url != null) {
+            const value = edit.api_url.trim();
+            if (value) provider.api_url = value;
+            else delete provider.api_url;
           }
-          if (key === 'provider' || key === 'custom_api_url') {
-            this.hostSettings[key] = patch[key];
-          } else {
-            const savedKey = `has_${key.replace('_api_key', '')}_key`;
-            this.hostSettings[savedKey] = patch[key].trim().length > 0;
-          }
+          if (edit.api_key != null) provider.has_api_key = edit.api_key.trim().length > 0;
         }
         this.hostSettings.revision += 1;
         return this.hostSettings;
       }
+      case 'settings.balance':
+        return { status: 'unsupported' };
       case 'skills.installed':
-        return { skills: this.installedSkills };
+        return { skills: this.installedSkills, builtin_errors: this.builtinSkillErrors };
       case 'skills.catalog':
         return {
           skills: [
             {
               name: 'rabbita',
-              module_name: 'rabbita',
-              package_path: 'moonbitlang/rabbita',
+              module_name: 'moonbit-community/rabbita',
               version: '0.15.4',
               description: 'Elm-style browser UI',
               author: 'MoonBit',
@@ -605,7 +870,10 @@ export class DesktopBrowserHarness {
           id: 'rabbita',
           name: 'Rabbita',
           description: 'Elm-style browser UI',
-          source: 'rabbita@0.15.4/moonbitlang/rabbita',
+          source: 'moonbit-community/rabbita@0.15.4',
+          registry: { module_name: 'moonbit-community/rabbita' },
+          enabled: true,
+          builtin: false,
         };
         if (!this.installedSkills.some(skill => skill.id === installed.id)) {
           this.installedSkills.push(installed);
@@ -617,14 +885,41 @@ export class DesktopBrowserHarness {
           skill => skill.id !== request.params?.id,
         );
         return { removed: true };
+      case 'skills.set_enabled': {
+        const skill = this.installedSkills.find(skill => skill.id === request.params.id);
+        if (!skill) return { error: 'Skill is no longer installed' };
+        skill.enabled = request.params.enabled;
+        return { ok: true };
+      }
+      case 'agent.command':
+        return {accepted: true};
       case 'agent.start':
         return { run_id: 'run-e2e', status: 'accepted', exit_code: 0 };
       case 'agent.queue':
         return { accepted: true };
       case 'agent.steer':
         return { steered: true, run_id: request.params?.run_id };
+      case 'terminal.open':
+        // One id per session, in open order, so a spec can address the PTY
+        // it expects (`terminal-1` is the first one this page opened).
+        return { id: `terminal-${this.requests.filter(r => r.method === 'terminal.open').length}` };
       case 'agent.cancel':
         return { run_id: request.params?.run_id || 'run-e2e' };
+      case 'session.rename': {
+        // Like the host: store the title, then announce the change.
+        const renamed = this.liveSessions.find(
+          session => session.id === request.params?.session,
+        );
+        if (renamed) {
+          renamed.title = request.params.title;
+        }
+        this.notify('session.changed', {
+          change: 'renamed',
+          session: request.params?.session,
+          workspace: request.params?.workspace,
+        });
+        return {};
+      }
       case 'session.archive': {
         const index = this.liveSessions.findIndex(
           session => session.id === request.params?.session,
@@ -639,9 +934,52 @@ export class DesktopBrowserHarness {
           session => session.id === request.params?.session,
         );
         if (index >= 0) {
-          this.liveSessions.push(...this.archivedSessions.splice(index, 1));
+          const [restored] = this.archivedSessions.splice(index, 1);
+          this.liveSessions.push(restored);
+          // Like the host, announce the move once the record is live again,
+          // naming the store this fixture lists it under. A desktop-bridge
+          // fixture has no socket; its test delivers host events itself.
+          if (this.socket) this.notify('session.changed', {
+            change: 'unarchived',
+            session: restored.id,
+            workspace: this.sessionGroups([restored]).groups
+              .find(group => group.sessions.length > 0)?.workspace,
+          });
         }
         return this.sessionGroups(this.archivedSessions);
+      }
+      case 'session.delete_archived':
+        this.archivedSessions = this.archivedSessions.filter(
+          session => session.id !== request.params?.session,
+        );
+        if (this.socket) this.notify('session.changed', {
+          change: 'deleted',
+          session: request.params?.session,
+          workspace: request.params?.workspace,
+        });
+        return this.sessionGroups(this.archivedSessions);
+      case 'session.delete_check':
+        return this.sessionCheckout ? { checkout: this.sessionCheckout } : {};
+      case 'session.delete': {
+        // Like the host: a checkout the request did not name, or changes it
+        // did not agree to discard, stop it; a committed delete replies with
+        // no list and announces the removed identity.
+        const checkout = this.sessionCheckout;
+        if (checkout && (
+          request.params?.worktree !== checkout.worktree ||
+          (checkout.dirty_path_count > 0 && !request.params?.force)
+        )) {
+          return { kind: 'unconfirmed', checkout };
+        }
+        this.liveSessions = this.liveSessions.filter(
+          session => session.id !== request.params?.session,
+        );
+        this.notify('session.changed', {
+          change: 'deleted',
+          session: request.params?.session,
+          workspace: request.params?.workspace,
+        });
+        return { kind: 'deleted' };
       }
       case 'codex.status':
         return { status: 'ready' };
@@ -710,7 +1048,32 @@ export class DesktopBrowserHarness {
         return { ...snapshot };
       }
       case 'git.branch':
-        return {};
+        return this.gitBranch;
+      case 'git.pull_request':
+        return this.gitPullRequest;
+      case 'github.pull_request_summary': {
+        const pullRequest = this.githubPullRequestSummaries[request.params?.url];
+        return pullRequest ? { pull_request: pullRequest } : {};
+      }
+      case 'github.pull_request_summaries': {
+        const pullRequests = {};
+        for (const url of request.params?.urls ?? []) {
+          const pullRequest = this.githubPullRequestSummaries[url];
+          if (pullRequest) pullRequests[url] = pullRequest;
+        }
+        return { pull_requests: pullRequests };
+      }
+      case 'session.artifacts_list':
+        return { artifacts: [...(this.sessionArtifacts[request.params?.session] ?? [])] };
+      case 'session.artifacts_remove': {
+        const { session, artifact } = request.params ?? {};
+        const remaining = (this.sessionArtifacts[session] ?? []).filter(item =>
+          item.type !== artifact?.type || item.url !== artifact?.url);
+        this.sessionArtifacts[session] = remaining;
+        return { artifacts: [...remaining] };
+      }
+      case 'github.checkout_status':
+        return { branch: 'codex/browser-fixture', has_open_pull_request: false };
       case 'git.changes':
         return {
           repository: true,
@@ -807,6 +1170,30 @@ export class DesktopBrowserHarness {
         return { entries: this.directoryEntries[request.params?.path] || [] };
       case 'fs.read_file':
         return this.readWorkingFile(request.params || {});
+      case 'fs.prepare_attachment': {
+        const source = request.params.source;
+        if (source.kind === 'path' && source.path.startsWith('/workspace/')) {
+          return { kind: 'reference', path: source.path.slice('/workspace/'.length) };
+        }
+        return { kind: 'upload_required', name: source.name || source.path.split('/').at(-1) };
+      }
+      case 'fs.import_attachment': {
+        const source = request.params.source;
+        const name = source.name || source.path.split('/').at(-1);
+        const id = this.requests.filter(r => r.method === 'fs.import_attachment').length;
+        const path = `.openseek/attachments/upload-${id}/${name}`;
+        const extension = name.split('.').at(-1).toLowerCase();
+        const media_type = {
+          pdf: 'application/pdf',
+          docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+          pptx: 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+        }[extension];
+        this.officeFiles[path] = { data_base64: source.data_base64, media_type, sig: `upload:${id}` };
+        return { path };
+      }
+      case 'fs.stage_attachments':
+        return {};
       case 'fs.browse':
         return {
           path: '/Users/test',
@@ -827,8 +1214,19 @@ export class DesktopBrowserHarness {
           matches: this.textSearchMatches,
           match_count: this.textSearchMatchCount ?? this.textSearchMatches.length,
           file_count: new Set(this.textSearchMatches.map(match => match.path)).size,
-          limit_hit: this.textSearchLimitHit,
+          limit_hit: false,
           cancelled: false,
+        };
+      case 'fs.search_semantic':
+        return {
+          root: request.params?.root,
+          generation: request.params?.generation,
+          matches: this.semanticSearchMatches,
+          match_count: this.semanticSearchMatches.length,
+          file_count: new Set(this.semanticSearchMatches.map(match => match.path)).size,
+          limit_hit: false,
+          cancelled: false,
+          partial: false,
         };
       case 'agent.approval':
         return { delivered: true };
@@ -838,8 +1236,23 @@ export class DesktopBrowserHarness {
   }
 
   async goto() {
-    await this.page.goto('/dist/browser/index.html?device=device-a');
+    await this.page.goto('/index.html?device=device-a');
     await this.page.getByRole('main').waitFor();
+  }
+
+  // On the narrow layout every navigation closes the sidebar drawer, including
+  // the new-chat home settling its project once `workspace.list` answers. Open
+  // the drawer after that startup selection so it stays open.
+  async showSidebar() {
+    await this.page.getByRole('button', { name: /^Choose project/ }).first().waitFor();
+    await this.page.getByRole('button', { name: 'Show sidebar', exact: true }).click();
+  }
+
+  projectRow(root, channel = 'remote.device-a') {
+    // Match project identity, including its host, independently of tooltip text.
+    const key = `project:openseek.projects:${channel}:${root}`;
+    const trigger = this.page.locator(`[id=${JSON.stringify(key + ':context-trigger')}]`);
+    return this.page.locator('.workspace-row').filter({ has: trigger });
   }
 
   async openSession() {
@@ -874,12 +1287,15 @@ export class DesktopBrowserHarness {
     const absolute = params.path;
     const prefix = '/workspace/';
     const path = absolute?.startsWith(prefix) ? absolute.slice(prefix.length) : absolute;
-    const binary = this.binaryFiles[path];
-    if (binary !== undefined) {
+    const office = this._officeFiles !== null || defaultOfficePaths.has(path)
+      ? this.officeFiles[path]
+      : undefined;
+    if (office !== undefined) {
       return {
         kind: 'binary_content',
-        data_base64: binary.data_base64,
-        media_type: binary.media_type,
+        data_base64: office.data_base64,
+        media_type: office.media_type,
+        sig: office.sig,
       };
     }
     const content = this.workingFiles[path];

@@ -1,40 +1,44 @@
 ///|
 /// Root-relative source path accepted from UI or protocol input after
 /// normalization rejects absolute paths, parent traversal, and NUL bytes.
+#derive(Eq, Debug)
 struct SourcePath {
   value : String
-} derive(Eq, Debug)
+}
 
 ///|
 /// Validation failures for user-facing source paths and document URIs.
+#derive(Eq, Debug)
 pub(all) enum SourceError {
   MissingPath
   InvalidPath
-} derive(Eq, Debug)
+}
 
 ///|
 /// Result wrapper used instead of raising while normalizing source paths.
+#derive(Eq, Debug)
 pub enum SourcePathResult {
   ParsedSourcePath(SourcePath)
   SourcePathError(SourceError)
-} derive(Eq, Debug)
+}
 
 ///|
 /// Raw file text plus metadata needed to construct a `DocumentSnapshot`.
+#derive(Debug)
 struct DocumentContent {
   text : String
   display_name : String
   language_id : String
   revision : String
-} derive(Debug)
+}
 
 ///|
 /// Builds file content while allowing providers to omit derived metadata.
 pub fn DocumentContent::DocumentContent(
   text : String,
-  display_name? : String = "",
-  language_id? : String = "",
-  revision? : String = "",
+  display_name~ : String = "",
+  language_id~ : String = "",
+  revision~ : String = "",
 ) -> DocumentContent {
   { text, display_name, language_id, revision, }
 }
@@ -68,7 +72,7 @@ pub fn SourcePath::normalize_root_relative_path(
 
   let segments = []
   for segment_view in slash_path.split("/") {
-    let segment = segment_view.to_owned()
+    let segment = segment_view
     if segment == ".." {
       return SourcePathError(InvalidPath)
     }
@@ -96,7 +100,7 @@ pub fn SourcePath::display_name(self : SourcePath) -> String {
 /// Text of one logical line without its line break.
 pub fn DocumentSnapshot::line_text(
   self : DocumentSnapshot,
-  line : Int,
+  line : Int32,
 ) -> String {
   let start = self.line_start_offset(line)
   let end = self.line_end_offset(line)
@@ -106,6 +110,7 @@ pub fn DocumentSnapshot::line_text(
 ///|
 /// Host-neutral error codes used by file providers and remote workspace
 /// responses.
+#derive(Eq, Debug)
 pub(all) enum FileSystemProviderErrorCode {
   FileNotFound
   FileExists
@@ -115,54 +120,60 @@ pub(all) enum FileSystemProviderErrorCode {
   Unavailable
   InvalidUri
   InvalidData
-} derive(Eq, Debug)
+}
 
 ///|
 /// File-provider failure with optional URI context.
+#derive(Debug)
 pub struct FileSystemProviderError {
   code : FileSystemProviderErrorCode
   message : String
   uri : @base_common.Uri?
-} derive(Debug)
+}
 
 ///|
 /// Document-level failure with optional URI context.
+#derive(Debug)
 pub struct DocumentError {
   code : FileSystemProviderErrorCode
   message : String
   uri : @base_common.Uri?
-} derive(Debug)
+}
 
 ///|
 /// Provider read result without exceptions, so browser and native providers can
 /// share the same contract.
+#derive(Debug)
 pub(all) enum FileReadResult {
   FileReadOk(DocumentContent)
   FileReadError(FileSystemProviderError)
-} derive(Debug)
+}
 
 ///|
 /// File-watch event kind. Providers may coalesce events before delivering
 /// them.
+#derive(Eq, Debug)
 pub(all) enum FileChangeType {
   Created
   Changed
   Deleted
-} derive(Eq, Debug)
+}
 
 ///|
 /// One changed document URI reported by a file watch.
+#derive(Debug)
 pub(all) struct FileChange {
   uri : @base_common.Uri
   change_type : FileChangeType
-} derive(Debug)
+}
 
 ///|
 /// Watch behavior requested from a provider.
+#derive(Debug)
 pub struct WatchOptions {
   recursive : Bool
   excludes : Array[String]
-} derive(Debug)
+}
 
 ///|
 /// Disposable watch handle. Calling `dispose` must stop future callbacks for
@@ -224,7 +235,7 @@ pub impl ToJson for DocumentReadResult with fn to_json(self) {
     DocumentLoaded(document) =>
       { "ok": true, "document": ToJson::to_json(document) }
     DocumentNotFound(uri) =>
-      { "ok": false, "notFound": true, "uri": uri.to_string().to_json() }
+      { "ok": false, "notFound": true, "uri": Json(uri.to_string()) }
     DocumentReadFailed(error) =>
       { "ok": false, "error": ToJson::to_json(error) }
   }
@@ -235,13 +246,13 @@ pub impl ToJson for DocumentReadResult with fn to_json(self) {
 /// reference server.
 pub impl ToJson for FileSystemProviderError with fn to_json(self) {
   let fields : Map[String, Json] = {
-    "code": self.code.to_string().to_json(),
-    "message": self.message.to_json(),
-    "status": self.status().to_json(),
+    "code": Json(self.code.to_string()),
+    "message": Json(self.message),
+    "status": Json(self.status()),
   }
   if self.uri is Some(uri) {
-    fields["uri"] = uri.to_string().to_json()
-    fields["displayName"] = @base_common.basename_or_authority(uri).to_json()
+    fields["uri"] = Json(uri.to_string())
+    fields["displayName"] = Json(@base_common.basename_or_authority(uri))
   }
   Json(fields)
 }
@@ -250,8 +261,8 @@ pub impl ToJson for FileSystemProviderError with fn to_json(self) {
 /// JSON shape for watch events.
 pub impl ToJson for FileChange with fn to_json(self) {
   {
-    "uri": self.uri.to_string().to_json(),
-    "type": self.change_type.to_string().to_json(),
+    "uri": Json(self.uri.to_string()),
+    "type": Json(self.change_type.to_string()),
   }
 }
 
@@ -282,29 +293,29 @@ pub fn revision_from_text(text : String) -> String {
 
 ///|
 /// Snapshot length in the repo's JavaScript-compatible UTF-16 indexing model.
-pub fn DocumentSnapshot::length(self : DocumentSnapshot) -> Int {
+pub fn DocumentSnapshot::length(self : DocumentSnapshot) -> Int32 {
   self.length_impl()
 }
 
 ///|
 /// Number of logical lines, including a final empty line after a newline.
-pub fn DocumentSnapshot::line_count(self : DocumentSnapshot) -> Int {
+pub fn DocumentSnapshot::line_count(self : DocumentSnapshot) -> Int32 {
   self.line_count_impl()
 }
 
 ///|
 pub fn DocumentSnapshot::line_start_offset(
   self : DocumentSnapshot,
-  line : Int,
-) -> Int {
+  line : Int32,
+) -> Int32 {
   self.line_start_offset_impl(line)
 }
 
 ///|
 pub fn DocumentSnapshot::line_end_offset(
   self : DocumentSnapshot,
-  line : Int,
-) -> Int {
+  line : Int32,
+) -> Int32 {
   self.line_end_offset_impl(line)
 }
 
@@ -319,15 +330,15 @@ pub fn DocumentSnapshot::slice(
 ///|
 pub fn DocumentSnapshot::line_at_offset(
   self : DocumentSnapshot,
-  offset : Int,
-) -> Int {
+  offset : Int32,
+) -> Int32 {
   self.line_at_offset_impl(offset)
 }
 
 ///|
 pub fn DocumentSnapshot::position_at_offset(
   self : DocumentSnapshot,
-  offset : Int,
+  offset : Int32,
 ) -> @base_common.Position {
   self.position_at_offset_impl(offset)
 }
@@ -336,7 +347,7 @@ pub fn DocumentSnapshot::position_at_offset(
 pub fn DocumentSnapshot::offset_at_position(
   self : DocumentSnapshot,
   position : @base_common.Position,
-) -> Int {
+) -> Int32 {
   self.offset_at_position_impl(position)
 }
 

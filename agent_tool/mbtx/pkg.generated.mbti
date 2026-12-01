@@ -1,15 +1,18 @@
 // Generated using `moon info`, DON'T EDIT IT
-package "bobzhang/openseek/agent_tool/mbtx"
+package "moonbitlang/openseek/agent_tool/mbtx"
 
 import {
-  "bobzhang/openseek/agent_runtime",
-  "bobzhang/openseek/agent_subrun/host",
-  "bobzhang/openseek/agent_tool",
-  "bobzhang/openseek/agent_tool/bgjobs",
+  "moonbitlang/core/json",
+  "moonbitlang/openseek/agent_runtime",
+  "moonbitlang/openseek/agent_tool",
+  "moonbitlang/openseek/agent_tool/bgjobs",
+  "moonbitlang/openseek/agent_tool/ptc",
+  "moonbitlang/openseek/agent_tool/write_scope",
+  "moonbitlang/openseek/mcp/host",
 }
 
 // Values
-pub fn definition(workspace_root~ : String, read_only? : Bool, bg_runtime? : @bgjobs.BgJobRuntime, job_dir? : String, scratch_dir? : String, worker_sandbox? : WorkerSandbox, auto_background_after_ms? : Int, foreground_timeout_ms? : Int, build_timeout_ms? : Int, approval? : @agent_runtime.ApprovalChannel, subrun? : @host.SubrunInjection) -> @agent_tool.AgentToolDefinition
+pub fn definition(workspace_root~ : String, read_only? : Bool, file_state? : @agent_tool.FileStateMap, write_scope? : @write_scope.WriteScope, bg_runtime? : @bgjobs.BgJobRuntime, job_dir? : String, scratch_dir? : String, worker_sandbox? : WorkerSandbox, auto_background_after_ms? : Int32, foreground_timeout_ms? : Int32, build_timeout_ms? : Int32, approval? : @agent_runtime.ApprovalChannel, subagents? : Bool, program_service? : @ptc.Service, on_program_trace? : (@json.Json) -> Unit, on_program_output? : (@bgjobs.ImageOutput) -> Unit, mcp_service? : @host.Service) -> @agent_tool.AgentToolDefinition
 
 // Errors
 
@@ -17,7 +20,8 @@ pub fn definition(workspace_root~ : String, read_only? : Bool, bg_runtime? : @bg
 pub(all) struct WorkerSandbox {
   deny_roots : Array[String]
   worker_root : String
-  worker_admin_dir : String
+  worker_admin_dir : String?
+  git_index : String?
 }
 
 // Type aliases

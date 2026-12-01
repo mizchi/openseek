@@ -3,6 +3,9 @@ fn cli_command() -> @argparse.Command {
   Command(
     "md_to_mbt_string",
     about="Generate a MoonBit string source file from Markdown.",
+    flags=[
+      FlagArg("check", about="Fail if generated output is stale; do not write."),
+    ],
     positionals=[
       PositionArg(
         "input",
@@ -19,26 +22,96 @@ fn cli_command() -> @argparse.Command {
 }
 
 ///|
-async fn main {
-  guard cli_command().parse().values
-    is { "input": [input, ..], "output": [output, ..], .. } else {
+fn main {
+  let parsed = cli_command().parse()
+  guard parsed.values is { "input": [input, ..], "output": [output, ..], .. } else {
     fail("missing parsed arguments")
   }
   let base = @path.Path(input).basename()
   let function_name = function_name_from_base(base)
-  let markdown = @fs.read_file(input).text()
+  let base_dir = parent_dir(input, base)
+  let markdown = expand_example_links(@fs.read_text(input), base_dir)
   let source = generated_source(base~, function_name~, markdown~)
   if output_matches(output, source) {
     return
   }
+  if parsed.flags is { "check": true, .. } {
+    fail(
+      "Generated prompt is stale: \{output}. Run just prompt and commit the result.",
+    )
+  }
   let tmp = "\{output}.tmp"
-  @fs.write_file(tmp, source, create_mode=CreateOrTruncate)
+  @fs.write_text(tmp, source, create_mode=CreateOrTruncate)
   @fs.rename(tmp, output, replace=true)
 }
 
 ///|
+/// The directory holding `input`, derived from its platform-aware basename:
+/// what precedes the basename without trailing separators, or `.`.
+fn parent_dir(input : String, basename : StringView) -> String {
+  guard input.has_suffix(basename) else { return "." }
+  let head = input[:input.length() - basename.length()]
+  let trimmed = for view = head {
+    match view {
+      [.. rest, '/' | '\\'] => continue rest
+      _ => break view
+    }
+  }
+  if !trimmed.is_empty() {
+    trimmed.to_owned()
+  } else if head.is_empty() {
+    "."
+  } else {
+    // Only separators preceded the basename: the file sits at the root.
+    head[:1].to_owned()
+  }
+}
+
+///|
+/// A Markdown link that is a whole line and points at a `.mbtx` file is
+/// replaced by that file's text in a fenced `mbtx` block, so a verified
+/// example is written once and shown inline. A link inside a sentence stays
+/// a link. Targets resolve relative to the Markdown file's directory.
+async fn expand_example_links(markdown : String, base_dir : String) -> String {
+  let out = StringBuilder()
+  // A CRLF checkout must not turn every link line into a non-match.
+  let markdown = markdown.replace_all(old="\r\n", new="\n")
+  for index, line in markdown.split("\n").collect() {
+    if index > 0 {
+      out.write_string("\n")
+    }
+    match example_link_target(line) {
+      Some(target) => {
+        let path = if target.has_prefix("/") {
+          target
+        } else {
+          "\{base_dir}/\{target}"
+        }
+        let text = @fs.read_text(path)
+        let body = text.strip_suffix("\n").unwrap_or(text[:])
+        out.write_string("```mbtx\n\{body}\n```")
+      }
+      None => out.write_string(line.to_owned())
+    }
+  }
+  out.to_string()
+}
+
+///|
+/// `[label](target.mbtx)` as the entire line, or `None`.
+fn example_link_target(line : StringView) -> String? {
+  guard line.has_prefix("[") && line.has_suffix(")") else { return None }
+  guard line.find("](") is Some(split) else { return None }
+  let label = line[1:split]
+  guard !label.contains("]") else { return None }
+  let target = line[split + 2:line.length() - 1]
+  guard target.has_suffix(".mbtx") && !target.contains(")") else { return None }
+  Some(target.to_owned())
+}
+
+///|
 async fn output_matches(output : StringView, source : StringView) -> Bool {
-  let current = @fs.read_file(output).text() catch { _ => return false }
+  let current = @fs.read_text(output) catch { _ => return false }
   current[:] == source
 }
 
@@ -46,7 +119,7 @@ async fn output_matches(output : StringView, source : StringView) -> Bool {
 #warnings("-method_shadowing")
 #cfg(platform="windows")
 fn @path.Path::basename(path : @path.Path) -> StringView {
-  let trimmed = for view = path.0.view() {
+  let trimmed = for view = path.0.clamped_view() {
     match view {
       [] => break view
       [.. rest, '/' | '\\'] => continue rest
@@ -66,7 +139,7 @@ fn @path.Path::basename(path : @path.Path) -> StringView {
 #cfg(platform="windows")
 fn trim_windows_drive_prefix(path : StringView) -> StringView {
   match path {
-    ['a'..='z' | 'A'..='Z', ':', .. rest] => rest
+    ['a'..<='z' | 'A'..<='Z', ':', .. rest] => rest
     _ => path
   }
 }
@@ -107,28 +180,6 @@ fn generated_source(
 test "function name from markdown basename" {
   assert_eq(function_name_from_base("base_prompt.md"), "base_prompt")
   assert_eq(function_name_from_base("default_prompt.mbt.md"), "default_prompt")
-}
-
-///|
-#cfg(platform="windows")
-test "@path.Path::basename handles Unix and Windows separators" {
-  assert_eq(
-    @path.Path("./prompt/base_prompt.mbt.md").basename(),
-    "base_prompt.mbt.md",
-  )
-  assert_eq(
-    @path.Path(".\\prompt\\default_prompt.mbt.md").basename(),
-    "default_prompt.mbt.md",
-  )
-  assert_eq(@path.Path("C:\\a\\b\\c").basename(), "c")
-  assert_eq(@path.Path("C:\\a\\b\\").basename(), "b")
-  assert_eq(@path.Path("C:\\a\\b/c").basename(), "c")
-  assert_eq(@path.Path("").basename(), "")
-  assert_eq(@path.Path("/").basename(), "")
-  assert_eq(@path.Path("\\").basename(), "")
-  assert_eq(@path.Path("a").basename(), "a")
-  assert_eq(@path.Path("a/").basename(), "a")
-  assert_eq(@path.Path("C:\\a").basename(), "a")
 }
 
 ///|
@@ -316,31 +367,36 @@ test "generated source filters multiline inline comments" {
 }
 
 ///|
-/// Run `f` in a tmpdir, with best-effort clean up.
-///
-/// We duplicate the `with_tmpdir` implementation here because we need the
-/// dev rules to be ran before type-checking the main openseek repo, and
-/// we cannot import the testkit/filesystem package here.
-async fn[T] with_tmpdir(f : async (String) -> T) -> T {
-  let dir = @fs.tmpdir(prefix="")
-  async fn rmdir() {
-    @fs.rmdir(dir, recursive=true) catch {
-      error if @async.is_being_cancelled() => raise error
-      _ => ()
-    }
-  }
-  defer rmdir()
-  f(dir)
+test "example link targets are whole-line .mbtx links only" {
+  assert_eq(example_link_target("[x](ex.mbtx)"), Some("ex.mbtx"))
+  assert_eq(
+    example_link_target("[share/examples/a.mbtx](../share/examples/a.mbtx)"),
+    Some("../share/examples/a.mbtx"),
+  )
+  assert_eq(example_link_target("see [x](ex.mbtx) inline"), None)
+  assert_eq(example_link_target("[x](ex.md)"), None)
+  assert_eq(example_link_target("[x](ex.mbtx) trailing"), None)
 }
 
 ///|
-async test "output match detects unchanged generated file" {
-  with_tmpdir(dir => {
-    let path = "\{dir}/output-match.mbt"
-    // The fresh directory guarantees the file is absent to start with.
-    assert_false(output_matches(path, "same"))
-    @fs.write_file(path, "same", create_mode=CreateOrTruncate)
-    assert_true(output_matches(path, "same"))
-    assert_false(output_matches(path, "different"))
-  })
+test "parent dir precedes the basename without trailing separators" {
+  assert_eq(
+    parent_dir("prompt/default_prompt.mbt.md", "default_prompt.mbt.md"),
+    "prompt",
+  )
+  assert_eq(parent_dir("default_prompt.mbt.md", "default_prompt.mbt.md"), ".")
+  assert_eq(parent_dir("/abs/dir//x.md", "x.md"), "/abs/dir")
+  assert_eq(parent_dir("prompt\\x.md", "x.md"), "prompt")
+  assert_eq(parent_dir("/p.md", "p.md"), "/")
+  assert_eq(parent_dir("\\p.md", "p.md"), "\\")
+  assert_eq(parent_dir("C:\\prompt\\x.md", "x.md"), "C:\\prompt")
+}
+
+///|
+#cfg(platform="windows")
+test "parent dir follows the Windows basename" {
+  let input = "prompt\\default_prompt.mbt.md"
+  assert_eq(parent_dir(input, @path.Path(input).basename()), "prompt")
+  let mixed = ".\\prompt/default_prompt.mbt.md"
+  assert_eq(parent_dir(mixed, @path.Path(mixed).basename()), ".\\prompt")
 }

@@ -1,11 +1,22 @@
+# Use Windows PowerShell without requiring Git Bash or WSL.
+set windows-shell := ["powershell.exe", "-NoLogo", "-NoProfile", "-Command"]
+
+CRAM_SHELL := if os() == "windows" { env_var("ProgramFiles") / "Git/bin/bash.exe" } else { "bash" }
+
 default:
     just --list
 
 # Check the two production targets together and verify repository formatting.
 check:
+    just check-workflows
+    just check-prompt
     moon check --target native --deny-warn
     moon check --target js --deny-warn
     moon fmt --check
+
+# Check standalone bundled scripts against their declared dependencies without running them.
+check-workflows:
+    moon run scripts/check-workflows.mbtx
 
 # Build every root workspace member for the production targets.
 build:
@@ -26,19 +37,61 @@ inspect *args:
     moon build cmd/viz_app --target js
     moon run inspect -- {{ args }}
 
-# Run workspace MoonBit tests plus the offline OpenSeek CLI documentation tests.
-test: test-moon
-    moon cram test tests/cram
-    just test-turn-finish
+# Run the terminal UI on this checkout's engine instead of the pinned release
+# `moonx` would download; flags pass through to the UI
+# (e.g. just tui --continue, just tui -C ../other-project). It runs in the
+# invoking directory, so a relative -C resolves against it like any other
+# command's, with absolute paths to this checkout.
+[no-cd]
+tui *args:
+    moon -C {{ justfile_directory() }} build . openseek_tui --target native
+    {{ justfile_directory() }}/_build/native/debug/build/moonbitlang/openseek_tui/openseek_tui.exe --engine {{ justfile_directory() }}/_build/native/debug/build/moonbitlang/openseek/openseek.exe {{ args }}
 
-# Real CLI lifecycle regression with an offline scripted model (Python 3).
+# Run workspace MoonBit tests plus the offline OpenSeek CLI documentation tests.
+test: test-moon test-cram test-app-server test-turn-finish test-subagents test-workflows
+
+# Run the offline CLI documentation tests (Git Bash on Windows).
+test-cram:
+    moon cram test tests/cram --shell '{{ CRAM_SHELL }}'
+    moon cram test openseek_tui/tests/cram --shell '{{ CRAM_SHELL }}'
+
+# Verify direct service startup and sibling engine resolution after changing workspace.
+test-app-server:
+    moon build desktop/backend/server --target native
+    moon run tests/integration/app_server.mbtx _build/native/debug/build/openseek_desktop/backend/server/server.exe
+
+# Real CLI lifecycle regression with an offline scripted model.
 test-turn-finish:
-    moon build cmd/openseek --target native
-    python3 tests/integration/turn_finish.py _build/native/debug/build/bobzhang/openseek/cmd/openseek/openseek.exe
+    moon build . --target native
+    moon run tests/integration/turn_finish.mbtx _build/native/debug/build/moonbitlang/openseek/openseek.exe
+
+# Real CLI subagents (parent and real children) with an offline scripted model.
+test-subagents:
+    moon build . --target native
+    moon run tests/integration/subagents.mbtx _build/native/debug/build/moonbitlang/openseek/openseek.exe
+    moon run tests/integration/review_workflow.mbtx _build/native/debug/build/moonbitlang/openseek/openseek.exe
+    moon run tests/integration/subagent_send.mbtx _build/native/debug/build/moonbitlang/openseek/openseek.exe
+    moon run tests/integration/workers.mbtx _build/native/debug/build/moonbitlang/openseek/openseek.exe
+    moon run tests/integration/approval_review.mbtx _build/native/debug/build/moonbitlang/openseek/openseek.exe
+    moon run tests/integration/directory_workers.mbtx _build/native/debug/build/moonbitlang/openseek/openseek.exe
+    moon run tests/integration/directory_recovery.mbtx _build/native/debug/build/moonbitlang/openseek/openseek.exe
 
 test-moon:
     moon test --target native
     moon test --target js
+
+# Refresh generated prompt sources from Markdown.
+prompt:
+    moon run scripts/md_to_mbt_string -- prompt/default_prompt.mbt.md prompt/generated_default_prompt.mbt
+    moon run scripts/md_to_mbt_string -- prompt/moonbit_syntax_and_api.mbt.md prompt/generated_moonbit_syntax_and_api.mbt
+
+check-prompt:
+    moon run scripts/md_to_mbt_string -- --check prompt/default_prompt.mbt.md prompt/generated_default_prompt.mbt
+    moon run scripts/md_to_mbt_string -- --check prompt/moonbit_syntax_and_api.mbt.md prompt/generated_moonbit_syntax_and_api.mbt
+
+# Import the latest markdown build (or a specified commit) and regenerate the prompt.
+update-docs commit="latest":
+    moon run scripts/update-moonbit-docs.mbtx {{quote(commit)}}
 
 # Build the editor's web distribution and reference server in its scoped workspace.
 editor-build:
@@ -56,6 +109,18 @@ editor-test-browser:
 desktop-test-browser:
     just --justfile desktop/justfile test-browser
 
+# Build the frontend and exercise file artifact previews with fixture transport.
+desktop-test-artifacts:
+    node desktop/e2e/run-artifact-offline.mjs
+
+# Check the Proton window host, which builds in its own desktop/app/moon.work.
+desktop-app-check:
+    just --justfile desktop/justfile app-check
+
+# Run the Proton window host's tests in its own workspace.
+desktop-app-test:
+    just --justfile desktop/justfile app-test
+
 # Parse Desktop's checked-in build scripts.
 desktop-build-scripts-check:
     just --justfile desktop/justfile build-scripts-check
@@ -71,3 +136,7 @@ desktop-dev:
 # Run the session viewer's Rabbita views in Chromium.
 viz-test-browser:
     just --justfile cmd/viz_app/justfile test-browser
+
+# Exercise bundled agent workflows against an offline child contract.
+test-workflows:
+    moon run tests/integration/workflows

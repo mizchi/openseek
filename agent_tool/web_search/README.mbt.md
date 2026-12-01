@@ -4,7 +4,9 @@
 citeable source list. The model passes one `query` string; the result is a
 markdown list of sources (`- [title](url) — snippet (published)`), a
 refine-the-query note when the result cap dropped sources, and a standing
-instruction to cite the relevant URLs as markdown links.
+instruction to cite relevant URLs with numbered Markdown footnotes. The answer
+places `[^1]` beside a supported claim and defines `[^1]: [Source title](URL)`
+at the end, reusing the number for repeated references to the same source.
 
 ## Design Rationale
 
@@ -38,7 +40,7 @@ failed search never breaks the turn.
 ## Registration
 
 The tool needs a DeepSeek API key, so it is registered through the
-`extra_tools` seam in `cmd/openseek` rather than the standard registry: a
+`extra_tools` seam in `internal/openseek` rather than the standard registry: a
 DeepSeek-model run reuses the turn's own key, any other provider needs the
 dedicated `--deepseek-api-key`/`$DEEPSEEK` credential, and a run with neither
 simply does not expose the tool.

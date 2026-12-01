@@ -114,12 +114,38 @@ Hosts own every `TextModel`, DOM host, and explicitly supplied
 
 ## Diff editor contract
 
-`DiffEditor` accepts a synchronous `DocumentDiffProvider`. The default line-diff
-provider lives in `viewer/common/diff`. A diff result has
-two distinct inputs:
+`DiffEditor::set_line_widgets` reserves measured blocks after one-based model
+lines. Each `DiffLineWidget` keeps its caller-owned DOM node outside the
+editor; `on_layout(Some((client_left, client_top, width)))` positions the
+host's overlay. The editor does not reparent or replace that DOM. Retaining
+node identity across updates preserves native focus and text selection;
+ResizeObserver updates the existing zone and the paired pane spacers.
+Removing a block, replacing models or disposing detaches its observer and
+wheel handler and reports `None`. Wheel input on ordinary block
+content uses the editor's scroll policy; native textareas and code blocks
+retain wheel input while they can scroll in the requested direction.
 
-- `changes` drive decorations, overview markers, and change navigation; and
-- `additional_alignments` affect geometry only.
+In split layout original blocks stay on the original pane. In unified layout,
+an original block follows its containing deleted hunk; hosts should label the
+original line in their content. Original unchanged lines map to the modified
+side using all provider mappings, including ignored changes. The host must
+retire or remap anchors when source identities change.
+`set_line_action` installs the gutter add-comment affordance with side and
+one-based model line; `None` hides it. The action sits immediately before the
+code content. Hover tracking continues while disabled, so enabling it reveals
+the current target without another pointer movement; scrolling or replacing
+the model clears that target.
+Neither API knows GitHub, drafts, transport or Markdown.
+`with_automatic_inline` lets hosts keep blocks readable
+below a chosen width. The direct public-Viewer preview and focused browser
+test use `runner.html?scenario=diff-line-widgets` and
+`tests/browser/component/diff_line_widgets.spec.js`.
+
+`DiffEditor` accepts a synchronous `DocumentDiffProvider`. The default line-diff
+provider lives in `viewer/common/diff`. Its result contains one ordered
+`changes` list. Each change carries `kind: Visible | Ignored` and a detailed
+line mapping. All changes drive alignment; only Visible changes drive
+decorations, overview markers, Inline deleted blocks, and navigation.
 
 The shared `DiffEditorViewModel` publishes `NoModel`, `Pending`, `Ready`, or
 `Failed`. Model, provider, and option changes rotate a generation. Computation
@@ -141,9 +167,10 @@ DocumentDiff
        -> navigation
 ```
 
-`additional_alignments` is the only renderer-state extension. It is injected
-only into alignment computation and cannot create decorations, overview
-markers, Inline deleted blocks, or navigation targets.
+`DiffState` retains each mapping's kind and projects visible mappings for diff
+features. Ignored mappings enter alignment only. The host recomputes the
+provider result when ignore settings change, restoring complete visible
+changes from the new result.
 
 The kernel exposes stable geometry, managed-zone, viewport-state, render, and
 scroll adapters for this work. Diff features do not access raw `View`,
@@ -152,6 +179,24 @@ scroll adapters for this work. Diff features do not access raw `View`,
 The public terminology is `SideBySide` and `Inline`. The implementation keeps
 no legacy single-column renderer, tail-height compensation, diff-owned
 correction scheduler, or compatibility alias.
+
+MultiDiff hosts use `get_max_scroll_left` and `set_scroll_left` for one outer
+horizontal scrollbar. The offset drives the pane with the larger horizontal
+overflow (Original on a tie); its normal scroll synchronization updates the
+other pane, which clamps at its own limit without feeding that clamp back.
+Repeating the host offset, including during vertical host scrolling, leaves
+both horizontal positions unchanged.
+
+This is a behavior port of VS Code
+[`DiffEditorItemTemplate.setScrollLeft` at `07c20d96`](https://github.com/microsoft/vscode/blob/07c20d96cf3f2cbc8142ac7079ba9048cf7f6134/src/vs/editor/browser/widget/multiDiffEditor/diffEditorItemTemplate.ts#L234-L240).
+The concrete `DiffEditor` API owns pane selection so hosts do not need child
+editor handles. The scope is shared horizontal projection; upstream item
+virtualization and vertical scrolling are outside this port.
+
+| Behavior | Evidence |
+| --- | --- |
+| Either pane may have the larger overflow; equal ranges stay synchronized | `shared horizontal scroll preserves each pane's limit` in `diff_editor_lifecycle.spec.js` (original, modified, equal) |
+| Local clamping, repeated host offsets, overshoot, and reverse scrolling | The same component cases exercise each transition after rendered scroll events |
 
 ## Public surfaces
 
@@ -166,10 +211,56 @@ folding, source reveal, content-size/scroll/model events, and rich document
 features. Its `MarkdownResourceKind` is explicit and is never inferred inside
 the widget.
 
+When `ViewerServices.agent_feedback` enables the resource, selecting rendered
+Markdown opens the shared feedback composer when the selection gesture ends,
+without taking document focus. Clicking the input or pressing Ctrl/Cmd+I focuses
+it. Empty drafts follow new selections; non-empty drafts retain their original
+source target and selected text. Cancelled or submitted selections do not reopen
+on scroll or refocus. The composer follows the active selection endpoint and
+stays within the viewport; Markdown has no gutter add button.
+
+The shared composer keeps **Add** in the host's batch and **Apply** submits
+through its existing service. Selection resolves renderer-emitted node IDs to
+enclosing Markdown source blocks for location. A cross-block selection uses one
+source range covering those blocks. Lists and tables may use their containing
+block; character-accurate rendered-text mapping is not required. The same parse
+produces the IDs, HTML, and source ranges. IDs are transient; feedback stores
+source coordinates and an immutable snapshot of the browser's selected text.
+Hosts use this
+`selected_text` snapshot as the annotation quote instead of expanding it to
+the enclosing source paragraph. File and line coordinates let the agent read
+additional source context when needed. An image-only selection has an empty
+text snapshot; it must not be replaced with unrelated source text.
+Changing content, replacing the model (even at the same URI/version), changing
+the rendered projection, or detaching the viewer retires the pending target.
+
 `DiffEditor` owns the model pair, provider/options, layout, focus, current diff
 state, update event, paired content-height event, and next/previous change
 navigation. The height event is published only after both panes' alignment
 zones commit, so a stacked host never consumes a one-pane intermediate height.
+Hunk actions are host-owned DOM elements installed with
+`set_hunk_action_renderer`; the widget reserves a 24px gutter before both panes'
+line numbers and positions compact actions using both panes' changed
+ranges, including pure deletions, and forwards wheel input to the scroll owner.
+The wrapper carries `data-hovered` while the pointer is over its hunk's rendered
+geometry. Hosts can reveal actions with this signal while keeping the hunk
+overlay transparent to code-selection pointer events.
+`data-hovered-side` records the last hovered pane (`original` or `modified`),
+and `--diff-hunk-hover-left` gives that pane's left edge relative to the wrapper.
+`--diff-hunk-width` gives the wrapper's width for keeping popups within the hunk.
+Inline uses the unified hunk's left edge. The anchor follows pane resizing and
+stays stable while interacting with an action or popup, including focus restored
+after an action rerender.
+The renderer returns a focusable action root and must tolerate being called
+again after diff or layout changes. Review coverage remains host policy.
+Manual scrolling selects the hunk nearest the viewport center without moving
+the cursor. Outer-scroll hosts use `get_hunk_viewport_bounds` and `select_hunk`
+to maintain one global selection. Navigation continues from that selection;
+explicit cursor movement restores cursor-relative navigation.
+Pane gutters reserve 16px for Markdown-comment folding only when
+`render_markdown_comments` is enabled. Source-only diff panes reclaim that
+space; enabled Feedback independently reserves its own control lane.
+
 It is readonly; moves, hide-unchanged, revert, editing, and the full accessible
 diff viewer are outside the current scope.
 

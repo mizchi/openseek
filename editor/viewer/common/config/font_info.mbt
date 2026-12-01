@@ -59,13 +59,14 @@ fn golden_line_height_ratio_for_platform(platform : FontPlatform) -> Double {
 ///|
 /// Monaco `EDITOR_FONT_DEFAULTS` (with `DEFAULT_MAC_FONT_FAMILY` /
 /// `DEFAULT_WINDOWS_FONT_FAMILY` / `DEFAULT_LINUX_FONT_FAMILY`).
+#derive(Eq, Debug)
 pub struct EditorFontDefaults {
   font_family : String
   font_weight : String
   font_size : Double
   line_height : Double
   letter_spacing : Double
-} derive(Eq, Debug)
+}
 
 ///|
 pub let editor_font_defaults : EditorFontDefaults = editor_font_defaults_for_platform(
@@ -95,6 +96,7 @@ fn editor_font_defaults_for_platform(
 ///|
 /// Monaco `BareFontInfo`: the requested font settings, with the line height
 /// already resolved through the golden-ratio/em/minimum rules.
+#derive(Eq, Debug)
 pub struct BareFontInfo {
   pixel_ratio : Double
   font_family : String
@@ -102,9 +104,9 @@ pub struct BareFontInfo {
   font_size : Double
   font_feature_settings : String
   font_variation_settings : String
-  line_height : Int
+  line_height : Int32
   letter_spacing : Double
-} derive(Eq, Debug)
+}
 
 ///|
 /// Monaco `BareFontInfo._create`: `lineHeight == 0` derives the golden-ratio
@@ -205,7 +207,7 @@ fn wrap_in_quotes(font_family : String) -> String {
 /// weights, but retaining prefix/sign handling prevents raw strings such as
 /// `0500` or `500suffix` from leaking into CSS variation syntax.
 fn parse_decimal_prefix(value : String) -> String {
-  let view = value.view()
+  let view = value.clamped_view()
   let index = for index = 0; index < value.length(); {
     let code = view.unsafe_get(index).to_int()
     if is_ecmascript_whitespace(code) {
@@ -248,7 +250,7 @@ fn parse_decimal_prefix(value : String) -> String {
 ///|
 /// Leading whitespace accepted by ECMAScript `StringNumericLiteral`, which is
 /// what `parseInt` trims before reading its optional sign and decimal prefix.
-fn is_ecmascript_whitespace(code : Int) -> Bool {
+fn is_ecmascript_whitespace(code : Int32) -> Bool {
   (code >= 0x0009 && code <= 0x000D) ||
   code == 0x0020 ||
   code == 0x00A0 ||
@@ -266,6 +268,7 @@ fn is_ecmascript_whitespace(code : Int) -> Bool {
 /// Monaco `FontInfo`: the bare settings plus the widths measured from the
 /// DOM (`FontMeasurements`). `is_trusted` is `false` for estimated readings
 /// (never measured, or measured while the web font was still loading).
+#derive(Eq, Debug)
 pub(all) struct FontInfo {
   pixel_ratio : Double
   font_family : String
@@ -273,7 +276,7 @@ pub(all) struct FontInfo {
   font_size : Double
   font_feature_settings : String
   font_variation_settings : String
-  line_height : Int
+  line_height : Int32
   letter_spacing : Double
   is_trusted : Bool
   is_monospace : Bool
@@ -284,7 +287,7 @@ pub(all) struct FontInfo {
   middot_width : Double
   wsmiddot_width : Double
   max_digit_width : Double
-} derive(Eq, Debug)
+}
 
 ///|
 /// An estimated `FontInfo` for a `BareFontInfo` that has not been measured

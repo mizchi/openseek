@@ -87,7 +87,7 @@ impl @language.HoverProvider for ComputerHoverProvider with fn provide_hover(
 
 ///|
 priv struct RecordingHoverProvider {
-  calls : Ref[Int]
+  calls : Ref[Int32]
   seen_token : Ref[@language.CancellationToken?]
 }
 
@@ -218,7 +218,7 @@ async fn run_hover_test_tasks_concurrently(
 
 ///|
 priv struct SuspendedHoverParticipant {
-  ordinal_value : Int
+  ordinal_value : Int32
   text : String
   started : @async.Semaphore
   release_gate : @async.Semaphore
@@ -234,9 +234,7 @@ fn SuspendedHoverParticipant::hover_participant_handle(
     _token,
   ) => {
     self.started.release()
-    self.release_gate.acquire() catch {
-      _ => return []
-    }
+    self.release_gate.acquire()
     self.finished.val = true
     [
       MarkdownHover(
@@ -253,18 +251,18 @@ async test "async-each skips participants without an async callback" {
   let computer : ContentHoverComputer = {
     participants: [HoverParticipantHandle(10, _ctx => [])],
   }
-  let runner_called = Ref(false)
+  let mut runner_called = false
   let emitted = Ref(0)
   computer.compute_async_each(
     computer_test_model(),
     async_test_anchor(),
     run_tasks=tasks => {
-      runner_called.val = true
+      runner_called = true
       assert_true(tasks.is_empty())
     },
     emit=_parts => emitted.val += 1,
   )
-  assert_true(runner_called.val)
+  assert_true(runner_called)
   assert_eq(emitted.val, 0)
 }
 

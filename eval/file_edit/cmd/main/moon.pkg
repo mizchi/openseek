@@ -1,9 +1,9 @@
 import {
-  "bobzhang/openseek/deepseek",
-  "bobzhang/openseek/eval/file_edit/harness",
-  "moonbitlang/async",
+  "moonbitlang/openseek/deepseek",
+  "moonbitlang/openseek/eval/file_edit/harness",
   "moonbitlang/core/argparse",
-  "bobzhang/openseek/cli",
+  "moonbitlang/openseek/cli",
+  "moonbitlang/openseek/internal/openseek/options",
 }
 
 warnings = "+unnecessary_annotation"

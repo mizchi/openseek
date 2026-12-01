@@ -1,11 +1,8 @@
 
-/* ---------- narrow (phone) layout ---------- */
-/* One breakpoint for the whole app; it must match NarrowBreakpoint in
-   frontend/model.mbt, whose flag drives the behavior half of these
-   rules (the drawer's default, the file panel's drill-down). */
+/* The shell's 760px breakpoint must match NarrowBreakpoint in frontend/model.mbt
+   for drawer and file-panel drill-down behavior. Components have their own queries. */
 
-/* The open drawer's dimmed backdrop; the view renders it only on the
-   narrow layout, so it needs no media query. A tap closes the drawer. */
+/* The view renders this backdrop only in narrow layouts; no media query is needed. */
 .sidebar-backdrop {
   position: fixed;
   inset: 0;
@@ -26,31 +23,20 @@
 }
 
 @media (max-width: 760px) {
-  .app {
-    --app-header-height: 52px;
-  }
-
-  .quick-open-backdrop {
-    padding: 16px;
-  }
   .quick-open-list {
     max-height: calc(100vh - 116px);
   }
   .quick-open-row-text {
     align-items: stretch;
     flex-direction: column;
-    gap: 2px;
+    gap: var(--space-1);
   }
   .quick-open-name {
     max-width: 100%;
   }
 
-  /* The sidebar leaves the grid and overlays it as a drawer; the
-     content column always has the full width. */
   .app {
     --sidebar-column-width: 0px;
-    --sidebar-toggle-size: 44px;
-    --topbar-inline-padding: 12px;
     grid-template-columns: minmax(0, 1fr);
   }
   .app.sidebar-collapsed {
@@ -72,9 +58,6 @@
     transform: translateX(-100%);
   }
 
-  /* The topbar keeps only what a phone needs: the toggle, the title,
-     the run state. The workspace chip and the counters live in the
-     composer/settings anyway. */
   .topbar-title {
     max-width: 38%;
   }
@@ -85,12 +68,10 @@
   .activity-row {
     padding-left: 0;
   }
-  .composer-controls {
+  .composer-toolbar {
     flex-wrap: wrap;
   }
 
-  /* The files panel covers the whole app instead of splitting the
-     content; the conversation keeps the full width underneath. */
   .content.panel-open,
   .content.panel-open.panel-expanded {
     grid-template-columns: minmax(0, 1fr) 0;
@@ -124,6 +105,9 @@
     border-top: 0;
     border-left: 0;
   }
+  .editor:not(.tree-open) .file-tree-pane {
+    display: none;
+  }
   .editor-resize-handle,
   .sidebar-resize-handle,
   .tree-resize-handle {
@@ -131,65 +115,56 @@
   }
   /* The panel already covers the viewport on phones, so expand/restore has no
      distinct action there. */
-  .panel-expand {
+  .editor-tabsbar > .panel-expand {
     display: none;
   }
 
-  /* Settings and Skills: one column — label and description above,
-     the control below at full width. */
-  .setting-row {
-    flex-direction: column;
+  /* Errors stay below the header so a failed send leaves its restored draft
+     and retry controls visible. Bound a group of errors as well as each one. */
+  .notifications.corner-bottom-right,
+  .notifications.corner-bottom-left,
+  .notifications.corner-top-right,
+  .notifications.corner-top-left {
+    top: calc(var(--topbar-height) + 8px);
+    right: 12px;
+    bottom: auto;
+    left: 12px;
+    max-width: none;
+    max-height: min(280px, 40dvh);
     align-items: stretch;
-    gap: 8px;
-  }
-  .setting-control {
-    width: 100%;
-    justify-content: flex-start;
-  }
-  .settings-page,
-  .skills-page {
-    padding: calc(var(--topbar-height) + 24px) 16px 24px;
   }
 
-  /* Touch targets at 44px and 16px fields — a smaller font makes iOS
-     zoom the whole page when a field takes focus. */
-  input,
-  textarea,
-  .setting-control input,
-  .setting-select-button,
-  .composer textarea {
-    font-size: var(--font-size-lg);
+  .portal-inner {
+    padding: var(--space-7) var(--space-7);
   }
-  .topbar,
-  .sidebar-header,
-  .editor-tabsbar {
-    height: var(--topbar-height);
+  .portal-card {
+    margin-top: var(--space-7);
+    padding: var(--space-7);
+    align-items: stretch;
   }
-  .panel-toggle {
-    min-width: 44px;
-    min-height: 44px;
-  }
-  .button,
   .portal-button-link {
-    min-height: 44px;
-    padding-top: 10px;
-    padding-bottom: 10px;
+    text-align: center;
+    padding: 1rem var(--space-6);
   }
-  .conversation-row,
-  .section-primary-action,
-  .sidebar-button {
+  .portal-card > button {
+    min-height: 48px;
+  }
+  .console-account-action {
     min-height: 44px;
+  }
+  .composer-inner {
+    --composer-control-size: max(2.25rem, 36px);
+  }
+  .composer-input > textarea {
+    font-size: max(var(--font-size-md), 16px);
   }
 
-  /* Portal: the header wraps instead of overflowing. */
   .portal-header {
     flex-wrap: wrap;
-    gap: 10px;
+    gap: var(--space-5);
   }
 }
 
-/* Keep status changes visible without forcing motion on users who disable it
-   at the operating-system level. Static shape and color still show each state. */
 @media (prefers-reduced-motion: reduce) {
   :root {
     --drawer-duration: 0ms;
@@ -198,7 +173,6 @@
   .pending-steer-state,
   .queued-input-state.pending,
   .subrun-mark,
-  .composer-running-mark,
   .notification,
   .update-progress-fill.indeterminate,
   .msg,

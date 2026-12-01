@@ -17,19 +17,21 @@ pub fn create_editor_page_position(@dom.Element) -> EditorPagePosition
 // Errors
 
 // Types and methods
+#derive(Eq, @debug.Debug)
 pub(all) struct ClientCoordinates {
   client_x : Double
   client_y : Double
-} derive(Eq, @debug.Debug)
+}
 pub fn ClientCoordinates::equal(Self, Self) -> Bool
 pub fn ClientCoordinates::not_equal(Self, Self) -> Bool
 pub fn ClientCoordinates::to_page_coordinates(Self) -> PageCoordinates
 pub fn ClientCoordinates::to_repr(Self) -> @debug.Repr
 
+#derive(Eq, @debug.Debug)
 pub struct CoordinatesRelativeToEditor {
   x : Double
   y : Double
-} derive(Eq, @debug.Debug)
+}
 pub fn CoordinatesRelativeToEditor::equal(Self, Self) -> Bool
 pub fn CoordinatesRelativeToEditor::not_equal(Self, Self) -> Bool
 pub fn CoordinatesRelativeToEditor::to_repr(Self) -> @debug.Repr
@@ -39,9 +41,9 @@ pub struct EditorDomMouseEvent {
   left_button : Bool
   middle_button : Bool
   right_button : Bool
-  buttons : Int
+  buttons : Int32
   target : @dom.Element?
-  mut detail : Int
+  mut detail : Int32
   posx : Double
   posy : Double
   ctrl_key : Bool
@@ -58,7 +60,7 @@ pub fn EditorDomMouseEvent::EditorDomMouseEvent(@dom.MouseEvent, Bool, @dom.Elem
 pub fn EditorDomMouseEvent::editor_pos(Self) -> EditorPagePosition
 pub fn EditorDomMouseEvent::prevent_default(Self) -> Unit
 pub fn EditorDomMouseEvent::relative_pos(Self) -> CoordinatesRelativeToEditor
-pub fn EditorDomMouseEvent::set_detail(Self, Int) -> Unit
+pub fn EditorDomMouseEvent::set_detail(Self, Int32) -> Unit
 pub fn EditorDomMouseEvent::stop_propagation(Self) -> Unit
 
 pub(all) struct EditorMouseEvent {
@@ -73,14 +75,15 @@ pub fn EditorMouseEventFactory::on_mouse_down(Self, @dom.Element, (EditorDomMous
 pub fn EditorMouseEventFactory::on_mouse_leave(Self, @dom.Element, (EditorDomMouseEvent) -> Unit) -> @common.Disposable
 pub fn EditorMouseEventFactory::on_mouse_move(Self, @dom.Element, (EditorDomMouseEvent) -> Unit) -> @common.Disposable
 pub fn EditorMouseEventFactory::on_mouse_up(Self, @dom.Element, (EditorDomMouseEvent) -> Unit) -> @common.Disposable
-pub fn EditorMouseEventFactory::on_pointer_down(Self, @dom.Element, (EditorDomMouseEvent, Int) -> Unit) -> @common.Disposable
+pub fn EditorMouseEventFactory::on_pointer_down(Self, @dom.Element, (EditorDomMouseEvent, Int32) -> Unit) -> @common.Disposable
 
+#derive(Eq, @debug.Debug)
 pub struct EditorPagePosition {
   x : Double
   y : Double
   width : Double
   height : Double
-} derive(Eq, @debug.Debug)
+}
 pub fn EditorPagePosition::equal(Self, Self) -> Bool
 pub fn EditorPagePosition::not_equal(Self, Self) -> Bool
 pub fn EditorPagePosition::to_repr(Self) -> @debug.Repr
@@ -88,30 +91,31 @@ pub fn EditorPagePosition::to_repr(Self) -> @debug.Repr
 type GlobalEditorPointerMoveMonitor
 pub fn GlobalEditorPointerMoveMonitor::GlobalEditorPointerMoveMonitor(@dom.Element) -> Self
 pub fn GlobalEditorPointerMoveMonitor::dispose(Self) -> Unit
-pub fn GlobalEditorPointerMoveMonitor::start_monitoring(Self, @dom.Element, Int, Int, (EditorDomMouseEvent) -> Unit, (@dom.Event?) -> Unit) -> Unit
+pub fn GlobalEditorPointerMoveMonitor::start_monitoring(Self, @dom.Element, Int32, Int32, (EditorDomMouseEvent) -> Unit, (@dom.Event?) -> Unit) -> Unit
 pub fn GlobalEditorPointerMoveMonitor::stop_monitoring(Self) -> Unit
 
 pub(all) enum MouseTarget {
-  MouseTargetUnknown(element~ : @dom.Element?, mouse_column~ : Int, position~ : @common.Position?, range~ : @common.Range?)
-  MouseTargetMargin(type_~ : MouseTargetType, element~ : @dom.Element?, mouse_column~ : Int, position~ : @common.Position, range~ : @common.Range, detail~ : MouseTargetMarginData)
-  MouseTargetViewZone(type_~ : MouseTargetType, element~ : @dom.Element?, mouse_column~ : Int, position~ : @common.Position, range~ : @common.Range, detail~ : MouseTargetViewZoneData)
-  MouseTargetContentText(element~ : @dom.Element?, mouse_column~ : Int, position~ : @common.Position, range~ : @common.Range, detail~ : MouseTargetContentTextData)
-  MouseTargetContentEmpty(element~ : @dom.Element?, mouse_column~ : Int, position~ : @common.Position, range~ : @common.Range, detail~ : MouseTargetContentEmptyData)
-  MouseTargetContentWidget(element~ : @dom.Element?, mouse_column~ : Int, detail~ : String)
-  MouseTargetScrollbar(element~ : @dom.Element?, mouse_column~ : Int, position~ : @common.Position, range~ : @common.Range)
-  MouseTargetOverlayWidget(element~ : @dom.Element?, mouse_column~ : Int, detail~ : String)
-  MouseTargetOutsideEditor(mouse_column~ : Int, position~ : @common.Position, range~ : @common.Range, outside_position~ : OutsidePosition, outside_distance~ : Double)
+  MouseTargetUnknown(element~ : @dom.Element?, mouse_column~ : Int32, position~ : @common.Position?, range~ : @common.Range?)
+  MouseTargetMargin(type_~ : MouseTargetType, element~ : @dom.Element?, mouse_column~ : Int32, position~ : @common.Position, range~ : @common.Range, detail~ : MouseTargetMarginData)
+  MouseTargetViewZone(type_~ : MouseTargetType, element~ : @dom.Element?, mouse_column~ : Int32, position~ : @common.Position, range~ : @common.Range, detail~ : MouseTargetViewZoneData)
+  MouseTargetContentText(element~ : @dom.Element?, mouse_column~ : Int32, position~ : @common.Position, range~ : @common.Range, detail~ : MouseTargetContentTextData)
+  MouseTargetContentEmpty(element~ : @dom.Element?, mouse_column~ : Int32, position~ : @common.Position, range~ : @common.Range, detail~ : MouseTargetContentEmptyData)
+  MouseTargetContentWidget(element~ : @dom.Element?, mouse_column~ : Int32, detail~ : String)
+  MouseTargetScrollbar(element~ : @dom.Element?, mouse_column~ : Int32, position~ : @common.Position, range~ : @common.Range)
+  MouseTargetOverlayWidget(element~ : @dom.Element?, mouse_column~ : Int32, detail~ : String)
+  MouseTargetOutsideEditor(mouse_column~ : Int32, position~ : @common.Position, range~ : @common.Range, outside_position~ : OutsidePosition, outside_distance~ : Double)
 }
 pub fn MouseTarget::element(Self) -> @dom.Element?
-pub fn MouseTarget::mouse_column(Self) -> Int
+pub fn MouseTarget::mouse_column(Self) -> Int32
 pub fn MouseTarget::position(Self) -> @common.Position?
 pub fn MouseTarget::range(Self) -> @common.Range?
 pub fn MouseTarget::type_(Self) -> MouseTargetType
 
+#derive(Eq, @debug.Debug)
 pub(all) struct MouseTargetContentEmptyData {
   is_after_lines : Bool
   horizontal_distance_to_text : Double?
-} derive(Eq, @debug.Debug)
+}
 pub fn MouseTargetContentEmptyData::equal(Self, Self) -> Bool
 pub fn MouseTargetContentEmptyData::not_equal(Self, Self) -> Bool
 pub fn MouseTargetContentEmptyData::to_repr(Self) -> @debug.Repr
@@ -121,17 +125,19 @@ pub(all) struct MouseTargetContentTextData {
   injected_text : @view_model.InjectedText?
 }
 
+#derive(Eq, @debug.Debug)
 pub(all) struct MouseTargetMarginData {
   is_after_lines : Bool
   glyph_margin_left : Double
   glyph_margin_width : Double
   line_numbers_width : Double
   offset_x : Double
-} derive(Eq, @debug.Debug)
+}
 pub fn MouseTargetMarginData::equal(Self, Self) -> Bool
 pub fn MouseTargetMarginData::not_equal(Self, Self) -> Bool
 pub fn MouseTargetMarginData::to_repr(Self) -> @debug.Repr
 
+#derive(Eq, @debug.Debug)
 pub(all) enum MouseTargetType {
   Unknown
   Textarea
@@ -147,28 +153,30 @@ pub(all) enum MouseTargetType {
   Scrollbar
   OverlayWidget
   OutsideEditor
-} derive(Eq, @debug.Debug)
+}
 pub fn MouseTargetType::equal(Self, Self) -> Bool
 pub fn MouseTargetType::not_equal(Self, Self) -> Bool
 pub fn MouseTargetType::to_repr(Self) -> @debug.Repr
 
+#derive(Eq, @debug.Debug)
 pub(all) struct MouseTargetViewZoneData {
   view_zone_id : String
   position_before : @common.Position?
   position_after : @common.Position?
   position : @common.Position
-  after_line_number : Int
-} derive(Eq, @debug.Debug)
+  after_line_number : Int32
+}
 pub fn MouseTargetViewZoneData::equal(Self, Self) -> Bool
 pub fn MouseTargetViewZoneData::not_equal(Self, Self) -> Bool
 pub fn MouseTargetViewZoneData::to_repr(Self) -> @debug.Repr
 
+#derive(Eq, @debug.Debug)
 pub(all) enum OutsidePosition {
   Above
   Below
   Left
   Right
-} derive(Eq, @debug.Debug)
+}
 pub fn OutsidePosition::equal(Self, Self) -> Bool
 pub fn OutsidePosition::not_equal(Self, Self) -> Bool
 pub fn OutsidePosition::to_repr(Self) -> @debug.Repr
@@ -178,10 +186,11 @@ pub fn OverlayWidget::get_dom_node(Self) -> @dom.Element
 pub fn OverlayWidget::get_id(Self) -> String
 pub fn OverlayWidget::unmanaged(String, @dom.Element) -> Self
 
+#derive(Eq, @debug.Debug)
 pub(all) struct PageCoordinates {
   x : Double
   y : Double
-} derive(Eq, @debug.Debug)
+}
 pub fn PageCoordinates::equal(Self, Self) -> Bool
 pub fn PageCoordinates::not_equal(Self, Self) -> Bool
 pub fn PageCoordinates::to_client_coordinates(Self) -> ClientCoordinates
@@ -193,12 +202,12 @@ pub(all) struct PartialEditorMouseEvent {
 }
 
 pub(all) struct ViewZone {
-  mut after_line_number : Int
-  mut after_column : Int?
+  mut after_line_number : Int32
+  mut after_column : Int32?
   mut after_column_affinity : @model.PositionAffinity?
   mut show_in_hidden_areas : Bool?
   mut ignore_hidden_area_source : String?
-  mut ordinal : Int?
+  mut ordinal : Int32?
   mut suppress_mouse_down : Bool?
   mut height_in_lines : Double?
   mut height_in_px : Double?
@@ -209,7 +218,7 @@ pub(all) struct ViewZone {
   mut on_dom_node_layout : ((Bool, Double) -> Unit raise)?
   mut on_computed_height : ((Double) -> Unit raise)?
 }
-pub fn ViewZone::ViewZone(Int, @dom.Element, after_column? : Int, after_column_affinity? : @model.PositionAffinity, show_in_hidden_areas? : Bool, ignore_hidden_area_source? : String, ordinal? : Int, suppress_mouse_down? : Bool, height_in_lines? : Double, height_in_px? : Double, min_width_in_px? : Double, margin_dom_node? : @dom.Element, on_dom_node_top? : (Double) -> Unit raise, on_dom_node_layout? : (Bool, Double) -> Unit raise, on_computed_height? : (Double) -> Unit raise) -> Self
+pub fn ViewZone::ViewZone(Int32, @dom.Element, after_column? : Int32, after_column_affinity? : @model.PositionAffinity, show_in_hidden_areas? : Bool, ignore_hidden_area_source? : String, ordinal? : Int32, suppress_mouse_down? : Bool, height_in_lines? : Double, height_in_px? : Double, min_width_in_px? : Double, margin_dom_node? : @dom.Element, on_dom_node_top? : (Double) -> Unit raise, on_dom_node_layout? : (Bool, Double) -> Unit raise, on_computed_height? : (Double) -> Unit raise) -> Self
 
 type ViewZoneChangeAccessor
 pub fn ViewZoneChangeAccessor::add_zone(Self, ViewZone) -> String

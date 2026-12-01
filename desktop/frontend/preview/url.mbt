@@ -16,15 +16,8 @@ fn ascii_lower(text : String) -> String {
 /// The authority part of an http(s) URL: everything between `scheme://` and
 /// the first `/`, `?`, or `#`. `None` for any other scheme.
 fn authority_of(url : String) -> String? {
-  let lower = ascii_lower(url)
-  let offset = if lower.has_prefix("http://") {
-    "http://".length()
-  } else if lower.has_prefix("https://") {
-    "https://".length()
-  } else {
-    return None
-  }
-  Some(head_of(url.view(start_offset=offset)))
+  guard url =~ (re"^(?i:https?)://", after~) else { return None }
+  Some(head_of(after))
 }
 
 ///|
@@ -32,9 +25,9 @@ fn authority_of(url : String) -> String? {
 /// and port. An IPv6 literal keeps its brackets (`[::1]`).
 pub fn host_of(url : String) -> String? {
   guard authority_of(url) is Some(authority) else { return None }
-  let host_port = match authority.split("@").collect() {
-    [.., after] => after.to_owned()
-    [] => authority
+  let host_port = match authority.rev_split_once("@") {
+    Some((_, after)) => after.to_owned()
+    None => authority
   }
   if host_port.has_prefix("[") {
     // An IPv6 literal's colons are not a port separator.
@@ -54,11 +47,8 @@ pub fn host_of(url : String) -> String? {
 }
 
 ///|
-/// Whether the URL is a web page — the only thing a Browser tab's native
-/// view can host. Anything else (mailto:, file:, vscode:, …) belongs to the
-/// system's own handler. A bare scheme (`http://`) is not a page: the host
-/// rejects hostless URLs, and rejecting them here keeps the page state from
-/// committing a URL no view will ever load.
+/// Whether the URL is an HTTP(S) page with a host. Used to route web links
+/// into the dock; file clicks have their own editor/browser routing.
 pub fn is_web_url(url : String) -> Bool {
   host_of(url) is Some(host) && !host.is_empty()
 }
@@ -76,7 +66,7 @@ fn document_of(url : String) -> String {
 
 ///|
 /// One decimal IPv4 octet's value, or `None` when the text is not one.
-fn octet_value(text : StringView) -> Int? {
+fn octet_value(text : StringView) -> Int32? {
   guard all_digits(text) && text.length() <= 3 else { return None }
   let value = for ch in text; value = 0 {
     continue value * 10 + (ch.to_int() - '0'.to_int())
@@ -98,7 +88,7 @@ fn octet_value(text : StringView) -> Int? {
 fn is_loopback_ipv4(host : String) -> Bool {
   match host.split(".").collect() {
     [first, second, third, fourth] =>
-      octet_value(first) == Some(127) &&
+      octet_value(first) is Some(127) &&
       octet_value(second) is Some(_) &&
       octet_value(third) is Some(_) &&
       octet_value(fourth) is Some(_)
@@ -139,26 +129,25 @@ fn head_of(text : StringView) -> String {
 }
 
 ///|
-/// What the address bar's draft navigates to: an explicit http(s) URL as
-/// typed; a bare host (with an optional `:port` and path) gets a scheme
-/// prefixed — `http://` for loopback hosts, `https://` otherwise. Anything
-/// else (other schemes, spaces, empty, a hostless URL) is not navigable —
-/// the result must pass `is_web_url`, so a committed draft is always one
-/// the host will accept.
+/// Accept explicit HTTP(S) and file URLs. A bare host gets a scheme prefix:
+/// HTTP for loopback hosts, HTTPS otherwise. File URLs retain spaces and
+/// escaped characters for the native browser to parse.
 pub fn normalize_url(input : String) -> String? {
   let trimmed = input.trim().to_owned()
   if trimmed.is_empty() {
     return None
   }
+  if @uri.is_file_url(trimmed) {
+    return Some(trimmed)
+  }
   if trimmed.contains_any(chars=" \t") {
     return None
   }
-  let lower = ascii_lower(trimmed)
-  let candidate = if lower.has_prefix("http://") || lower.has_prefix("https://") {
+  let candidate = if trimmed =~ re"^(?i:https?)://" {
     trimmed
   } else {
     // A colon before any slash is either a port (digits) or a foreign scheme.
-    match head_of(trimmed.view()).split(":").collect() {
+    match head_of(trimmed.clamped_view()).split(":").collect() {
       [_] => ()
       [_, port] if all_digits(port) => ()
       _ => return None

@@ -1,38 +1,47 @@
 ///|
-fn Completion::view(self : Completion, emit : @cmd.Emit[Msg]) -> @html.Html {
+fn Completion::view(
+  locale~ : @i18n.Locale = English,
+  self : Completion,
+  emit : @cmd.Emit[Msg],
+) -> @html.Html {
+  ignore(locale)
   let hint = match self.kind {
-    SlashCommands => "Commands"
-    SkillMentions => "Skills"
-    Symbols => "Symbols"
-    Files => "Files"
+    SlashCommands => ui(locale, CommandsLabel)
+    SkillMentions => ui(locale, SkillsLabel)
+    Symbols => ui(locale, SymbolsLabel)
+    Files => ui(locale, FilesLabel)
   }
-  let rows : Array[CompletionRow] = []
-  for _, item in self.menu {
-    rows.push({ label: item.label, detail: item.detail, })
-  }
+  let rows : Array[CompletionRow] = [
+    for _, item in self.menu => { label: item.label, detail: item.detail, }
+  ]
   CompletionView::{
     rows,
     selected: self.menu.selected(),
     hint,
     empty: if self.menu.loading() {
-      "Searching…"
+      ui(locale, SearchingLabel)
     } else if self.kind is Files {
-      "No files"
+      ui(locale, NoFiles)
     } else {
-      "No symbols"
+      ui(locale, NoSymbols)
     },
-  }.render(index => emit(CompletionPick(index)))
+  }.render(locale~, index => emit(CompletionPick(index)))
 }
 
 ///|
 /// Render the permanent mention tray. Keeping it mounted when empty preserves
 /// the textarea's positional DOM identity.
-fn Draft::mention_chips(
-  self : Draft,
+fn Entry::mention_chips(
+  locale~ : @i18n.Locale = English,
+  self : Entry,
   emit : @cmd.Emit[Msg],
+  disabled~ : Bool,
 ) -> Array[@html.Html] {
   let chips : Array[@html.Html] = []
-  for index, mention in self.mentions {
+  for index, mention in self.draft.mentions {
+    if mention.ref_ is @mention_context.ReviewChanges(_) {
+      continue
+    }
     let target = @mention_context.target(mention.ref_)
     chips.push(
       MentionChip::{
@@ -40,12 +49,20 @@ fn Draft::mention_chips(
         label: @mention_context.label(mention.ref_),
         title: if mention.ref_ is @mention_context.Annotation(comment~, ..) {
           comment
+        } else if mention.ref_ is @mention_context.BrowserAnnotation(element~) {
+          element.url + "\n" + element.selector.unwrap_or(element.tag)
+        } else if mention.ref_ is @mention_context.SemanticSearch(reference) {
+          "Open semantic search with \{reference.matches.length()} matches"
+        } else if mention.ref_
+          is @mention_context.OfficeSelection(materialized~) {
+          @mention_context.office_selection_title(materialized)
         } else if target is Some(target) {
-          "Jump to \{target.file}"
+          dynamic_text(locale, DJump(target.file.to_string()))
         } else {
           @mention_context.label(mention.ref_)
         },
-        jump: if target is Some(_) {
+        jump: if target is Some(_) ||
+          mention.ref_ is @mention_context.SemanticSearch(_) {
           Some(emit(MentionJumped(index)))
         } else {
           None
@@ -53,8 +70,31 @@ fn Draft::mention_chips(
         remove: Some(
           (emit(MentionRemoved(index)), @icons.icon(@icons.icon_close)),
         ),
-      }.render(),
+      }.render(locale~, disabled~),
     )
+  }
+  for request in self.attachment_requests {
+    if request.phase is AttachmentStaged(name~) {
+      chips.push(
+        MentionChip::{
+          glyph: @mention_context.glyph(@mention_context.File(path=name)),
+          label: name,
+          title: name,
+          jump: None,
+          remove: Some(
+            (
+              emit(
+                AttachmentCancelled(self.identity(), request.root, request.id),
+              ),
+              @icons.icon(@icons.icon_close),
+            ),
+          ),
+        }.render(locale~, disabled~),
+      )
+    }
+  }
+  if self.review_changes().length() > 0 {
+    chips.push(self.changes_chip(locale~, emit, disabled~))
   }
   chips
 }
@@ -69,58 +109,71 @@ fn GoalInput::first_line(_self : GoalInput, text : String) -> String {
 }
 
 ///|
-/// Render the stable standing-goal row. All user operations leave the package
-/// as owner-bound actions instead of dispatching root messages directly.
+/// Render the standing-goal row, or nothing when no goal stands. All user
+/// operations leave the package as owner-bound actions instead of dispatching
+/// root messages directly.
 fn GoalInput::view(
+  locale~ : @i18n.Locale = English,
   self : GoalInput,
   identity : Identity,
   action_emit : @cmd.Emit[Action],
-) -> @html.Html {
+) -> @html.Html? {
+  ignore(locale)
   if self.draft is Some(_) {
-    return @html.div(class="composer-goal editing", [
-      @html.span(class="composer-notice-icon", @icons.icon(@icons.icon_target)),
-      @html.span(
-        class="composer-goal-text",
-        "You're editing this conversation's standing goal.",
-      ),
-      @html.button(
-        id="goal-cancel",
-        class="composer-goal-action",
-        type_="button",
-        title="Stop editing the standing goal — the goal itself is left alone (Esc)",
-        on_click=action_emit(GoalCancelled(identity~)),
-        @icons.icon(@icons.icon_close),
-      ),
-    ])
+    return Some(
+      @html.div(class="composer-context-row composer-goal editing", [
+        @html.span(
+          class="composer-notice-icon",
+          @icons.icon(@icons.icon_target),
+        ),
+        @html.span(class="composer-goal-text", ui(locale, EditingGoal)),
+        @html.button(
+          id="goal-cancel",
+          class="composer-goal-action",
+          type_="button",
+          title=ui(locale, CancelGoalEditing),
+          on_click=action_emit(GoalCancelled(identity~)),
+          @icons.icon(@icons.icon_close),
+        ),
+      ]),
+    )
   }
   let (row_class, text, title, editable) = if self.pending is Some(pending) {
     match pending {
       GoalSetting(text) =>
         (
-          "composer-goal pending",
-          "Setting goal: \{self.first_line(text)}",
+          "composer-context-row composer-goal pending",
+          dynamic_text(locale, DSettingGoal(self.first_line(text).to_string())),
           text,
           true,
         )
       GoalClearing =>
         (
-          "composer-goal pending", "Clearing goal…", "Waiting for the engine to record it",
+          "composer-context-row composer-goal pending",
+          ui(locale, ClearingGoal),
+          ui(locale, WaitingEngine),
           false,
         )
     }
   } else {
-    guard self.standing is Some(goal) else {
-      return @html.div(class="composer-goal hidden", "")
-    }
+    guard self.standing is Some(goal) else { return None }
     if goal.blocked is Some(reason) {
       (
-        "composer-goal blocked",
-        "Goal blocked: \{self.first_line(reason)}",
-        "Goal: \{goal.text}\n\nBlocked: \{reason}",
+        "composer-context-row composer-goal blocked",
+        dynamic_text(locale, DGoalBlocked(self.first_line(reason).to_string())),
+        dynamic_text(
+          locale,
+          DGoalBlockedDetails(goal.text.to_string(), reason.to_string()),
+        ),
         true,
       )
     } else {
-      ("composer-goal", "Goal: \{self.first_line(goal.text)}", goal.text, true)
+      (
+        "composer-context-row composer-goal",
+        dynamic_text(locale, DGoal(self.first_line(goal.text).to_string())),
+        goal.text,
+        true,
+      )
     }
   }
   let edit : Array[@html.Html] = if editable {
@@ -128,33 +181,39 @@ fn GoalInput::view(
       @html.button(
         class="composer-goal-action",
         type_="button",
-        title="Edit the standing goal",
+        title=ui(locale, EditGoal),
         on_click=action_emit(GoalEditStarted(identity~)),
-        "Edit",
+        ui(locale, EditLabel),
       ),
     ]
   } else {
     []
   }
-  @html.div(
-    class=row_class,
-    [
-      @html.span(class="composer-notice-icon", @icons.icon(@icons.icon_target)),
-      @html.span(class="composer-goal-text", title~, text),
-      ..edit,
-      @html.button(
-        class="composer-goal-action",
-        type_="button",
-        title="Clear the standing goal",
-        on_click=action_emit(GoalCleared(identity~)),
-        @icons.icon(@icons.icon_close),
-      ),
-    ],
+  Some(
+    @html.div(
+      class=row_class,
+      [
+        @html.span(
+          class="composer-notice-icon",
+          @icons.icon(@icons.icon_target),
+        ),
+        @html.span(class="composer-goal-text", title~, text),
+        ..edit,
+        @html.button(
+          class="composer-goal-action",
+          type_="button",
+          title=ui(locale, ClearGoal),
+          on_click=action_emit(GoalCleared(identity~)),
+          @icons.icon(@icons.icon_close),
+        ),
+      ],
+    ),
   )
 }
 
 ///|
 fn Entry::action_buttons(
+  locale~ : @i18n.Locale = English,
   self : Entry,
   emit : @cmd.Emit[Msg],
   action_emit : @cmd.Emit[Action],
@@ -162,55 +221,96 @@ fn Entry::action_buttons(
 ) -> Array[ActionButton] {
   let goal_mode = input.goal.draft is Some(_)
   if goal_mode {
+    guard !self.goal_draft.unwrap_or("").is_blank() else { return [] }
     return [
       {
         id: "goal-set",
         class_name: "icon-button send-button",
-        title: "Set the standing goal (Enter)",
+        title: ui(locale, SetGoal),
         disabled: self.goal_draft.unwrap_or("").is_blank(),
         command: emit(SubmitRequested),
-        content: @icons.icon(@icons.icon_arrow_up),
+        content: @icons.icon(@icons.icon_newline),
       },
     ]
   }
+  let feedback_button : ActionButton? = self
+    .feedback_submission(input)
+    .map(submission => {
+      id: "send",
+      class_name: "icon-button send-button",
+      title: ui(locale, SendLabel),
+      disabled: submission is Disabled,
+      command: emit(SubmitRequested),
+      content: @icons.icon(@icons.icon_newline),
+    })
   match input.presentation.primary_action {
-    Send(available~) =>
+    Send(available~) | SaveQueuedInput(available~) => {
+      if feedback_button is Some(button) {
+        return [button]
+      }
+      guard !self.draft.is_blank() || !self.attachment_requests.is_empty() else {
+        return []
+      }
       [
         {
           id: "send",
           class_name: "icon-button send-button",
-          title: "Send",
+          title: if input.presentation.primary_action is SaveQueuedInput(..) {
+            ui(locale, SaveQueued)
+          } else {
+            ui(locale, SendLabel)
+          },
           disabled: !available ||
-          (self.draft.task.is_blank() && self.draft.mentions.is_empty()),
+          self.image_reads > 0 ||
+          !self.attachment_requests.all(request => {
+            request.phase is AttachmentStaged(_)
+          }) ||
+          (self.draft.is_blank() && self.attachment_requests.is_empty()) ||
+          (
+            input.shell_command(self.draft) is Some(command) &&
+            command.is_blank()
+          ),
           command: emit(SubmitRequested),
-          content: @icons.icon(@icons.icon_arrow_up),
+          content: @icons.icon(@icons.icon_newline),
         },
       ]
-    Running(steer_available~, can_stop~, submit~, ..) => {
+    }
+    Running(can_stop~, submit~, ..) => {
       let submit = self.running_submit(submit)
       let actions : Array[ActionButton] = [
         {
           id: "stop",
           class_name: "icon-button stop-button",
-          title: "Stop",
+          title: ui(locale, StopLabel),
           disabled: !can_stop,
           command: action_emit(StopRequested(identity=self.identity())),
-          content: @icons.icon(@icons.icon_debug_stop),
+          content: @icons.icon(@icons.icon_stop_circle),
         },
       ]
-      if steer_available &&
-        (!self.draft.task.is_blank() || !self.draft.mentions.is_empty()) {
+      if feedback_button is Some(button) {
+        actions.push(button)
+        return actions
+      }
+      // A draft keeps its submit action at the end, where Send was, even
+      // while the run cannot take a follow-up yet; it stays disabled until it
+      // can. Leaving the slot to Stop would turn a press aimed at Send into a
+      // cancellation of the run that has just started.
+      if !self.draft.is_blank() ||
+        (
+          self.owner is @interop.Cloud(..) &&
+          !self.attachment_requests.is_empty()
+        ) {
         actions.push({
           id: "send",
           class_name: "icon-button send-button",
           title: match submit {
-            Steer => "Steer the running task"
-            Queue => "Queue for the next turn"
-            SaveQueue => "Save queued message"
+            Steer => ui(locale, SteerTask)
+            Queue => ui(locale, QueueNextTurn)
+            SaveQueue => ui(locale, SaveQueued)
           },
-          disabled: false,
+          disabled: !self.can_send(input),
           command: emit(SubmitRequested),
-          content: @icons.icon(@icons.icon_arrow_up),
+          content: @icons.icon(@icons.icon_newline),
         })
       }
       actions
@@ -220,44 +320,227 @@ fn Entry::action_buttons(
 
 ///|
 fn Entry::view(
+  locale~ : @i18n.Locale = English,
   self : Entry,
   emit : @cmd.Emit[Msg],
   action_emit : @cmd.Emit[Action],
   input : Input,
-  clock_ms~ : Double,
 ) -> @html.Html {
+  ignore(locale)
   let goal_mode = input.goal.draft is Some(_)
-  let actions = self.action_buttons(emit, action_emit, input)
-  let context : Array[@html.Html] = []
+  let shell_command = input.shell_command(self.draft)
+  let actions = self.action_buttons(locale~, emit, action_emit, input)
+  // Notices can appear ahead of open disclosures. Key their parent panels as
+  // well as their rows so inserting a notice preserves native DOM state.
+  let context : Map[String, @html.Html] = Map([])
   for component in input.presentation.context {
-    context.push(component.render(self.identity(), action_emit))
+    let key = match component {
+      ConnectionBanner(..) => "connection"
+      SubrunDock(..) => "subruns"
+      ApiSetupNotice(..) => "api-setup"
+      BalanceNotice(..) => "balance"
+      MoonBit365PrivacyNotice => "moonbit365-privacy"
+      ApprovalRequest(_) => "approval"
+      CodexRequests(..) => "codex-requests"
+      PendingSteerPanel(..) => "steers"
+      ShellCommandsRunning(..) => "shell-commands"
+      QueuedInputPanel(..) => "queue"
+      CompactionNotice(..) => "compaction"
+      ContextYieldNotice(..) => "context-yield"
+      WorktreePlacementNotice => "worktree-placement"
+      MissingWorktreeNoticeComponent(_) => "missing-worktree"
+    }
+    if component.render(
+        locale~,
+        self.identity(),
+        action_emit,
+        holds_draft=self.holds_draft(),
+      )
+      is Some(html) {
+      context[key] = html
+    }
   }
-  // Closest to the textarea: the turn's own liveness is what the person
-  // waiting is watching for, and the wait is spent looking here rather than
-  // at the top bar. Both rows are permanent slots, so neither can shift the
-  // other's child index as a run starts and ends.
-  context.push(running_row(input.run, clock_ms~))
-  context.push(input.goal.view(self.identity(), action_emit))
+  if input.goal.view(locale~, self.identity(), action_emit) is Some(row) {
+    context["goal"] = row
+  }
+  let image_emit = emit.map(event => {
+    ImageRead(self.identity(), self.root, event)
+  })
+  let can_attach = (
+      input.presentation.images_enabled ||
+      (input.identity.owner.host() is Some(_) && input.root is Some(_))
+    ) &&
+    !input.presentation.disabled &&
+    !goal_mode &&
+    shell_command is None
+  // A permanent slot, so hiding the attachment button does not shift the
+  // input wrapper that follows it.
+  let attach = @html.div(
+    class="composer-add",
+    if can_attach {
+      [
+        @html.button(
+          class="composer-attach",
+          type_="button",
+          title=ui(locale, AttachHint),
+          on_click=pick_attachments(input, image_emit),
+          attrs=@html.Attrs::build().aria_label(ui(locale, AttachImages)),
+          @icons.icon(@icons.icon_add),
+        ),
+      ]
+    } else {
+      ([] : Array[@html.Html])
+    },
+  )
+  // How the turn may act leads the toolbar; which model runs it trails.
+  let leading : Array[@html.Html] = []
+  let trailing : Array[@html.Html] = []
+  for component in input.presentation.status {
+    // A transfer snapshots completed content. Let attachment reads/uploads
+    // finish before the user can move their owner to another agent.
+    let component = match component {
+      ModelStatus(control) if self.image_reads > 0 ||
+        !self.attachment_requests.is_empty() =>
+        ModelStatus({ ..control, disabled: true, })
+      other => other
+    }
+    let rendered = component.render(
+      locale~,
+      self.identity(),
+      self.draft,
+      action_emit,
+    )
+    match component {
+      ModelStatus(_) | ReasoningStatus(_) => trailing.push(rendered)
+      _ => leading.push(rendered)
+    }
+  }
+  if self.feedback is Some(status) {
+    let content : Array[@html.Html] = []
+    let (label, command) = match status {
+      Sending(_, command) =>
+        (Some(ui(locale, SubmittingFeedback)), Some(command))
+      Submitted(_) => (Some(ui(locale, FeedbackSubmittedLabel)), None)
+      Failed(SignInRequired, held~) =>
+        (Some(ui(locale, FeedbackNeedsSignIn)), held)
+      Failed(Diagnostic(reason), held~) => (Some(reason), held)
+      RetryReady(command) => (None, Some(command))
+    }
+    if label is Some(label) {
+      content.push(@html.span(label))
+    }
+    if command.bind(feedback_body) is Some(body) {
+      content.push(@html.span(class="composer-feedback-message", body))
+    }
+    match status {
+      Failed(SignInRequired, held~) =>
+        content.push(
+          @html.button(
+            type_="button",
+            class="button composer-context-action",
+            on_click=action_emit(
+              FeedbackSignIn(
+                identity=self.identity(),
+                draft=self.draft.task,
+                held~,
+              ),
+            ),
+            ui(locale, FeedbackLoginLabel),
+          ),
+        )
+      Failed(Diagnostic(_), held=Some(retry)) | RetryReady(retry) =>
+        content.push(
+          @html.button(
+            type_="button",
+            class="button composer-context-action",
+            disabled=input.presentation.disabled ||
+              input.feedback_message({ ..self.draft, task: retry, }) is None,
+            on_click=emit(RetryFeedback),
+            ui(locale, RetryLabel),
+          ),
+        )
+      _ => ()
+    }
+    context["feedback"] = @html.div(
+      class="composer-context-row composer-feedback-status",
+      attrs=@html.Attrs::build().role(
+        if status is Failed(_, ..) {
+          "alert"
+        } else {
+          "status"
+        },
+      ),
+      content,
+    )
+  }
+  if self.image_reads > 0 {
+    context["image-reading"] = @html.div(
+      class="composer-context-row composer-image-notice",
+      ui(locale, ReadingImages),
+    )
+  }
+  if self.image_error is Some(message) {
+    context["image-error"] = @html.div(
+      class="composer-context-row composer-image-notice error",
+      attrs=@html.Attrs::build().role("alert"),
+      message.text(locale),
+    )
+  }
+  for (id, confirmation) in self.attachment_confirmations(locale, emit) {
+    context["attachment-\{id}"] = confirmation
+  }
   View::{
+    allow_images: input.presentation.images_enabled,
+    images: if can_attach {
+      Some(image_emit)
+    } else {
+      None
+    },
     before_inner: context,
-    mentions: self.draft.mention_chips(emit),
+    mentions: [
+      ..self.mention_chips(locale~, emit, disabled=input.presentation.disabled),
+      ..self.draft.image_previews(
+        locale~,
+        emit,
+        disabled=input.presentation.disabled,
+      ),
+    ],
     value: if goal_mode {
       self.goal_draft.unwrap_or("")
     } else {
       self.draft.task
     },
-    placeholder: if !goal_mode && self.submission_choice(input) is Some(choice) {
+    empty_message_owner: if !goal_mode && self.draft.task.is_empty() {
+      Some(self.identity().message_owner_key())
+    } else {
+      None
+    },
+    shell: shell_command is Some(_),
+    placeholder: if self.prediction_text(input) is Some(text) {
+      text
+    } else if !goal_mode && self.submission_choice(input) is Some(choice) {
       match choice {
-        SteerNow => "Steer the running task."
-        QueueNext => "Queue a follow-up for the next turn."
+        SteerNow => ui(locale, SteerPlaceholder)
+        QueueNext => ui(locale, QueuePlaceholder)
       }
     } else {
       input.presentation.placeholder
     },
     disabled: input.presentation.disabled,
     input: emit.map(value => TextChanged(value)),
+    history: if goal_mode {
+      None
+    } else {
+      self.history_label(locale, input)
+    },
     keyboard: {
       menu_open: !goal_mode && self.completion is Some(_),
+      prediction: self.prediction_text(input).map(_ => emit(PredictionAccepted)),
+      history: if !goal_mode && self.can_recall_history(input) {
+        Some(delta => emit(HistoryMoved(delta)))
+      } else {
+        None
+      },
       navigate: delta => emit(CompletionMove(delta)),
       accept: emit(CompletionAccept),
       dismiss: emit(CompletionDismiss),
@@ -268,17 +551,23 @@ fn Entry::view(
         None
       },
     },
-    status: input.presentation.status.map(component => {
-      component.render(self.identity(), action_emit)
-    }),
+    attach,
+    leading,
+    trailing,
     actions,
-    followup_menu: self.followup_menu(input, emit),
+    // A command is not a follow-up: it never steers or queues behind the turn.
+    followup_menu: if shell_command is Some(_) ||
+      input.feedback_message(self.draft) is Some(_) {
+      None
+    } else {
+      self.followup_menu(locale~, input, emit)
+    },
     overlay: if goal_mode {
       None
     } else {
-      self.completion.map(completion => completion.view(emit))
+      self.completion.map(completion => completion.view(locale~, emit))
     },
-  }.render()
+  }.render(locale~)
 }
 
 ///|
@@ -311,6 +600,7 @@ fn Entry::submission_choice(self : Entry, input : Input) -> FollowupChoice? {
 
 ///|
 fn Entry::followup_menu(
+  locale~ : @i18n.Locale = English,
   self : Entry,
   input : Input,
   emit : @cmd.Emit[Msg],
@@ -321,29 +611,35 @@ fn Entry::followup_menu(
     return None
   }
   Some(
-    @select_control.Control::{
-      id: "composer-followup-select",
-      groups: [
+    @select_control.Control(
+      id="composer-followup-select",
+      groups=[
         {
-          label: "This message",
+          label: ui(locale, ThisMessage),
           options: [
-            { value: "steer", label: "Steer now", },
-            { value: "queue", label: "Queue next", },
+            @select_control.ViewOption(
+              value="steer",
+              label=ui(locale, SteerNowLabel),
+            ),
+            @select_control.ViewOption(
+              value="queue",
+              label=ui(locale, QueueNextLabel),
+            ),
           ],
         },
       ],
-      selected: match choice {
+      selected=match choice {
         SteerNow => "steer"
         QueueNext => "queue"
       },
-      disabled: !steer_available,
-      open: self.followup_menu_open,
-      toggle: emit(FollowupMenuToggled),
-      dismiss: emit(FollowupMenuDismissed),
-      change: emit.map(value => FollowupSelected(value)),
-      title: "Send this message now or after the current turn",
-      aria_label: "Follow-up action",
-      presentation: Composer("↳", true),
-    }.render(),
+      disabled=!steer_available || self.image_reads > 0,
+      open=self.followup_menu_open,
+      toggle=emit(FollowupMenuToggled),
+      dismiss=emit(FollowupMenuDismissed),
+      change=emit.map(value => FollowupSelected(value)),
+      title=ui(locale, FollowupHint),
+      aria_label=ui(locale, FollowupAction),
+      presentation=Composer(@icons.icon(@icons.icon_indent), true),
+    ).render(),
   )
 }

@@ -19,7 +19,7 @@ fn insert_then_fail(
 test "LinesLayout applies exact JavaScript ToInt32 to raw whitespace numbers" {
   let negative_zero = -0.0
   assert_true((1.0 / negative_zero).is_neg_inf())
-  let cases : Array[(Double, Int)] = [
+  let cases : Array[(Double, Int32)] = [
     (0.0, 0),
     (negative_zero, 0),
     (1.9, 1),
@@ -38,16 +38,14 @@ test "LinesLayout applies exact JavaScript ToInt32 to raw whitespace numbers" {
   let layout = LinesLayout(3, 10, 0, 0)
   let ids : Array[String] = []
   layout.change_whitespace(accessor => {
-    for index, pair in cases {
-      let (raw, _) = pair
+    for index, (raw, _) in cases {
       ids.push(accessor.insert_whitespace(0, index, raw, raw))
     }
   })
   |> ignore
   let whitespaces = layout.get_whitespaces()
   assert_eq(whitespaces.length(), cases.length())
-  for index, pair in cases {
-    let (_, expected) = pair
+  for index, (_, expected) in cases {
     assert_eq(whitespaces[index].id, ids[index])
     assert_eq(whitespaces[index].height, expected)
     assert_eq(whitespaces[index].min_width, expected)
@@ -219,7 +217,7 @@ test "ViewLayout exposes ID whitespace viewport and explicit scrollTop data" {
 
 ///|
 fn saved_state_with_zones(
-  zone_count : Int,
+  zone_count : Int32,
 ) -> (SavedScrollState, Double, Double) {
   let layout = ViewLayout(line_height=10, line_count=20, smooth_scrolling=true)
   layout.set_viewport_size(width=100.0, height=20.0) |> ignore

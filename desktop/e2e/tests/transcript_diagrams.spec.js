@@ -1,5 +1,39 @@
-import { test, expect } from '@playwright/test';
+import { readFileSync } from 'node:fs';
+import { test, expect } from './support/test.js';
 import { DesktopBrowserHarness } from './support/desktop_browser_harness.js';
+
+test('bundled diagram examples render as SVG in the transcript', async ({ page }) => {
+  const selectors = {
+    mermaid: '.chat-mermaid',
+    diago: '.chat-diago',
+    plantuml: '[data-diagram-language="uml"]',
+  };
+  const examples = Object.entries(selectors).map(([language, selector]) => {
+    const guidePath = `../../../prompt/guides/diagrams/${language}.md`;
+    const guide = readFileSync(new URL(guidePath, import.meta.url), 'utf8');
+    const fence = new RegExp('^```' + language + '\\n[\\s\\S]*?^```$', 'gm');
+    const blocks = [...guide.matchAll(fence)].map(match => match[0]);
+    expect(blocks.length, language).toBeGreaterThan(0);
+    return { selector, blocks };
+  });
+  const app = new DesktopBrowserHarness(page);
+  app.sessionEvents = [
+    { sequence: 1, item: { kind: 'user', payload: { content: 'Show the browser fixture diagrams from the bundled reference' } } },
+    { sequence: 2, item: { kind: 'assistant', payload: { content: examples.flatMap(({ blocks }) => blocks).join('\n\n') } } },
+  ];
+  await app.install();
+  await app.goto();
+  await app.openSession();
+
+  for (const { selector, blocks } of examples) {
+    const diagrams = page.locator('#transcript').locator(selector);
+    await expect(diagrams).toHaveCount(blocks.length);
+    for (const diagram of await diagrams.all()) {
+      await expect(diagram.locator('svg:not(svg svg)')).toBeVisible();
+      await expect(diagram.locator('pre')).toHaveCount(0);
+    }
+  }
+});
 
 test('transcript renders editor diagram fences and retains them across updates and themes', async ({ page }) => {
   const app = new DesktopBrowserHarness(page);
@@ -51,13 +85,12 @@ test('transcript renders editor diagram fences and retains them across updates a
   await expect.poll(() => originalD2.evaluate(svg => svg.isConnected)).toBe(true);
   await expect(transcript.locator('.moonbit-viewer-markdown-diagram-viewport')).toHaveCount(5);
 
-  const workspace = page.locator('.workspace-row[title="/workspace"]');
+  const workspace = app.projectRow('/workspace');
   await workspace.hover();
   await workspace.getByTitle('New conversation in this project').click();
   await expect(transcript.locator('.chat-mermaid')).toHaveCount(0);
   await app.openSession();
   await expect(transcript.locator('.chat-mermaid').first().locator('svg')).toContainText('Alpha');
-  expect(app.pageErrors).toEqual([]);
 });
 
 test('transcript keeps escaped Mermaid source when local module loading fails', async ({ page }) => {
@@ -74,7 +107,6 @@ test('transcript keeps escaped Mermaid source when local module loading fails', 
   const diagram = page.locator('#transcript .chat-mermaid');
   await expect(diagram.locator('pre code')).toHaveText(source);
   await expect(diagram.locator('img, svg')).toHaveCount(0);
-  expect(app.pageErrors).toEqual([]);
 });
 
 test('transcript ignores a Mermaid result after its conversation is removed', async ({ page }) => {
@@ -97,7 +129,7 @@ test('transcript ignores a Mermaid result after its conversation is removed', as
   await app.openSession();
   await expect.poll(() => page.evaluate(() => typeof window.completeDiagram)).toBe('function');
   const oldTarget = await page.locator('#transcript .chat-mermaid').elementHandle();
-  const workspace = page.locator('.workspace-row[title="/workspace"]');
+  const workspace = app.projectRow('/workspace');
   await workspace.hover();
   await workspace.getByTitle('New conversation in this project').click();
   await expect(page.locator('#transcript .chat-mermaid')).toHaveCount(0);
@@ -106,7 +138,6 @@ test('transcript ignores a Mermaid result after its conversation is removed', as
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   expect(await oldTarget.evaluate(element => element.innerHTML)).toBe(disposedHtml);
   await expect(page.locator('#transcript .chat-mermaid')).toHaveCount(0);
-  expect(app.pageErrors).toEqual([]);
 });
 
 for (const language of ['mermaid', 'd2', 'diago']) {
@@ -131,13 +162,14 @@ for (const language of ['mermaid', 'd2', 'diago']) {
       app.notify('agent.event', { ...run, event: { event: 'assistant_delta', content: delta } });
       await expect(live.locator('pre code')).toContainText(language === 'mermaid' ? `N${i}` : `n${i}`);
       // No render target exists, so neither compiler can run for this prefix.
-      await expect(live.locator('[data-transcript-diagram], svg')).toHaveCount(0);
+      await expect(live.locator('[data-transcript-diagram], svg:not(.icon svg)')).toHaveCount(0);
     }
     const closing = '\n' + fence + '\n';
     content += closing;
     app.notify('agent.event', { ...run, event: { event: 'assistant_delta', content: closing } });
-    await expect(live.locator('svg').first()).toBeVisible();
-    const svg = await live.locator('svg').first().elementHandle();
+    const renderedDiagram = live.locator('[data-transcript-diagram] svg').first();
+    await expect(renderedDiagram).toBeVisible();
+    const svg = await renderedDiagram.elementHandle();
     const tail = '\nFollowing prose.\n\n' + fence + language + '\n' + (language === 'mermaid' ? 'flowchart LR\nFinal --> Done' : 'final -> done');
     content += tail;
     app.notify('agent.event', { ...run, event: { event: 'assistant_delta', content: tail } });
@@ -158,6 +190,5 @@ for (const language of ['mermaid', 'd2', 'diago']) {
     await expect(diagrams).toHaveCount(1);
     await expect(diagrams.first().locator('svg').first()).toBeVisible();
     await expect(page.locator('#transcript pre code').last()).toHaveText(language === 'mermaid' ? 'flowchart LR\nFinal --> Done' : 'final -> done');
-    expect(app.pageErrors).toEqual([]);
   });
 }

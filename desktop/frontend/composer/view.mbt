@@ -12,7 +12,11 @@ priv struct ActionButton {
 }
 
 ///|
-fn ActionButton::render(self : ActionButton) -> @html.Html {
+fn ActionButton::render(
+  locale~ : @i18n.Locale = English,
+  self : ActionButton,
+) -> @html.Html {
+  ignore(locale)
   @html.button(
     id=self.id,
     class=self.class_name,
@@ -27,18 +31,20 @@ fn ActionButton::render(self : ActionButton) -> @html.Html {
 ///|
 /// One option in the composer's model selector. The value remains protocol
 /// data; the label is the text the shared custom menu presents.
+#derive(Eq)
 pub(all) struct ModelOption {
   value : String
   label : String
-} derive(Eq)
+}
 
 ///|
 /// One provider's model options. This typed composer state stays comparable
 /// even though the lower-level menu component intentionally has no Eq API.
+#derive(Eq)
 pub(all) struct ModelGroup {
   label : String
   options : Array[ModelOption]
-} derive(Eq)
+}
 
 ///|
 /// Convert at the package boundary; callers never depend on select-control
@@ -47,14 +53,14 @@ fn ModelGroup::select_group(self : ModelGroup) -> @select_control.Group {
   {
     label: self.label,
     options: self.options.map(option => {
-      value: option.value,
-      label: option.label,
+      @select_control.ViewOption(value=option.value, label=option.label)
     }),
   }
 }
 
 ///|
 /// A compact model pill backed by the composer's custom popup.
+#derive(Eq)
 pub(all) struct ModelSelect {
   id : String
   groups : Array[ModelGroup]
@@ -62,33 +68,37 @@ pub(all) struct ModelSelect {
   disabled : Bool
   open : Bool
   title : String
-} derive(Eq)
+}
 
 ///|
 fn ModelSelect::render(
+  locale~ : @i18n.Locale = English,
   self : ModelSelect,
   identity : Identity,
+  draft : Draft,
   action_emit : @cmd.Emit[Action],
 ) -> @html.Html {
-  @select_control.Control::{
-    id: self.id,
-    groups: self.groups.map(group => group.select_group()),
-    selected: self.selected,
-    disabled: self.disabled,
-    open: self.open,
-    toggle: action_emit(ModelMenuToggled(identity~)),
-    dismiss: action_emit(SelectMenuDismissed(identity~)),
-    change: action_emit.map(value => ModelSelected(identity~, value~)),
-    title: self.title,
-    aria_label: "Model",
-    presentation: Composer("✦", false),
-  }.render()
+  ignore(locale)
+  @select_control.Control(
+    id=self.id,
+    groups=self.groups.map(group => group.select_group()),
+    selected=self.selected,
+    disabled=self.disabled,
+    open=self.open,
+    toggle=action_emit(ModelMenuToggled(identity~)),
+    dismiss=action_emit(SelectMenuDismissed(identity~)),
+    change=action_emit.map(value => ModelSelected(identity~, value~, draft~)),
+    title=self.title,
+    aria_label=ui(locale, ModelLabel),
+    presentation=Composer(@icons.icon(@icons.icon_sparkle), false),
+  ).render()
 }
 
 ///|
 /// The shared reasoning selector used by both OpenSeek and Codex composers.
 /// Each caller owns its supported values; this type owns their identical
 /// placement, accessibility label, and custom-menu presentation.
+#derive(Eq)
 pub(all) struct ReasoningSelect {
   id : String
   options : Array[ModelOption]
@@ -96,46 +106,48 @@ pub(all) struct ReasoningSelect {
   disabled : Bool
   open : Bool
   title : String
-} derive(Eq)
+}
 
 ///|
 fn ReasoningSelect::render(
+  locale~ : @i18n.Locale = English,
   self : ReasoningSelect,
   identity : Identity,
   action_emit : @cmd.Emit[Action],
 ) -> @html.Html {
-  @select_control.Control::{
-    id: self.id,
-    groups: [
+  ignore(locale)
+  @select_control.Control(
+    id=self.id,
+    groups=[
       {
-        label: "Reasoning effort",
+        label: ui(locale, ReasoningEffort),
         options: self.options.map(option => {
-          value: option.value,
-          label: option.label,
+          @select_control.ViewOption(value=option.value, label=option.label)
         }),
       },
     ],
-    selected: self.selected,
-    disabled: self.disabled,
-    open: self.open,
-    toggle: action_emit(ReasoningMenuToggled(identity~)),
-    dismiss: action_emit(SelectMenuDismissed(identity~)),
-    change: action_emit.map(value => ReasoningSelected(identity~, value~)),
-    title: self.title,
-    aria_label: "Reasoning effort",
-    presentation: Composer("◐", true),
-  }.render()
+    selected=self.selected,
+    disabled=self.disabled,
+    open=self.open,
+    toggle=action_emit(ReasoningMenuToggled(identity~)),
+    dismiss=action_emit(SelectMenuDismissed(identity~)),
+    change=action_emit.map(value => ReasoningSelected(identity~, value~)),
+    title=self.title,
+    aria_label=ui(locale, ReasoningEffort),
+    presentation=Composer(@icons.icon(@icons.icon_lightbulb), true),
+  ).render()
 }
 
 ///|
 /// Placement of a conversation before and after its first workspace-bound
 /// operation. The application keeps this value in its own model; the composer
 /// owns the labels, tooltips, and control shape.
+#derive(Debug, Eq)
 pub(all) enum WorktreeChoice {
   LocalCheckout
   FreshWorktree
   BoundWorktree(String)
-} derive(Debug, Eq)
+}
 
 ///|
 pub fn WorktreeChoice::toggled(self : WorktreeChoice) -> WorktreeChoice {
@@ -152,31 +164,38 @@ pub fn WorktreeChoice::wants_fresh(self : WorktreeChoice) -> Bool {
 }
 
 ///|
+#derive(Eq)
 pub(all) struct WorktreeControl {
   choice : WorktreeChoice
   enabled : Bool
-} derive(Eq)
+}
 
 ///|
 /// Render a Local/Worktree chip. `enabled=false`
 /// keeps the selected mode visible while its first operation is in flight,
 /// but turns it into a statement so a click cannot disagree with that work.
 fn WorktreeControl::render(
+  locale~ : @i18n.Locale = English,
   self : WorktreeControl,
   identity : Identity,
   action_emit : @cmd.Emit[Action],
 ) -> @html.Html {
+  ignore(locale)
   let (class_name, label, title) = match self.choice {
     LocalCheckout =>
-      (
-        "composer-worktree", "Local", "Runs in the workspace itself — click to run in a fresh git worktree",
-      )
+      ("composer-worktree", ui(locale, LocalLabel), ui(locale, LocalHint))
     FreshWorktree =>
       (
-        "composer-worktree on", "Worktree", "First prompt creates a git worktree and runs there — click for local",
+        "composer-worktree on",
+        ui(locale, WorktreeLabel),
+        ui(locale, WorktreeHint),
       )
     BoundWorktree(name) =>
-      ("composer-worktree on", name, "This chat runs in worktree \{name}")
+      (
+        "composer-worktree on",
+        name,
+        dynamic_text(locale, DWorktree(name.to_string())),
+      )
   }
   let body = [@icons.icon(@icons.icon_worktree), @html.span(label)]
   if self.enabled && !(self.choice is BoundWorktree(_)) {
@@ -193,38 +212,107 @@ fn WorktreeControl::render(
 }
 
 ///|
+/// The approval mode applies to the conversation's next engine start.
+fn ApprovalSelect::render(
+  locale~ : @i18n.Locale = English,
+  self : ApprovalSelect,
+  identity : Identity,
+  action_emit : @cmd.Emit[Action],
+) -> @html.Html {
+  let modes : Array[(@protocol.OpenSeekApproval, String, String)] = [
+    (
+      @protocol.ApprovalAsk,
+      ui(locale, RequestApproval),
+      ui(locale, RequestApprovalDescription),
+    ),
+    (
+      @protocol.ApprovalReview,
+      ui(locale, AutoReviewLabel),
+      ui(locale, AutoReviewDescription),
+    ),
+  ]
+  if identity.owner is Host(_) {
+    modes.push((@protocol.ApprovalYolo, "YOLO", ui(locale, YoloDescription)))
+  }
+  let mut title = ui(locale, ApprovalLocked)
+  if self.enabled {
+    for mode in modes {
+      if mode.0 == self.mode {
+        title = mode.2
+      }
+    }
+  }
+  @select_control.Control(
+    id="openseek-approval-picker",
+    groups=[
+      {
+        label: ui(locale, ApprovalMode),
+        options: modes.map(mode => {
+          @select_control.ViewOption(
+            value=mode.0.wire(),
+            label=mode.1,
+            description=mode.2,
+          )
+        }),
+      },
+    ],
+    selected=self.mode.wire(),
+    disabled=!self.enabled,
+    open=self.open,
+    toggle=action_emit(ApprovalMenuToggled(identity~)),
+    dismiss=action_emit(SelectMenuDismissed(identity~)),
+    change=action_emit.map(value => {
+      ApprovalSelected(
+        identity~,
+        mode=@protocol.OpenSeekApproval::parse(value).unwrap_or(self.mode),
+      )
+    }),
+    title~,
+    aria_label=ui(locale, ApprovalMode),
+    heading=ui(locale, ApprovalMode),
+    presentation=Composer(@html.text(""), false),
+  ).render()
+}
+
+///|
 /// A recovery banner for a conversation whose registered worktree
 /// checkout is absent. Each backend supplies its own rebuild and archive
 /// commands; the composer keeps the wording and control geometry identical.
+#derive(Eq)
 pub(all) struct MissingWorktreeNotice {
   name : String
   conversation_noun : String
-} derive(Eq)
+}
 
 ///|
 fn MissingWorktreeNotice::render(
+  locale~ : @i18n.Locale = English,
   self : MissingWorktreeNotice,
   identity : Identity,
   action_emit : @cmd.Emit[Action],
 ) -> @html.Html {
-  @html.div(class="composer-notice", [
+  ignore(locale)
+  @html.div(class="composer-context-row composer-notice error", [
     @html.span(
       class="composer-notice-text",
-      "Worktree \{self.name} has no checkout. Rebuild it to continue; commits on its branch are safe.",
+      dynamic_text(locale, DMissingWorktree(self.name.to_string())),
     ),
     @html.button(
       class="composer-notice-btn",
       type_="button",
-      title="Check the branch out again at .worktrees/\{self.name}",
+      title=dynamic_text(locale, DRebuildWorktree(self.name.to_string())),
       on_click=action_emit(MissingWorktreeRebuildRequested(identity~)),
-      "Rebuild it",
+      ui(locale, RebuildLabel),
     ),
     @html.button(
       class="composer-notice-btn",
       type_="button",
-      title="Archive this \{self.conversation_noun} without rebuilding its worktree",
+      title=dynamic_text(
+        locale,
+        DArchiveMissing(self.conversation_noun.to_string()),
+      ),
       on_click=action_emit(MissingWorktreeArchiveRequested(identity~)),
-      "Archive \{self.conversation_noun}",
+      dynamic_text(locale, DArchiveLabel(self.conversation_noun.to_string())),
     ),
   ])
 }
@@ -235,27 +323,30 @@ fn MissingWorktreeNotice::render(
 /// identity-scoped decision, so arbitrary HTML and commands never cross the
 /// composer boundary.
 fn ApprovalNotice::render(
+  locale~ : @i18n.Locale = English,
   self : ApprovalNotice,
   identity : Identity,
   action_emit : @cmd.Emit[Action],
 ) -> @html.Html {
+  ignore(locale)
+  let is_message = self.tool_name == "session.send"
   let actions : Array[@html.Html] = if self.answered {
-    [@html.span(class="composer-approval-state", "Sending…")]
+    [@html.span(class="composer-approval-state", ui(locale, SendingLabel))]
   } else {
     [
       @html.button(
         class="composer-approval-action composer-approval-deny",
         type_="button",
-        title="Refuse this request; the tool reports the refusal and keeps working inside the sandbox",
+        title=ui(locale, if is_message { CancelLabel } else { RefuseHint }),
         on_click=action_emit(ApprovalAnswered(identity~, allow=false)),
-        "Deny",
+        ui(locale, if is_message { CancelLabel } else { DenyLabel }),
       ),
       @html.button(
         class="composer-approval-action composer-approval-allow",
         type_="button",
-        title="Allow this one run; nothing beyond it is granted",
+        title=ui(locale, if is_message { SendLabel } else { AllowOnceHint }),
         on_click=action_emit(ApprovalAnswered(identity~, allow=true)),
-        "Allow once",
+        ui(locale, if is_message { SendLabel } else { AllowOnce }),
       ),
     ]
   }
@@ -263,89 +354,187 @@ fn ApprovalNotice::render(
     class="composer-approval-question",
     [
       @html.span(class="composer-notice-icon", @icons.icon(@icons.icon_key)),
-      @html.span(class="composer-notice-text", [
-        // A tool name is code, not a decorative text pill.
-        @html.code(class="composer-approval-tool", self.tool_name),
-        @html.span(" wants to \{self.detail}"),
-      ]),
+      if is_message {
+        let target = self.target_label.unwrap_or(self.detail)
+        let label = match locale {
+          English => "Send to “\{target}”"
+          SimplifiedChinese => "发送给「\{target}」"
+          TraditionalChinese => "傳送給「\{target}」"
+          Japanese => "「\{target}」に送信"
+          Spanish => "Enviar a «\{target}»"
+        }
+        @html.span(class="composer-notice-text", title=self.detail, label)
+      } else {
+        @html.span(class="composer-notice-text", [
+          @html.code(class="composer-approval-tool", self.tool_name),
+          @html.span(" \{self.detail}"),
+        ])
+      },
       ..actions,
     ],
   )
   if self.body is Some(body) {
-    @html.div(
-      class="composer-notice composer-approval composer-approval-full",
+    @html.details(
+      class="composer-context-row composer-approval composer-context-disclosure",
+      open=true,
       [
-        question,
-        // Never truncate the exact program whose one-shot permission is being
-        // decided. The shared syntax renderer tokenizes it exactly as its later
-        // transcript representation, but without that card's line numbers:
-        // there are no diagnostics to match yet, and gutter chrome is noise in
-        // a permission prompt.
-        @html.pre(class="composer-approval-body", [
-          @syntax_html.moonbit_source_code(body),
+        @html.summary(class="composer-context-summary", question),
+        // Bound both tokenization and DOM growth before highlighting. Large
+        // approvals keep their exact text in one text node, including newlines.
+        // The length guard also bounds the work of counting source lines.
+        @html.div(class="composer-context-detail", [
+          if is_message {
+            @html.div(
+              class="composer-approval-body composer-approval-message",
+              body,
+            )
+          } else {
+            @html.pre(class="composer-approval-body", [
+              if body.length() <= 32_768 &&
+                body.split("\n").take(501).count() <= 500 {
+                @syntax_html.moonbit_source_code(body)
+              } else {
+                @html.code(body)
+              },
+            ])
+          },
         ]),
       ],
     )
   } else {
-    @html.div(class="composer-notice composer-approval", [question])
+    @html.div(class="composer-context-row composer-approval", [question])
   }
+}
+
+///|
+/// A notice row whose one button opens the API settings.
+fn api_settings_notice(
+  text : String,
+  button : String,
+  open_settings : @cmd.Cmd,
+  title~ : String,
+) -> @html.Html {
+  @html.div(class="composer-context-row composer-notice", [
+    @html.span(class="composer-notice-text", text),
+    @html.button(
+      class="composer-notice-btn",
+      type_="button",
+      title~,
+      on_click=open_settings,
+      button,
+    ),
+  ])
 }
 
 ///|
 /// Render one caller-supplied context state. Keeping this method in the
 /// composer package prevents callers from smuggling arbitrary DOM into the
-/// stable context column. It is public so callers and tests can render the
-/// typed component without reaching through the stateful composer shell.
-pub fn ContextComponent::render(
+/// stable context column.
+fn ContextComponent::render(
+  locale~ : @i18n.Locale,
   self : ContextComponent,
+  holds_draft~ : Bool,
   identity : Identity,
   action_emit : @cmd.Emit[Action],
-) -> @html.Html {
+) -> @html.Html? {
+  ignore(locale)
   match self {
     ConnectionBanner(device_name~) =>
-      match device_name {
-        Some(name) =>
-          @html.div(
-            class="composer-banner",
-            "Can't reach \{name} — reconnecting…",
-          )
-        None => @html.div(class="composer-banner hidden", "")
+      device_name.map(name => {
+        @html.div(
+          class="composer-context-row composer-banner",
+          attrs=@html.Attrs::build().role("status"),
+          dynamic_text(locale, DReconnecting(name.to_string())),
+        )
+      })
+    SubrunDock(lanes~) =>
+      if lanes.is_empty() {
+        None
+      } else {
+        Some(@subrun.dock(lanes))
       }
-    SubrunDock(lanes~) => @subrun.dock(lanes)
     ApiSetupNotice(text~) =>
-      @html.div(class="composer-notice", [
-        @html.span(class="composer-notice-text", text),
-        @html.button(
-          class="composer-notice-btn",
-          type_="button",
-          title="Configure the API endpoint",
-          on_click=action_emit(ApiSetupRequested(identity~)),
-          "Set up",
+      Some(
+        api_settings_notice(
+          text,
+          ui(locale, SetupLabel),
+          action_emit(ApiSetupRequested(identity~)),
+          title=ui(locale, ConfigureEndpoint),
         ),
-      ])
-    ApprovalRequest(approval) => approval.render(identity, action_emit)
+      )
+    BalanceNotice(text~, button~) =>
+      Some(
+        api_settings_notice(
+          text,
+          button,
+          action_emit(ApiSetupRequested(identity~)),
+          title=button,
+        ),
+      )
+    MoonBit365PrivacyNotice =>
+      Some(
+        @html.div(class="composer-context-row composer-notice", [
+          @html.span(
+            class="composer-notice-text",
+            ui(locale, MoonBit365PrivacyNoticeText),
+          ),
+          @html.button(
+            class="composer-notice-btn",
+            type_="button",
+            title=ui(locale, SwitchProviderHint),
+            on_click=action_emit(MoonBit365PrivacySettingsRequested(identity~)),
+            ui(locale, SwitchProviderLabel),
+          ),
+          @html.button(
+            class="composer-notice-btn",
+            type_="button",
+            title=ui(locale, DismissPrivacyNoticeHint),
+            on_click=action_emit(MoonBit365PrivacyDismissed(identity~)),
+            ui(locale, GotItLabel),
+          ),
+        ]),
+      )
+    ApprovalRequest(approval) =>
+      Some(approval.render(locale~, identity, action_emit))
     CodexRequests(requests~) => {
-      let rendered : Array[@html.Html] = []
+      // A resolved sibling must not replace a surviving request's focused
+      // control. The response token identifies one request lifetime, even
+      // when app-server later reuses its JSON-RPC request id.
+      let rendered : Map[String, @html.Html] = Map([])
       for request in requests {
-        rendered.push(request.render(identity, action_emit))
-      }
-      @html.div(class="codex-pending", rendered)
-    }
-    PendingSteerPanel(items~) => {
-      let rows : Array[@html.Html] = []
-      for shown in items {
-        rows.push(
-          @html.div(class="pending-steer-row", title=shown, [
-            @html.span(class="pending-steer-icon", "⤷"),
-            @html.span(class="pending-steer-text", shown),
-            @html.span(class="pending-steer-state", "Steer"),
-          ]),
+        rendered[request.request_key] = request.render(
+          locale~,
+          identity,
+          action_emit,
         )
       }
-      @html.div(class="pending-steers", rows)
+      Some(@html.div(class="codex-pending", rendered))
     }
-    QueuedInputPanel(items~) => {
-      let rows : Array[@html.Html] = []
+    PendingSteerPanel(items~) => {
+      let rows : Map[String, @html.Html] = Map([])
+      for item in items {
+        rows[item.id] = @html.details(
+          class="composer-context-row pending-steer-row composer-context-disclosure",
+          [
+            @html.summary(class="composer-context-summary", [
+              @html.span(
+                class="pending-steer-icon",
+                @icons.icon(@icons.icon_indent),
+              ),
+              @html.span(class="pending-steer-text", item.content),
+              @html.span(class="pending-steer-state", ui(locale, SteerLabel)),
+            ]),
+            @html.div(
+              class="composer-context-detail followup-content",
+              item.content,
+            ),
+          ],
+        )
+      }
+      Some(@html.div(class="pending-steers", rows))
+    }
+    QueuedInputPanel(items~, enabled~) => {
+      let rows : Map[String, @html.Html] = Map([])
       for item in items {
         let trailing : Array[@html.Html] = []
         match item.state {
@@ -353,14 +542,14 @@ pub fn ContextComponent::render(
             trailing.push(
               @html.span(class="queued-input-state pending", "queueing…"),
             )
-          Queued(editing~, interactive~) => {
+          Queued(editing~, interactive~, steer_available~) => {
             trailing.push(
               @html.span(
                 class="queued-input-state",
                 if interactive {
-                  "Queued"
+                  ui(locale, QueuedLabel)
                 } else {
-                  "Queued for resume"
+                  ui(locale, QueuedResume)
                 },
               ),
             )
@@ -370,8 +559,11 @@ pub fn ContextComponent::render(
                   @html.button(
                     class="queued-input-action",
                     type_="button",
-                    title="Steer",
-                    attrs=@html.Attrs::build().aria_label("Steer"),
+                    disabled=!enabled || !steer_available,
+                    title=ui(locale, SteerLabel),
+                    attrs=@html.Attrs::build().aria_label(
+                      ui(locale, SteerLabel),
+                    ),
                     on_click=action_emit(
                       QueuedInputSteerRequested(identity~, id=item.id),
                     ),
@@ -384,12 +576,17 @@ pub fn ContextComponent::render(
                       "queued-input-action"
                     },
                     type_="button",
-                    title=if editing { "Editing" } else { "Edit" },
+                    disabled=!enabled,
+                    title=if editing {
+                      ui(locale, EditingLabel)
+                    } else {
+                      ui(locale, EditLabel)
+                    },
                     attrs=@html.Attrs::build().aria_label(
                       if editing {
-                        "Editing"
+                        ui(locale, EditingLabel)
                       } else {
-                        "Edit"
+                        ui(locale, EditLabel)
                       },
                     ),
                     on_click=action_emit(
@@ -400,8 +597,11 @@ pub fn ContextComponent::render(
                   @html.button(
                     class="queued-input-action danger",
                     type_="button",
-                    title="Delete",
-                    attrs=@html.Attrs::build().aria_label("Delete"),
+                    disabled=!enabled,
+                    title=ui(locale, DeleteLabel),
+                    attrs=@html.Attrs::build().aria_label(
+                      ui(locale, DeleteLabel),
+                    ),
                     on_click=action_emit(
                       QueuedInputDeleteRequested(identity~, id=item.id),
                     ),
@@ -412,207 +612,236 @@ pub fn ContextComponent::render(
             }
           }
         }
-        rows.push(
-          @html.div(
-            class="queued-input-row",
-            title=item.content,
-            [
-              @html.span(class="queued-input-icon", "↳"),
-              @html.span(class="queued-input-text", item.content),
-              ..trailing,
-            ],
+        rows[item.id] = @html.details(
+          class="composer-context-row queued-input-row composer-context-disclosure",
+          [
+            @html.summary(
+              class="composer-context-summary",
+              [
+                @html.span(
+                  class="queued-input-icon",
+                  @icons.icon(@icons.icon_indent),
+                ),
+                @html.span(class="queued-input-text", item.content),
+                ..trailing,
+              ],
+            ),
+            @html.div(
+              class="composer-context-detail followup-content",
+              item.content,
+            ),
+          ],
+        )
+      }
+      Some(@html.div(class="queued-inputs", rows))
+    }
+    ShellCommandsRunning(commands~) =>
+      Some(
+        @html.div(
+          class="shell-commands-running",
+          commands.mapi((index, command) => {
+            @html.div(
+              class="composer-context-row composer-notice",
+              title=command,
+              [
+                @html.span(
+                  class="composer-notice-icon",
+                  @icons.icon(@icons.icon_terminal),
+                ),
+                @html.span(class="composer-notice-text", [
+                  @html.code(class="shell-command-text", "$ \{command}"),
+                  @html.text(" "),
+                  @html.span(
+                    class="shell-command-state",
+                    ui(locale, ShellRunning),
+                  ),
+                ]),
+                // The command runs in a terminal tab that stays out of the way
+                // until asked for: this is where it is watched and interrupted.
+                @html.button(
+                  class="composer-notice-btn",
+                  type_="button",
+                  title=ui(locale, ShellShowTerminalHint),
+                  on_click=action_emit(
+                    ShellTerminalRequested(identity~, index~),
+                  ),
+                  ui(locale, ShellShowTerminal),
+                ),
+              ],
+            )
+          }),
+        ),
+      )
+    CompactionNotice(queued~) =>
+      Some(
+        @html.div(class="composer-context-row composer-notice", [
+          @html.span(
+            class="composer-notice-icon",
+            @icons.icon(@icons.icon_fold),
+          ),
+          @html.span(
+            class="composer-notice-text",
+            if queued {
+              ui(locale, CompactionQueued)
+            } else {
+              ui(locale, CompactingContext)
+            },
+          ),
+        ]),
+      )
+    ContextYieldNotice(continue_available~) => {
+      let row : Array[@html.Html] = [
+        @html.span(class="composer-notice-icon", @icons.icon(@icons.icon_play)),
+        @html.span(class="composer-notice-text", ui(locale, ContextYieldHint)),
+      ]
+      // Continuing sends a prompt of the composer's own making, so the offer
+      // is only a button while nothing of the person's draft is in the way.
+      if continue_available && !holds_draft {
+        row.push(
+          @html.button(
+            class="composer-notice-btn",
+            type_="button",
+            title=ui(locale, ContextYieldContinueHint),
+            on_click=action_emit(ContextContinueRequested(identity~)),
+            ui(locale, ContinueLabel),
           ),
         )
       }
-      @html.div(class="queued-inputs", rows)
+      Some(@html.div(class="composer-context-row composer-notice", row))
     }
-    CompactionNotice(queued~) =>
-      @html.div(class="composer-notice", [
-        @html.span(class="composer-notice-icon", @icons.icon(@icons.icon_fold)),
-        @html.span(
-          class="composer-notice-text",
-          if queued {
-            "Compaction queued — starts when the current turn ends"
-          } else {
-            "Compacting context…"
-          },
-        ),
-      ])
     WorktreePlacementNotice =>
-      @html.div(class="composer-notice", [
-        @html.span(
-          class="composer-notice-text",
-          "Waiting for workspace placement…",
-        ),
-        @html.button(
-          class="composer-notice-btn",
-          type_="button",
-          title="Request this workspace's worktree list again",
-          on_click=action_emit(WorktreePlacementRetried(identity~)),
-          "Retry",
-        ),
-      ])
+      Some(
+        @html.div(class="composer-context-row composer-notice", [
+          @html.span(class="composer-notice-text", ui(locale, WaitingPlacement)),
+          @html.button(
+            class="composer-notice-btn",
+            type_="button",
+            title=ui(locale, RetryWorktreeList),
+            on_click=action_emit(WorktreePlacementRetried(identity~)),
+            ui(locale, RetryLabel),
+          ),
+        ]),
+      )
     MissingWorktreeNoticeComponent(notice) =>
-      notice.render(identity, action_emit)
-  }
-}
-
-///|
-fn @protocol.CodexPermissionMode::short_label(
-  self : @protocol.CodexPermissionMode,
-) -> String {
-  match self {
-    @protocol.RequestApproval => "Ask"
-    @protocol.AutoReview => "Approve for me"
-    @protocol.FullAccess => "Full access"
+      Some(notice.render(locale~, identity, action_emit))
   }
 }
 
 ///|
 fn @protocol.CodexPermissionMode::title(
+  locale~ : @i18n.Locale = English,
   self : @protocol.CodexPermissionMode,
 ) -> String {
   match self {
-    @protocol.RequestApproval => "Request approval"
-    @protocol.AutoReview => "Approve for me"
-    @protocol.FullAccess => "Full access"
+    @protocol.RequestApproval => ui(locale, RequestApproval)
+    @protocol.AutoReview => ui(locale, ApproveForMe)
+    @protocol.FullAccess => ui(locale, FullAccess)
   }
 }
 
 ///|
 fn @protocol.CodexPermissionMode::description(
+  locale~ : @i18n.Locale = English,
   self : @protocol.CodexPermissionMode,
 ) -> String {
   match self {
-    @protocol.RequestApproval =>
-      "Always ask before editing outside the workspace or using the internet"
-    @protocol.AutoReview =>
-      "Ask only when the reviewer detects a risky operation"
-    @protocol.FullAccess =>
-      "Unrestricted internet access and access to any file on this computer"
+    @protocol.RequestApproval => ui(locale, AskDescription)
+    @protocol.AutoReview => ui(locale, ReviewDescription)
+    @protocol.FullAccess => ui(locale, FullAccessDescription)
   }
 }
 
 ///|
-fn @protocol.CodexPermissionMode::glyph(
-  self : @protocol.CodexPermissionMode,
-) -> String {
-  match self {
-    @protocol.RequestApproval => "✋"
-    @protocol.AutoReview => ">_"
-    @protocol.FullAccess => "!"
-  }
-}
-
-///|
-fn @protocol.CodexPermissionMode::render_option(
-  self : @protocol.CodexPermissionMode,
-  selected : @protocol.CodexPermissionMode,
-  identity : Identity,
-  action_emit : @cmd.Emit[Action],
-) -> @html.Html {
-  let class_name = if self is @protocol.FullAccess {
-    "codex-permission-option danger"
-  } else {
-    "codex-permission-option"
-  }
-  @html.button(
-    class=if self == selected { class_name + " selected" } else { class_name },
-    type_="button",
-    on_click=action_emit(PermissionSelected(identity~, mode=self)),
-    [
-      @html.span(class="codex-permission-option-glyph", self.glyph()),
-      @html.span(class="codex-permission-copy", [
-        @html.span(class="codex-permission-option-title", self.title()),
-        @html.span(class="codex-permission-option-desc", self.description()),
-      ]),
-      @html.span(
-        class="codex-permission-check",
-        if self == selected {
-          "✓"
-        } else {
-          ""
-        },
-      ),
-    ],
-  )
-}
-
-///|
+/// Codex's approval mode menu, the same headed select as OpenSeek's. Full
+/// access is the last row and keeps its danger tone; choosing it still goes
+/// through the owner's confirmation before it takes effect.
 fn PermissionControl::render(
+  locale~ : @i18n.Locale = English,
   self : PermissionControl,
   identity : Identity,
   action_emit : @cmd.Emit[Action],
 ) -> @html.Html {
-  let class_name = if self.mode is @protocol.FullAccess {
-    "codex-permission-control danger"
-  } else {
-    "codex-permission-control"
-  }
-  let children : Array[@html.Html] = [
-    @html.button(
-      class="codex-permission-button",
-      type_="button",
-      disabled=!self.enabled,
-      title=if self.enabled {
-        "Choose how Codex handles approval requests"
-      } else {
-        "Permission mode cannot change while Codex is running"
-      },
-      on_click=action_emit(PermissionMenuToggled(identity~)),
-      [
-        @html.span(class="codex-permission-button-glyph", self.mode.glyph()),
-        @html.span(
-          class="codex-permission-button-label",
-          self.mode.short_label(),
-        ),
-        @html.span(class="codex-permission-chevron", "⌄"),
-      ],
-    ),
+  let modes : Array[@protocol.CodexPermissionMode] = [
+    @protocol.RequestApproval,
+    @protocol.AutoReview,
+    @protocol.FullAccess,
   ]
-  if self.open {
-    children.push(
-      @html.div(
-        class="codex-permission-dismiss",
-        on_click=action_emit(PermissionMenuDismissed(identity~)),
-        ([] : Array[@html.Html]),
-      ),
-    )
-    children.push(
-      @html.div(class="codex-permission-menu", [
-        @html.div(
-          class="codex-permission-menu-title",
-          "How should Codex approve operations?",
-        ),
-        @protocol.RequestApproval.render_option(
-          self.mode,
-          identity,
-          action_emit,
-        ),
-        @protocol.AutoReview.render_option(self.mode, identity, action_emit),
-        @protocol.FullAccess.render_option(self.mode, identity, action_emit),
-      ]),
-    )
+  let wire = (mode : @protocol.CodexPermissionMode) => {
+    match mode {
+      @protocol.RequestApproval => "requestApproval"
+      @protocol.AutoReview => "autoReview"
+      @protocol.FullAccess => "fullAccess"
+    }
   }
-  @html.div(class=class_name, children)
+  let control = @select_control.Control(
+    id="codex-permission-picker",
+    groups=[
+      {
+        label: ui(locale, PermissionQuestion),
+        options: modes.map(mode => {
+          @select_control.ViewOption(
+            value=wire(mode),
+            label=mode.title(locale~),
+            description=mode.description(locale~),
+          )
+        }),
+      },
+    ],
+    selected=wire(self.mode),
+    disabled=!self.enabled,
+    open=self.open,
+    toggle=action_emit(PermissionMenuToggled(identity~)),
+    dismiss=action_emit(PermissionMenuDismissed(identity~)),
+    // The menu offers exactly the wire values above.
+    change=action_emit.map(value => {
+      let mode = match value {
+        "requestApproval" => @protocol.RequestApproval
+        "autoReview" => @protocol.AutoReview
+        _ => @protocol.FullAccess
+      }
+      PermissionSelected(identity~, mode~)
+    }),
+    title=if self.enabled {
+      ui(locale, PermissionHint)
+    } else {
+      ui(locale, PermissionLocked)
+    },
+    aria_label=ui(locale, ApprovalMode),
+    heading=ui(locale, PermissionQuestion),
+    presentation=Composer(@html.text(""), false),
+  )
+  @html.div(
+    class=if self.mode is @protocol.FullAccess {
+      "codex-permission-control danger"
+    } else {
+      "codex-permission-control"
+    },
+    [control.render()],
+  )
 }
 
 ///|
 fn StatusComponent::render(
+  locale~ : @i18n.Locale = English,
   self : StatusComponent,
   identity : Identity,
+  draft : Draft,
   action_emit : @cmd.Emit[Action],
 ) -> @html.Html {
+  ignore(locale)
   match self {
-    ModelStatus(control) => control.render(identity, action_emit)
-    ReasoningStatus(control) => control.render(identity, action_emit)
-    PermissionStatus(control) => control.render(identity, action_emit)
+    ModelStatus(control) =>
+      control.render(locale~, identity, draft, action_emit)
+    ReasoningStatus(control) => control.render(locale~, identity, action_emit)
+    PermissionStatus(control) => control.render(locale~, identity, action_emit)
     GitStatus(control) =>
       control.presentation.render(
+        locale~,
         open=control.open,
         toggle=action_emit(GitDetailsToggled(identity~)),
       )
-    WorktreeStatus(control) => control.render(identity, action_emit)
+    WorktreeStatus(control) => control.render(locale~, identity, action_emit)
+    ApprovalStatus(toggle) => toggle.render(locale~, identity, action_emit)
   }
 }
 
@@ -628,40 +857,64 @@ pub(all) struct WorktreeArchiveDialog {
 }
 
 ///|
-pub fn WorktreeArchiveDialog::message(self : WorktreeArchiveDialog) -> String {
-  let refusal = self.refusal
-  let preview = if refusal.dirty_paths.is_empty() {
-    ""
-  } else {
-    let remaining = refusal.dirty_path_count - refusal.dirty_paths.length()
-    let suffix = if remaining > 0 { ", and \{remaining} more" } else { "" }
-    " Changed paths: \{refusal.dirty_paths.join(", ")}\{suffix}."
-  }
-  "Worktree \{refusal.worktree} has uncommitted changes.\{preview} Archiving deletes this checkout and permanently discards its uncommitted, untracked, and ignored files. Committed work and the branch remain."
+/// The sentence a discard warning inserts to name a checkout's changed paths:
+/// the host's bounded preview and how many more there are. Empty when there
+/// is nothing to name.
+pub fn dirty_paths_preview(
+  dirty_paths : Array[String],
+  dirty_path_count : Int32,
+) -> String {
+  guard !dirty_paths.is_empty() else { return "" }
+  let remaining = dirty_path_count - dirty_paths.length()
+  let suffix = if remaining > 0 { ", and \{remaining} more" } else { "" }
+  " Changed paths: \{dirty_paths.join(", ")}\{suffix}."
 }
 
 ///|
-pub fn WorktreeArchiveDialog::render(
-  self : WorktreeArchiveDialog,
+pub fn worktree_archive_dialog(
+  locale~ : @i18n.Locale = English,
+  id~ : String,
+  prompt : WorktreeArchiveDialog?,
 ) -> @html.Html {
-  @html.div(class="modal-backdrop", on_click=self.cancel, [
-    @html.div(class="modal", [
-      @html.div(class="modal-title", "Archive this \{self.conversation_noun}?"),
-      @html.div(class="modal-body", self.message()),
-      @html.div(class="modal-actions", [
-        @html.button(
-          class="button secondary",
-          on_click=self.cancel,
-          "Keep working",
+  @rui.dialog(
+    id~,
+    class="dialog-size-small",
+    show_close=false,
+    on_close=_ => prompt.map(prompt => prompt.cancel).unwrap_or(@cmd.none),
+    attrs=@html.Attrs::build().aria_labelledby(id + "-title"),
+    if prompt is Some(self) {
+      [
+        @rui.dialog_header(
+          @rui.dialog_title(
+            id=id + "-title",
+            dynamic_text(
+              locale,
+              DArchiveQuestion(self.conversation_noun.to_string()),
+            ),
+          ),
         ),
-        @html.button(
-          class="button primary",
-          on_click=self.confirm,
-          "Discard local changes and archive",
+        @html.div(self.message(locale~)),
+        @html.form(
+          method_="dialog",
+          @rui.dialog_footer([
+            @html.button(
+              class="button secondary",
+              type_="submit",
+              ui(locale, KeepWorking),
+            ),
+            @html.button(
+              class="button primary",
+              type_="button",
+              on_click=self.confirm,
+              ui(locale, DiscardAndArchive),
+            ),
+          ]),
         ),
-      ]),
-    ]),
-  ])
+      ]
+    } else {
+      []
+    },
+  )
 }
 
 ///|
@@ -676,7 +929,12 @@ priv struct MentionChip {
 }
 
 ///|
-fn MentionChip::render(self : MentionChip) -> @html.Html {
+fn MentionChip::render(
+  locale~ : @i18n.Locale = English,
+  self : MentionChip,
+  disabled~ : Bool,
+) -> @html.Html {
+  ignore(locale)
   let glyph = @html.span(class="mention-glyph", self.glyph)
   let label = @html.span(class="mention-label", self.label)
   let body = match self.jump {
@@ -696,7 +954,8 @@ fn MentionChip::render(self : MentionChip) -> @html.Html {
       @html.button(
         class="mention-remove",
         type_="button",
-        title="Remove",
+        disabled~,
+        title=ui(locale, RemoveLabel),
         on_click=command,
         content,
       ),
@@ -709,156 +968,166 @@ fn MentionChip::render(self : MentionChip) -> @html.Html {
 /// The component's final renderer-local view. It owns the textarea, mention
 /// tray, toolbar, action group, stable DOM order, and surrounding chrome;
 /// callers cannot construct it or pass rendered fragments through it.
+///
+/// The card holds one row: the attachment slot, the draft, then the actions.
+/// The settings that shape the next turn sit in a toolbar below the card,
+/// split into a leading and a trailing group.
 priv struct View {
-  before_inner : Array[@html.Html]
+  images : @cmd.Emit[@image_input.Event]?
+  allow_images : Bool
+  before_inner : Map[String, @html.Html]
   mentions : Array[@html.Html]
   value : String
+  empty_message_owner : String?
+  // The draft is a `!` shell command: the input wears the shell-mode chip
+  // and monospace text.
+  shell : Bool
   placeholder : String
   disabled : Bool
   input : @cmd.Emit[String]
   keyboard : KeyboardActions
-  status : Array[@html.Html]
+  // The position caption shown while a recalled prompt is in the draft.
+  history : String?
+  // The permanent attachment slot at the start of the card's row.
+  attach : @html.Html
+  leading : Array[@html.Html]
+  trailing : Array[@html.Html]
   actions : Array[ActionButton]
   followup_menu : @html.Html?
   overlay : @html.Html?
 }
 
 ///|
-fn View::render(self : View) -> @html.Html {
-  let actions : Array[@html.Html] = []
-  for action in self.actions {
-    if action.id != "stop" {
-      continue
-    }
-    actions.push(action.render())
-  }
-  actions.push(
-    @html.div(
-      class="composer-followup",
-      match self.followup_menu {
-        Some(menu) => [menu]
-        None => []
-      },
+fn View::render(locale~ : @i18n.Locale = English, self : View) -> @html.Html {
+  ignore(locale)
+  // Key the actions by id. Rabbita diffs array children by position, so Stop
+  // appearing ahead of Send would otherwise patch the Send button in place:
+  // a press already on that element would then cancel the run.
+  let actions : Map[String, @html.Html] = Map([
+    (
+      "followup",
+      @html.div(
+        class="composer-followup",
+        match self.followup_menu {
+          Some(menu) => [menu]
+          None => []
+        },
+      ),
     ),
-  )
+  ])
   for action in self.actions {
-    if action.id == "stop" {
-      continue
-    }
-    actions.push(action.render())
+    actions[action.id] = action.render(locale~)
+  }
+  // The surrounding card owns the visible focus frame.
+  let input_attrs = self.keyboard.attrs().data_set("focus-target", "")
+  let input_attrs = if self.empty_message_owner is Some(owner) {
+    input_attrs.data_set("empty-message-owner", owner)
+  } else {
+    input_attrs
   }
   let inner : Array[@html.Html] = [
+    self.attach,
     // Keep the input wrapper and its two children permanently mounted. Rabbita
     // diffs array children by position, so chips appearing must not replace
     // the focus-holding textarea subtree.
-    @html.div(class="composer-input", [
-      @html.div(class="mention-tray", self.mentions),
-      @html.textarea(
-        id="task",
-        value=self.value,
-        placeholder=self.placeholder,
-        disabled=self.disabled,
-        on_input=self.input,
-        // The surrounding card owns the visible focus frame; this marker lets
-        // the global focus styling find the textarea without drawing a second
-        // border around the control itself.
-        attrs=self.keyboard.attrs().data_set("focus-target", ""),
-        "",
-      ),
-    ]),
-    @html.div(class="composer-toolbar", [
-      @html.div(class="composer-controls", [
-        @html.div(class="composer-status", self.status),
-        @html.div(class="composer-actions", actions),
-      ]),
-    ]),
+    @html.div(
+      class=if self.shell {
+        "composer-input shell-mode"
+      } else {
+        "composer-input"
+      },
+      [
+        @html.div(class="mention-tray", self.mentions),
+        @html.textarea(
+          class="field-surface",
+          id=MessageInputId,
+          value=self.value,
+          placeholder=self.placeholder,
+          disabled=self.disabled,
+          on_input=self.input,
+          attrs=input_attrs,
+          "",
+        ),
+        // Appended after the textarea, so the chip coming and going never
+        // shifts the focus-holding textarea's position.
+        ..if self.shell {
+          [
+            @html.span(
+              class="composer-mode-chip",
+              title=ui(locale, ShellModeHint),
+              ui(locale, ShellModeLabel),
+            ),
+          ]
+        } else {
+          []
+        },
+        ..if self.history is Some(position) {
+          [@html.span(class="composer-mode-chip", position)]
+        } else {
+          []
+        },
+      ],
+    ),
+    @html.div(class="composer-actions", actions),
   ]
-  // Keep the stable input wrapper and toolbar first; transient overlays are
-  // always appended.
+  // Keep the stable attachment slot, input wrapper, and actions first;
+  // transient overlays are always appended.
   if self.overlay is Some(overlay) {
     inner.push(overlay)
   }
   // The context is one permanent sibling even when caller-specific panels
   // appear or disappear. This prevents their count from changing the inner
   // card's index and destroying textarea focus.
+  let attrs = @html.Attrs::build().data_set("focus-owner", "")
+  let attrs = if self.images is Some(emit) {
+    attrs
+    .on_paste(event => {
+      @image_input.pasted(allow_images=self.allow_images, event, emit)
+    })
+    .on_drop(event => {
+      @image_input.dropped(allow_images=self.allow_images, event, emit)
+    })
+    .on_dragover(event => @image_input.dragged(event))
+  } else {
+    attrs
+  }
   @html.section(class="composer", [
     @html.div(class="composer-context", self.before_inner),
-    @html.div(
-      class="composer-inner",
-      attrs=@html.Attrs::build().data_set("focus-owner", ""),
-      inner,
-    ),
+    @html.div(class="composer-inner input-surface", attrs~, inner),
+    @html.div(class="composer-toolbar", [
+      @html.div(class="composer-status", self.leading),
+      @html.div(class="composer-status composer-status-trailing", self.trailing),
+    ]),
   ])
 }
 
 ///|
-/// The open turn's heartbeat, docked directly above the textarea: what it is
-/// doing, how long it has been at it, and what it has spent.
-///
-/// A model call is silent for as long as it thinks — no delta, no tool
-/// result, no commit — so without this the window is indistinguishable from a
-/// hung one. Deliberately lighter than a `composer-notice`: this is the only
-/// row here that repaints every second, and a bordered card doing that reads
-/// as an alarm rather than a heartbeat.
-///
-/// Always a slot, empty when idle and collapsed by `.composer-running:empty`,
-/// the same shape as the plan panel's and for the same reason: the context
-/// column is diffed by position, so a row that came and went would shift the
-/// goal row below it on every run start and end.
-fn running_row(run : RunHeartbeat?, clock_ms~ : Double) -> @html.Html {
-  guard run is Some(run) else {
-    return @html.div(class="composer-running", ([] : Array[@html.Html]))
-  }
-  @html.div(class="composer-running", [
-    @html.span(class="composer-running-mark", ""),
-    @html.span(class="composer-running-text", run.label(clock_ms~)),
-  ])
-}
-
-///|
-/// The heartbeat as one line. Each half of the detail is reported only when
-/// genuinely known — an adopted run has no start this page witnessed, and a
-/// turn before its first usage report has no count — so both absent leaves
-/// the bare stage, which is still the one thing worth saying.
-fn RunHeartbeat::label(self : RunHeartbeat, clock_ms~ : Double) -> String {
-  let stage = match self.stage {
-    Starting => "Starting…"
-    Thinking => "Thinking…"
-    AtStep(step) => "Working · step \{step}"
-    Retrying(attempt~, max_attempts~, reason~) =>
-      "Retrying · attempt \{attempt}/\{max_attempts} · \{reason}"
-    Working => "Working…"
-    Stopping => "Stopping…"
-  }
-  let detail : Array[String] = []
-  if self.started_ms is Some(started) && clock_ms > started {
-    detail.push(elapsed_label(clock_ms - started))
-  }
-  if self.tokens > 0 {
-    detail.push("\{@labels.compact_count(self.tokens)} tokens")
-  }
-  if detail.is_empty() {
-    stage
-  } else {
-    "\{stage} (\{detail.join(" · ")})"
-  }
-}
-
-///|
-/// A running span, coarsened the way a person reads a wait: seconds under a
-/// minute, minutes and seconds under an hour, hours and minutes beyond. The
-/// units never go finer than the span's own scale — nobody waiting twenty
-/// minutes is reading the seconds column.
-fn elapsed_label(span_ms : Double) -> String {
-  let total_seconds = (span_ms / 1000.0).to_int()
-  if total_seconds < 60 {
-    return "\{total_seconds}s"
-  }
-  let minutes = total_seconds / 60
-  if minutes < 60 {
-    return "\{minutes}m \{total_seconds % 60}s"
-  }
-  "\{minutes / 60}h \{minutes % 60}m"
+/// Reveal the selected row after the new selection has rendered. Scroll only
+/// the popup list so keyboard navigation cannot move the surrounding chat.
+fn reveal_completion_selection() -> @cmd.Cmd {
+  @cmd.custom_cmd(
+    _ => {
+      guard @dom.document()
+        .query_selector(".composer .completion-list")
+        .to_option()
+        is Some(list) else {
+        return
+      }
+      guard list.query_selector(".completion-item.selected") is Some(row) else {
+        return
+      }
+      let list_rect = list.get_bounding_client_rect()
+      let row_rect = row.get_bounding_client_rect()
+      let above = row_rect.get_top() - list_rect.get_top()
+      let below = row_rect.get_bottom() - list_rect.get_bottom()
+      if above < 0 {
+        list.set_scroll_top(list.get_scroll_top() + above)
+      } else if below > 0 {
+        list.set_scroll_top(list.get_scroll_top() + below)
+      }
+    },
+    kind=@cmd.after_render,
+  )
 }
 
 ///|
@@ -872,10 +1141,10 @@ priv struct CompletionRow {
 
 ///|
 /// A reusable completion popup. `empty` describes a caller-specific
-/// empty/loading state such as "Searching..." or "No files".
+/// empty/loading state such as "Searching..." or ui(locale, NoFiles).
 priv struct CompletionView {
   rows : Array[CompletionRow]
-  selected : Int
+  selected : Int32
   hint : String
   empty : String
 }
@@ -884,17 +1153,18 @@ priv struct CompletionView {
 /// Render one completion popup. A row uses `mousedown` so choosing it keeps
 /// focus in the textarea while the owning source updates its draft.
 fn CompletionView::render(
+  locale~ : @i18n.Locale = English,
   self : CompletionView,
-  pick : (Int) -> @cmd.Cmd,
+  pick : (Int32) -> @cmd.Cmd,
 ) -> @html.Html {
-  let rows : Array[@html.Html] = []
-  for index, item in self.rows {
-    rows.push(
+  ignore(locale)
+  let rows : Array[@html.Html] = [
+    for index, item in self.rows => {
       @html.div(
         class=if index == self.selected {
-          "completion-item selected"
+          "menu-option completion-item selected"
         } else {
-          "completion-item"
+          "menu-option completion-item"
         },
         attrs=@html.Attrs::build().on_mousedown(event => {
           event.prevent_default()
@@ -904,13 +1174,13 @@ fn CompletionView::render(
           @html.span(class="completion-label", item.label),
           @html.span(class="completion-detail", item.detail),
         ],
-      ),
-    )
-  }
+      )
+    }
+  ]
   if rows.is_empty() {
     rows.push(@html.div(class="completion-empty", self.empty))
   }
-  @html.div(class="completion-menu", [
+  @html.div(class="menu-surface completion-menu", [
     @html.div(class="completion-hint", self.hint),
     @html.div(class="completion-list", rows),
   ])
@@ -922,7 +1192,10 @@ fn CompletionView::render(
 /// Enter follows the ordinary submit rule below.
 priv struct KeyboardActions {
   menu_open : Bool
-  navigate : (Int) -> @cmd.Cmd
+  prediction : @cmd.Cmd?
+  navigate : (Int32) -> @cmd.Cmd
+  // Present while the arrow keys may recall an earlier prompt.
+  history : ((Int32) -> @cmd.Cmd)?
   accept : @cmd.Cmd
   dismiss : @cmd.Cmd
   submit : @cmd.Cmd
@@ -959,9 +1232,28 @@ fn KeyboardActions::attrs(self : KeyboardActions) -> @html.Attrs {
         }
         _ => @cmd.none
       }
+    } else if event.key() == "Tab" &&
+      !(event.shift_key() ||
+      event.alt_key() ||
+      event.ctrl_key() ||
+      event.meta_key() ||
+      event.is_composing()) &&
+      self.prediction is Some(accept) {
+      event.prevent_default()
+      accept
     } else if event.key() == "Escape" && self.cancel is Some(cancel) {
       event.prevent_default()
       cancel
+    } else if self.history is Some(recall) &&
+      (event.key() == "ArrowUp" || event.key() == "ArrowDown") &&
+      !(event.shift_key() ||
+      event.alt_key() ||
+      event.ctrl_key() ||
+      event.meta_key() ||
+      event.is_composing()) &&
+      caret_at_edge(MessageInputId, up=event.key() == "ArrowUp") {
+      event.prevent_default()
+      recall(if event.key() == "ArrowUp" { -1 } else { 1 })
     } else if is_submit_shortcut(event) {
       event.prevent_default()
       self.submit
@@ -975,42 +1267,12 @@ fn KeyboardActions::attrs(self : KeyboardActions) -> @html.Attrs {
 /// Enter submits a composer unless Shift requests a newline or an IME is
 /// still composing text. Keeping this rule with the composer makes every
 /// caller use the same keyboard contract.
-fn is_submit_shortcut(event : @dom.KeyboardEvent) -> Bool {
+pub fn is_submit_shortcut(event : @dom.KeyboardEvent) -> Bool {
   event.key() == "Enter" && !event.shift_key() && !event.is_composing()
 }
-
-///|
-#deprecated("Use `==` or the `Eq` trait directly", skip_current_package=true)
-#doc(hidden)
-pub extend MissingWorktreeNotice with Eq::{equal, not_equal}
-
-///|
-#deprecated("Use `==` or the `Eq` trait directly", skip_current_package=true)
-#doc(hidden)
-pub extend ModelGroup with Eq::{equal, not_equal}
-
-///|
-#deprecated("Use `==` or the `Eq` trait directly", skip_current_package=true)
-#doc(hidden)
-pub extend ModelOption with Eq::{equal, not_equal}
-
-///|
-#deprecated("Use `==` or the `Eq` trait directly", skip_current_package=true)
-#doc(hidden)
-pub extend ModelSelect with Eq::{equal, not_equal}
-
-///|
-#deprecated("Use `==` or the `Eq` trait directly", skip_current_package=true)
-#doc(hidden)
-pub extend ReasoningSelect with Eq::{equal, not_equal}
 
 ///|
 pub extend WorktreeChoice with Debug::{to_repr}
 
 ///|
 pub extend WorktreeChoice with Eq::{equal, not_equal}
-
-///|
-#deprecated("Use `==` or the `Eq` trait directly", skip_current_package=true)
-#doc(hidden)
-pub extend WorktreeControl with Eq::{equal, not_equal}

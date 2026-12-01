@@ -84,6 +84,20 @@ At least one of `edits` / `edits_file` must yield a non-empty batch.
 | `edits[i].new_string` | string | yes | Replacement text. It must differ from `old_string`. |
 | `edits[i].start_line` | integer | yes | 1-based first line of this edit's search range. The first match at or after this line is replaced. |
 | `edits[i].end_line` | integer | no | Optional 1-based last line of this edit's search range. Defaults to the file end. |
+| `revert_if_error_delta_greater_or_equal` | integer | no (default `10`) | Revert when `after.error_count - before.error_count >= threshold`. Non-negative: `0` requires a decrease; `1` allows an unchanged total. |
+| `revert_if_warning_delta_greater_or_equal` | integer | no (off) | Revert when `after.warning_count - before.warning_count >= threshold`. Non-negative: `0` requires a decrease; `1` allows an unchanged total. Removing two warnings and introducing one passes at `0`. |
+
+Both guards compare reported count changes over all projects touched by the batch.
+The error default is `10` (`edit` defaults off); warning protection is off unless
+specified. Checks run before and after writing. An unavailable or incomplete
+baseline refuses the batch, and an unverifiable post-write check rolls it back.
+A tree moon cannot compute a build plan for is the floor: the batch is written,
+kept if the plan is computable afterwards (`data.plan_repaired`, no count
+comparison), and rolled back with moon's reason if it still is not.
+Errors can expose or hide checked packages, so counts do not prove that no new
+problems exist. Error reverts use the shared `comparability:` analysis; after
+reviewing its evidence, a reach retry uses `delta + 1`.
+For warning fixes, explicitly use error threshold `1` and warning threshold `0`.
 
 ## Action
 
@@ -93,12 +107,34 @@ once and the response lists the per-file counts:
 - `"ok: applied <n> edit(s) across <m> file(s)\n<path>: <k> edit(s)"`
 
 On failure, no files are written. Failed-edit reports name the file and the
-original edit index:
+original edit index; `old_string not found` and identical-replacement failures
+also include bounded `─── file context ───` snippets around `start_line` (plus
+exact-match line hints when `old_string` exists elsewhere in the file):
 
-- `"error multi_editing: <n> problem(s); no changes applied\n<file> edit[1] line range 10-12: old_string not found"`
+- `"error multi_editing: <n> problem(s); no changes applied\n<file> edit[1] line range 10-12: old_string not found"` (followed by a bounded file context block, and `(exact match found at line <m>)` when `old_string` matches outside the requested range)
 - `"error multi_editing: edits for <file> must be contiguous; it reappears at edit[2] after another file's edits; list all edits for a file together"`
 - `"error: multi_edit requires arguments.edits[0].start_line to be an integer"` — a present field has the wrong type.
 - `"error: multi_edit requires arguments.edits[0] to include start_line (present keys: file, line, new_string, old_string)"` — a required field is absent; the present keys are listed so a misnamed key (here `line` instead of `start_line`) is obvious.
+- `"reverted: applied <n> edit(s) across <m> file(s), but the warning count changed by <delta> (>= revert_if_warning_delta_greater_or_equal=<threshold>); ..."` — the warning guard rolled the batch back; the body lists newly observed diagnostic sites when present.
+
+Every response also carries `data` (never shown to the model; returned to
+PTC scripts and kept in the transcript): `outcome` is one of `applied`,
+`reverted`, `rejected`, `failed`, `unverified`, `error`, with `files`
+(`path`, `edits`) and `edit_count` once the batch was prepared. An applied
+batch in a MoonBit project adds `check` (counts plus up to 200 error and
+warning sites) and `threshold`; a reverted one adds `reason`
+(`error_delta`, `warning_delta`, `unverified`), the post-batch
+`check`, `introduced_count` and `removed_count` per
+severity (on kept batches too), and for the error guard the comparability `verdict`
+(`over_match`, `breakage`, `inconclusive` with `verdict_reason`,
+`certified_reach`, `plausible_reach`), its site lists, and `reissue_with`
+when a reach verdict names the value that admits the unchanged batch; a
+failed batch adds `failures` (`file`, `index`, `range`, `message`); a
+rejected one adds `parse_errors` (per file: `path`, `introduced`, `errors`).
+On applied outcomes, `check` and `baseline` retain the first-project view;
+`check_all` and `baseline_all` contain the merged view when multiple projects
+were checked. Both guards decide using that merged view. Error-triggered reverts
+report the merged `check`; warning-triggered reverts retain both views.
 
 ```moonbit check
 ///|
@@ -141,7 +177,7 @@ async test "multi_edit applies fixes through the registry" {
       "ok: applied 2 edit(s) across 1 file(s)\n\{path}: 2 edit(s)",
     )
     assert_false(output.is_error)
-    assert_eq(@fs.read_file(path).text(), "let a = new_a\nlet b = new_b\n")
+    assert_eq(@fs.read_text(path), "let a = new_a\nlet b = new_b\n")
   })
 }
 ```

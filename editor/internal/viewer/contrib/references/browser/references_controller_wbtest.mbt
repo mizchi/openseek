@@ -36,13 +36,13 @@ async fn ReferencesControllerTestTasks::run_all(
 ///|
 priv struct ReferencesControllerTestHost {
   source_model : @model.TextModel
-  surface_generation : Ref[Int]
+  surface_generation : Ref[Int32]
   current : Ref[Bool]
   container : @rdom.Element
-  mount_count : Ref[Int]
-  mount_dispose_count : Ref[Int]
-  reveal_count : Ref[Int]
-  restore_focus_count : Ref[Int]
+  mount_count : Ref[Int32]
+  mount_dispose_count : Ref[Int32]
+  reveal_count : Ref[Int32]
+  restore_focus_count : Ref[Int32]
   opened_resources : Array[String]
   messages : Array[String]
 }
@@ -79,7 +79,14 @@ fn ReferencesControllerTestHost::host(
       )
     },
     reveal_anchor: _anchor => self.reveal_count.val += 1,
-    restore_source_focus: () => self.restore_focus_count.val += 1,
+    restore_source_focus: anchor => {
+      if self.current.val &&
+        anchor.model().same(self.source_model) &&
+        anchor.surface_generation() == self.surface_generation.val &&
+        anchor.model_is_current() {
+        self.restore_focus_count.val += 1
+      }
+    },
     open_location: (location, _mode, _source) => {
       self.opened_resources.push(location.uri.to_string())
       true
@@ -91,7 +98,7 @@ fn ReferencesControllerTestHost::host(
 ///|
 fn references_controller_test_host(
   model : @model.TextModel,
-  surface_generation : Ref[Int],
+  surface_generation : Ref[Int32],
 ) -> ReferencesControllerTestHost {
   {
     source_model: model,
@@ -111,10 +118,10 @@ fn references_controller_test_host(
 priv struct ReferencesControllerTestPreviewLog {
   resources : Array[String]
   targets : Array[@base_common.Range]
-  match_counts : Array[Int]
+  match_counts : Array[Int32]
   modes : Array[@references.ReferencesPeekMode]
-  dispose_count : Ref[Int]
-  focus_count : Ref[Int]
+  dispose_count : Ref[Int32]
+  focus_count : Ref[Int32]
   contains_focus : Ref[Bool]
   on_dispose : Ref[(() -> Unit)?]
 }
@@ -175,7 +182,7 @@ fn references_controller_test_model(resource : String) -> @model.TextModel {
 ///|
 fn references_controller_test_anchor(
   model : @model.TextModel,
-  surface_generation : Int,
+  surface_generation : Int32,
 ) -> @goto_symbol.SymbolNavigationAnchor {
   @goto_symbol.SymbolNavigationAnchor::from_model(
     model,
@@ -237,8 +244,8 @@ async test "controller toggles one surface session and replaces previews in plac
   )
   let anchor = references_controller_test_anchor(model, surface_generation.val)
   let locations : Array[@language.Location] = [
-    { uri: model.uri, range: Range(1, 14, 1, 20), },
-    { uri: model.uri, range: Range(2, 14, 2, 20), },
+    { is_test: None, uri: model.uri, range: Range(1, 14, 1, 20), },
+    { is_test: None, uri: model.uri, range: Range(2, 14, 2, 20), },
   ]
 
   assert_true(controller.toggle_locations(anchor, Definitions, locations))
@@ -272,6 +279,111 @@ async test "controller toggles one surface session and replaces previews in plac
 }
 
 ///|
+async test "widget dismissal outlives its anchor but cannot close a replacement session" {
+  let browser = install_references_peek_test_browser()
+  defer browser.dispose()
+  let model = references_controller_test_model("file:///dismiss-source.mbt")
+  defer model.dispose()
+  let surface_generation = Ref(1)
+  let host = references_controller_test_host(model, surface_generation)
+  let previews = ReferencesControllerTestPreviewLog()
+  let tasks = ReferencesControllerTestTasks()
+  let controller = ReferencesController(
+    host.host(),
+    previews.factory(),
+    resolver?=None,
+    task => tasks.schedule(task),
+  )
+  defer controller.dispose()
+  let location : @language.Location = {
+    is_test: None,
+    uri: model.uri,
+    range: Range(1, 14, 1, 20),
+  }
+  assert_true(
+    controller.toggle_locations(
+      references_controller_test_anchor(model, surface_generation.val),
+      Definitions,
+      [location],
+    ),
+  )
+  tasks.run_all()
+  guard controller.widget is Some(old_widget) else {
+    fail("expected an open Peek widget")
+  }
+  surface_generation.val += 1
+  (old_widget.callbacks.on_close)()
+  assert_eq(controller.phase(), PeekClosed)
+  assert_eq(host.mount_dispose_count.val, 1)
+  assert_eq(previews.dispose_count.val, 1)
+  assert_eq(host.restore_focus_count.val, 0)
+
+  assert_true(
+    controller.toggle_locations(
+      references_controller_test_anchor(model, surface_generation.val),
+      Definitions,
+      [location],
+    ),
+  )
+  tasks.run_all()
+  guard controller.widget is Some(new_widget) else {
+    fail("expected a replacement Peek widget")
+  }
+  (old_widget.callbacks.on_close)()
+  assert_true(controller.phase() is PeekShown(_, _))
+  assert_eq(host.mount_dispose_count.val, 1)
+  assert_eq(previews.dispose_count.val, 1)
+  assert_eq(host.restore_focus_count.val, 0)
+  (new_widget.callbacks.on_close)()
+  assert_eq(controller.phase(), PeekClosed)
+  assert_eq(host.mount_dispose_count.val, 2)
+  assert_eq(previews.dispose_count.val, 2)
+  assert_eq(host.restore_focus_count.val, 1)
+  browser.flush_animation_frames()
+}
+
+///|
+async test "source replacement during preview disposal suppresses stale focus restoration" {
+  let browser = install_references_peek_test_browser()
+  defer browser.dispose()
+  let model = references_controller_test_model(
+    "file:///replace-focus-source.mbt",
+  )
+  defer model.dispose()
+  let surface_generation = Ref(1)
+  let host = references_controller_test_host(model, surface_generation)
+  let previews = ReferencesControllerTestPreviewLog()
+  let tasks = ReferencesControllerTestTasks()
+  let controller = ReferencesController(
+    host.host(),
+    previews.factory(),
+    resolver?=None,
+    task => tasks.schedule(task),
+  )
+  defer controller.dispose()
+  let location : @language.Location = {
+    is_test: None,
+    uri: model.uri,
+    range: Range(1, 14, 1, 20),
+  }
+  assert_true(
+    controller.toggle_locations(
+      references_controller_test_anchor(model, surface_generation.val),
+      Definitions,
+      [location],
+    ),
+  )
+  tasks.run_all()
+  previews.on_dispose.val = Some(() => surface_generation.val += 1)
+  controller.close(restore_focus=true)
+  assert_eq(controller.phase(), PeekClosed)
+  assert_eq(previews.dispose_count.val, 1)
+  assert_eq(host.mount_dispose_count.val, 1)
+  assert_eq(host.restore_focus_count.val, 0)
+  browser.flush_animation_frames()
+}
+
+///|
 async test "separate controllers keep Code and Markdown-like sessions isolated" {
   let browser = install_references_peek_test_browser()
   defer browser.dispose()
@@ -299,6 +411,7 @@ async test "separate controllers keep Code and Markdown-like sessions isolated" 
     task => tasks.schedule(task),
   )
   let location : @language.Location = {
+    is_test: None,
     uri: model.uri,
     range: Range(1, 14, 1, 20),
   }
@@ -348,20 +461,19 @@ async test "dispose marks the controller stale before resource callbacks can reo
   )
   let anchor = references_controller_test_anchor(model, surface_generation.val)
   let location : @language.Location = {
+    is_test: None,
     uri: model.uri,
     range: Range(1, 14, 1, 20),
   }
   assert_true(controller.toggle_locations(anchor, Definitions, [location]))
   tasks.run_all()
   assert_true(controller.phase() is PeekShown(_, _))
-  let reopen_result = Ref(true)
+  let mut reopen_result = true
   previews.on_dispose.val = Some(() => {
-    reopen_result.val = controller.toggle_locations(anchor, Definitions, [
-      location,
-    ])
+    reopen_result = controller.toggle_locations(anchor, Definitions, [location])
   })
   controller.dispose()
-  assert_false(reopen_result.val)
+  assert_false(reopen_result)
   assert_eq(controller.phase(), PeekClosed)
   assert_eq(host.mount_count.val, 1)
   assert_eq(host.mount_dispose_count.val, 1)
@@ -379,8 +491,8 @@ async test "resolver leases transfer on preview replacement and release on close
   defer source.dispose()
   defer target_a.dispose()
   defer target_b.dispose()
-  let release_a = Ref(0)
-  let release_b = Ref(0)
+  let mut release_a = 0
+  let mut release_b = 0
   let resolver_calls : Array[String] = []
   let resolver = @navigation_api.TextModelResolverHandle(resolve=(
     resource,
@@ -388,9 +500,9 @@ async test "resolver leases transfer on preview replacement and release on close
   ) => {
     resolver_calls.push(resource.to_string())
     if resource.to_string() == target_a.uri.to_string() {
-      Some(TextModelReference(target_a, release=() => release_a.val += 1))
+      Some(TextModelReference(target_a, release=() => release_a += 1))
     } else if resource.to_string() == target_b.uri.to_string() {
-      Some(TextModelReference(target_b, release=() => release_b.val += 1))
+      Some(TextModelReference(target_b, release=() => release_b += 1))
     } else {
       None
     }
@@ -406,8 +518,8 @@ async test "resolver leases transfer on preview replacement and release on close
     task => tasks.schedule(task),
   )
   let locations : Array[@language.Location] = [
-    { uri: target_a.uri, range: Range(1, 5, 1, 11), },
-    { uri: target_b.uri, range: Range(2, 5, 2, 11), },
+    { is_test: None, uri: target_a.uri, range: Range(1, 5, 1, 11), },
+    { is_test: None, uri: target_b.uri, range: Range(2, 5, 2, 11), },
   ]
   assert_true(
     controller.toggle_locations(
@@ -424,24 +536,24 @@ async test "resolver leases transfer on preview replacement and release on close
   assert_eq(resolver_calls[0], target_a.uri.to_string())
   assert_eq(resolver_calls[1], target_a.uri.to_string())
   assert_eq(previews.resources, [target_a.uri.to_string()])
-  assert_eq(release_a.val, 0)
+  assert_eq(release_a, 0)
 
   controller.move_selection(1)
-  assert_eq(release_a.val, 0)
+  assert_eq(release_a, 0)
   assert_eq(previews.dispose_count.val, 0)
   assert_eq(tasks.tasks.length(), 2)
   tasks.run_all()
-  assert_eq(release_a.val, 1)
+  assert_eq(release_a, 1)
   assert_eq(previews.dispose_count.val, 1)
   assert_eq(resolver_calls.length(), 4)
   assert_eq(resolver_calls[2], target_b.uri.to_string())
   assert_eq(resolver_calls[3], target_b.uri.to_string())
   assert_eq(previews.resources[1], target_b.uri.to_string())
-  assert_eq(release_b.val, 0)
+  assert_eq(release_b, 0)
 
   controller.close(restore_focus=false)
-  assert_eq(release_a.val, 2)
-  assert_eq(release_b.val, 2)
+  assert_eq(release_a, 2)
+  assert_eq(release_b, 2)
   assert_eq(previews.dispose_count.val, 2)
   assert_false(target_a.is_disposed())
   assert_false(target_b.is_disposed())
@@ -459,14 +571,14 @@ async test "stale and invalid resolver results are released without preview inst
   defer source.dispose()
   defer requested.dispose()
   defer wrong.dispose()
-  let releases = Ref(0)
-  let saw_cancelled = Ref(false)
+  let mut releases = 0
+  let mut saw_cancelled = false
   let resolver = @navigation_api.TextModelResolverHandle(resolve=(
     _resource,
     token,
   ) => {
-    saw_cancelled.val = token.is_cancellation_requested()
-    Some(TextModelReference(wrong, release=() => releases.val += 1))
+    saw_cancelled = token.is_cancellation_requested()
+    Some(TextModelReference(wrong, release=() => releases += 1))
   })
   let surface_generation = Ref(5)
   let host = references_controller_test_host(source, surface_generation)
@@ -479,6 +591,7 @@ async test "stale and invalid resolver results are released without preview inst
     task => tasks.schedule(task),
   )
   let location : @language.Location = {
+    is_test: None,
     uri: requested.uri,
     range: Range(1, 5, 1, 11),
   }
@@ -491,8 +604,8 @@ async test "stale and invalid resolver results are released without preview inst
   )
   controller.close(restore_focus=false)
   tasks.run_all()
-  assert_true(saw_cancelled.val)
-  assert_eq(releases.val, 2)
+  assert_true(saw_cancelled)
+  assert_eq(releases, 2)
   assert_eq(previews.resources.length(), 0)
   assert_eq(controller.phase(), PeekClosed)
 
@@ -504,7 +617,7 @@ async test "stale and invalid resolver results are released without preview inst
     ),
   )
   tasks.run_all()
-  assert_eq(releases.val, 4)
+  assert_eq(releases, 4)
   assert_eq(previews.resources.length(), 0)
   assert_true(controller.phase() is PeekUnavailable(_, _))
   browser.flush_animation_frames()

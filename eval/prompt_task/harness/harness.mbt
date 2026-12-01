@@ -6,7 +6,7 @@
 pub async fn run_experiments(config : Config) -> RunManifest {
   require_api_access(config.api_key, config.model)
   @runner.prepare_output_dir(config.out_dir)
-  let task_template = @fs.read_file(config.task_file).text()
+  let task_template = @fs.read_text(config.task_file)
   let trials = @runner.run_indexed_with_concurrency(
     config.runs,
     config.concurrency,
@@ -33,7 +33,7 @@ pub async fn run_experiments(config : Config) -> RunManifest {
 async fn run_trial(
   config : Config,
   task_template : String,
-  index : Int,
+  index : Int32,
 ) -> TrialArtifact {
   let trial_name = @runner.padded_index(index + 1)
   let workspace = "\{config.out_dir}/workspaces/\{trial_name}"
@@ -55,10 +55,7 @@ async fn run_trial(
   let (program, args) = if config.engine != "" {
     (@fs.realpath(config.engine), ["run"])
   } else {
-    (
-      "moon",
-      ["run", "--target", "native", "\{repo_root}/cmd/openseek", "--", "run"],
-    )
+    ("moon", ["run", "--target", "native", repo_root, "--", "run"])
   }
   args.append([
     "--max-steps",
@@ -79,15 +76,18 @@ async fn run_trial(
     args.push(@fs.realpath(config.system_prompt_addendum_file))
   }
   args.push(task)
-  let (exit_code, output) = @process.collect_output_merged(
+  let result = @process.run(
     program,
     args,
     extra_env=trial_extra_env(config, real_workspace),
     inherit_env=true,
     cwd=repo_root,
+    stdout=Collect,
+    stderr=DuplicateStdout,
   )
+  let exit_code = result.exit_code
   let log_path = "\{config.out_dir}/logs/\{trial_name}.log"
-  @fs.write_file(log_path, output.text(), create_mode=CreateOrTruncate)
+  @fs.write_text(log_path, result.stdout_text(), create_mode=CreateOrTruncate)
   let events_path = discover_session_events(
     real_workspace,
     session_id,
@@ -113,6 +113,9 @@ fn trial_extra_env(
     "OPENSEEK_MAX_STEPS": config.max_steps.to_string(),
     "OPENSEEK_GLOBAL_SKILLS_DIR": "\{real_workspace}/.no-global-skills",
   }
+  if config.model is Custom(_, context_window~) {
+    env["OPENSEEK_CONTEXT_WINDOW"] = context_window.to_string()
+  }
   // An explicit `api_key` overrides this model's provider key for every trial.
   // An empty one means "let the engine inherit its provider key from the
   // parent environment" — the only way one suite can span providers, since
@@ -120,18 +123,9 @@ fn trial_extra_env(
   // shared key cannot authenticate all providers. Overriding unconditionally
   // would clobber another provider's inherited key with the wrong key.
   if config.api_key != "" {
-    env[api_key_env_for_model(config.model)] = config.api_key
+    env[config.model.api_key_env()] = config.api_key
   }
   env
-}
-
-///|
-fn api_key_env_for_model(model : @deepseek.Model) -> String {
-  match model {
-    Kimi(_) => "KIMI"
-    Glm(_) => "GLM"
-    Deepseek(_) => "DEEPSEEK"
-  }
 }
 
 ///|
@@ -143,7 +137,7 @@ fn require_api_access(api_key : String, model : @deepseek.Model) -> Unit raise {
   if api_key != "" {
     return
   }
-  let env_var = api_key_env_for_model(model)
+  let env_var = model.api_key_env()
   if @env.get_env_var(env_var) is Some(value) && value != "" {
     return
   }

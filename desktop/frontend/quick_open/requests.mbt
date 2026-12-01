@@ -21,14 +21,14 @@ fn file_request(
   root~ : @common.Uri?,
   cache_key : String,
   query : String,
-  generation : Int,
+  generation : Int32,
   kind : FileRequestKind,
 ) -> @cmd.Cmd {
   guard root is Some(root) && @resource.belongs_to(root, owner.channel) else {
     return @cmd.none
   }
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let reply = @interop.bridge_request(
         owner.channel,
         @commands.fs_search_files,
@@ -83,6 +83,7 @@ fn file_request(
         }
       }
     })
+    |> ignore
   })
 }
 
@@ -92,10 +93,10 @@ fn file_request(
 fn cancel_file_search(
   owner : @interop.ConversationKey,
   cache_key : String,
-  generation : Int,
+  generation : Int32,
 ) -> @cmd.Cmd {
   @cmd.custom_cmd(_scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       ignore(
         @interop.bridge_request(
           owner.channel,
@@ -106,6 +107,7 @@ fn cancel_file_search(
         _ => ()
       }
     })
+    |> ignore
   })
 }
 
@@ -116,7 +118,7 @@ fn clear_file_cache(
   cache_key : String,
 ) -> @cmd.Cmd {
   @cmd.custom_cmd(_scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       ignore(
         @interop.bridge_request(
           owner.channel,
@@ -127,6 +129,7 @@ fn clear_file_cache(
         _ => ()
       }
     })
+    |> ignore
   })
 }
 
@@ -134,19 +137,48 @@ fn clear_file_cache(
 /// Search workspace symbols and route the reply back to the exact owning run.
 fn symbol_request(
   emit : @cmd.Emit[Msg],
-  root : @common.Uri?,
-  owner : @interop.ConversationKey,
+  input : Input,
   query : String,
-  generation : Int,
+  generation : Int32,
 ) -> @cmd.Cmd {
-  guard root is Some(root) && @resource.belongs_to(root, owner.channel) else {
-    return @cmd.none
-  }
+  let owner = input.owner
+  guard input.root is Some(root) else { return @cmd.none }
   @symbols.search(
     owner,
     query,
     root~,
+    cloud?=input.cloud_access,
     loaded=items => emit(SymbolsLoaded(owner~, query~, generation~, items~)),
     failed=emit(SymbolsRequestFailed(owner~, query~, generation~)),
   )
+}
+
+///|
+/// Cloud exposes a complete file snapshot; ranking is local so every query
+/// searches the whole index without borrowing a Host cache or transport.
+fn cloud_file_request(
+  emit : @cmd.Emit[Msg],
+  input : Input,
+  generation : Int32,
+) -> @cmd.Cmd {
+  guard input.owner is @interop.Cloud(session~, ..) &&
+    input.cloud_access is Some(access) else {
+    return @cmd.none
+  }
+  let owner = input.owner
+  @cmd.custom_cmd(scheduler => {
+    @js.Promise::from_async(() => {
+      let paths = @cloud_client.read_file_index(access.token, session) catch {
+        _ => {
+          scheduler.add(emit(CloudFilesFailed(owner~, generation~)))
+          return
+        }
+      }
+      let files = [
+        for path in paths if !path.is_empty() => @pathx.Relative(path)
+      ]
+      scheduler.add(emit(CloudFilesLoaded(owner~, generation~, files~)))
+    })
+    |> ignore
+  })
 }

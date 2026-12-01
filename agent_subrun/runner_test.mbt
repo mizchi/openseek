@@ -1,9 +1,21 @@
 ///|
 /// Parent-runner tests against SCRIPTED children: any process that speaks
-/// the contract (JSONL events on stdout, a final `subrun_report` line,
-/// stdin EOF as cancel) exercises spawn/drain/deadline/teardown without a
-/// model or a built binary — the same hermetic trick the MCP stdio tests
-/// use. Skips cleanly where the sandbox forbids spawning `sh`.
+/// transport 2 of the workflow child contract (one request line on stdin,
+/// stdin EOF as cancel, one result file) exercises spawn/deadline/teardown
+/// without a model or a built binary — the same hermetic trick the MCP
+/// stdio tests use. Skips cleanly where the sandbox forbids spawning `sh`.
+///
+/// Every scripted child starts with `child_preamble`: it reads the request,
+/// keeps the result path (`$1`, from `{result_file}`) as `$RESULT` and the
+/// request id as `$id`, and `result FIELDS` writes a result answering it.
+let child_preamble : String =
+  #|read line
+  #|RESULT=$1
+  #|id=$(printf '%s' "$line" | sed -e 's/.*"request_id":"\([^"]*\)".*/\1/')
+  #|result() { printf '{"version":1,"request_id":"%s",%s}' "$id" "$1" > "$RESULT"; }
+  #|
+
+///|
 fn parse_answer(json : Json) -> Result[String, String] {
   match json {
     { "answer": String(answer), .. } => Ok(answer)
@@ -14,12 +26,12 @@ fn parse_answer(json : Json) -> Result[String, String] {
 ///|
 async fn run_script(
   script : String,
-  wall_deadline_ms? : Int = 10_000,
+  wall_deadline_ms~ : Int32 = 10_000,
   emit_event? : (@protocol.Event) -> Unit,
 ) -> @agent_subrun.SubrunResult[String] {
   @agent_subrun.run_subrun(
     command="sh",
-    args=["-c", script],
+    args=["-c", child_preamble + script, "sh", @spawn.ResultFilePlaceholder],
     input={ "query": "q" },
     parse_report=parse_answer,
     wall_deadline_ms~,
@@ -36,8 +48,7 @@ async fn run_script(
 /// that wrongly folds stream errors into Failed (review finding).
 async fn can_spawn_sh() -> Bool {
   let script =
-    #|read line
-    #|printf '{"subrun_report": {"answer": "probe"}}\n'
+    #|result '"status":"completed","output":{"answer":"probe"}'
   // The probe must never throw: under fork pressure (EAGAIN) or a
   // spawn-hostile sandbox it reports false and the test skips.
   let result = run_script(script) catch { _ => return false }
@@ -50,7 +61,7 @@ async test "a spawn failure folds into Failed" {
   let events : Array[@protocol.Event] = []
   let result = @agent_subrun.run_subrun(
     command="/nonexistent/openseek-not-here",
-    args=[],
+    args=[@spawn.ResultFilePlaceholder],
     input={ "query": "q" },
     parse_report=parse_answer,
     wall_deadline_ms=2_000,
@@ -62,43 +73,17 @@ async test "a spawn failure folds into Failed" {
     fail("expected one bracket pair, got \{Repr(events)}")
   }
   guard result.terminal() is Failed(reason) else {
-    // Some sandboxes surface spawn refusal as an immediate empty exit:
-    // accept NoReport there but never a hang or crash.
-    assert_true(result.terminal() is NoReport)
-    assert_eq(bracket_status, "no_report")
-    return
+    fail("expected Failed, got \{Repr(result.terminal())}")
   }
-  assert_true(reason.contains("spawn") || reason.contains("subrun"))
+  // Some sandboxes surface spawn refusal as an immediate failed exit.
+  assert_true(reason.contains("spawn") || reason.contains("exited"))
   assert_eq(bracket_status, "failed")
 }
 
 ///|
-async test "events and the report line are drained and accounted" {
+async test "a result without a report is NoReport" {
   let script =
-    #|read line
-    #|printf '{"event":"agent_step","step":1}\n'
-    #|printf 'not json at all\n'
-    #|printf '{"event":"usage","usage":{"prompt_tokens":90,"completion_tokens":10,"total_tokens":100,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":90}}\n'
-    #|printf '{"event":"agent_step","step":2}\n'
-    #|printf '{"event":"usage","usage":{"prompt_tokens":95,"completion_tokens":5,"total_tokens":100,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":95}}\n'
-    #|printf '{"subrun_report": {"answer": "forty-two"}}\n'
-  guard can_spawn_sh() else {
-    println("skipped: cannot spawn sh")
-    return
-  }
-  let result = run_script(script)
-  assert_true(result.value() is Some("forty-two"))
-  debug_inspect(result.terminal(), content="Captured")
-  assert_eq(result.steps_used(), 2)
-  assert_eq(result.prompt_tokens(), 185)
-  assert_eq(result.completion_tokens(), 15)
-}
-
-///|
-async test "a clean exit without a report is NoReport" {
-  let script =
-    #|read line
-    #|printf '{"event":"agent_step","step":1}\n'
+    #|result '"status":"no_report"'
   guard can_spawn_sh() else {
     println("skipped: cannot spawn sh")
     return
@@ -113,10 +98,9 @@ async test "a clean exit without a report is NoReport" {
 }
 
 ///|
-async test "an observed step exhaustion without a report is MaxSteps" {
+async test "step exhaustion without a report is MaxSteps" {
   let script =
-    #|read line
-    #|printf '{"event":"max_steps_exhausted"}\n'
+    #|result '"status":"max_steps_exhausted"'
   guard can_spawn_sh() else {
     println("skipped: cannot spawn sh")
     return
@@ -132,8 +116,7 @@ async test "an observed step exhaustion without a report is MaxSteps" {
 ///|
 async test "a garbled report is Failed, never rendered" {
   let script =
-    #|read line
-    #|printf '{"subrun_report": {"answer": 42}}\n'
+    #|result '"status":"completed","output":{"answer":42}'
   guard can_spawn_sh() else {
     println("skipped: cannot spawn sh")
     return
@@ -149,9 +132,8 @@ async test "a garbled report is Failed, never rendered" {
 /// EOF with its report inside the grace window still counts as Captured.
 async test "a report arriving in the cancel grace window still captures" {
   let script =
-    #|read line
     #|read _ignored
-    #|printf '{"subrun_report": {"answer": "flushed on eof"}}\n'
+    #|result '"status":"completed","output":{"answer":"flushed on eof"}'
   guard can_spawn_sh() else {
     println("skipped: cannot spawn sh")
     return
@@ -159,53 +141,6 @@ async test "a report arriving in the cancel grace window still captures" {
   let result = run_script(script, wall_deadline_ms=300)
   assert_true(result.value() is Some("flushed on eof"))
   debug_inspect(result.terminal(), content="Captured")
-}
-
-///|
-/// A child that ignores the graceful cancel is terminated after the grace
-/// and reported TimedOut.
-async test "a stalling child times out after deadline and grace" {
-  let script =
-    #|read line
-    #|sleep 60
-  guard can_spawn_sh() else {
-    println("skipped: cannot spawn sh")
-    return
-  }
-  let result = run_script(script, wall_deadline_ms=300)
-  assert_true(result.value() is None)
-  debug_inspect(result.terminal(), content="TimedOut")
-}
-
-///|
-/// External cancellation must RE-RAISE out of run_subrun, never fold into a
-/// terminal. Pinned by awaiting the cancelled task directly: a runner that
-/// swallowed the cancellation would complete with a SubrunResult and fail
-/// this test. (An outer with_timeout_opt cannot pin this — it returns None
-/// whether or not the body re-raised; review finding.)
-async test "external cancellation re-raises out of the runner" {
-  guard can_spawn_sh() else {
-    println("skipped: cannot spawn sh")
-    return
-  }
-  let script =
-    #|read line
-    #|sleep 60
-  @async.with_task_group() <| group => {
-    let task = group.spawn(() => run_script(script, wall_deadline_ms=30_000))
-    @async.sleep(300)
-    task.cancel()
-    let mut reraised = false
-    let outcome : @agent_subrun.SubrunResult[String]? = Some(task.wait()) catch {
-      error => {
-        reraised = @async.is_cancellation_error(error) ||
-          @async.is_being_cancelled()
-        None
-      }
-    }
-    assert_true(reraised)
-    assert_true(outcome is None)
-  }
 }
 
 ///|
@@ -221,28 +156,11 @@ async test "the input pipe stays open until the deadline" {
     return
   }
   let script =
-    #|read line
     #|read second || exit 7
     #|exit 7
   let result = run_script(script, wall_deadline_ms=500)
   assert_true(result.value() is None)
   debug_inspect(result.terminal(), content="TimedOut")
-}
-
-///|
-/// A crash-class child — nonzero exit, no failure event, no report — is
-/// classified Failed via its exit status, never NoReport.
-async test "a nonzero exit without a report is Failed by exit status" {
-  let script =
-    #|read line
-    #|exit 3
-  guard can_spawn_sh() else {
-    println("skipped: cannot spawn sh")
-    return
-  }
-  let result = run_script(script)
-  guard result.terminal() is Failed(reason) else { fail("expected Failed") }
-  assert_true(reason.contains("exited 3"))
 }
 
 ///|
@@ -265,10 +183,7 @@ async test "a run emits a matched started/finished bracket pair" {
     return
   }
   let script =
-    #|read line
-    #|printf '{"event":"agent_step","step":2}\n'
-    #|printf '{"event":"usage","usage":{"prompt_tokens":90,"completion_tokens":10,"total_tokens":100,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":90}}\n'
-    #|printf '{"subrun_report": {"answer": "forty-two"}}\n'
+    #|result '"status":"completed","output":{"answer":"forty-two"},"usage":{"prompt_tokens":90,"completion_tokens":10,"total_tokens":100,"prompt_cache_hit_tokens":0,"prompt_cache_miss_tokens":90},"steps":2'
   let events : Array[@protocol.Event] = []
   let result = run_script(script, emit_event=bracket_collector(events))
   debug_inspect(result.terminal(), content="Captured")
@@ -280,7 +195,8 @@ async test "a run emits a matched started/finished bracket pair" {
         status="captured",
         steps=2,
         prompt_tokens=90,
-        completion_tokens=10
+        completion_tokens=10,
+        unaccounted=None,
       ),
     ] else {
     fail("expected exactly one started/finished pair, got \{Repr(events)}")
@@ -295,7 +211,6 @@ async test "a timed-out run still closes its bracket" {
     return
   }
   let script =
-    #|read line
     #|sleep 60
   let events : Array[@protocol.Event] = []
   let result = run_script(
@@ -303,6 +218,7 @@ async test "a timed-out run still closes its bracket" {
     wall_deadline_ms=300,
     emit_event=bracket_collector(events),
   )
+  assert_true(result.value() is None)
   debug_inspect(result.terminal(), content="TimedOut")
   guard events is [SubrunStarted(..), SubrunFinished(status="timed_out", ..)] else {
     fail("expected a timed_out pair, got \{Repr(events)}")
@@ -310,6 +226,12 @@ async test "a timed-out run still closes its bracket" {
 }
 
 ///|
+/// External cancellation must RE-RAISE out of run_subrun, never fold into a
+/// terminal. Pinned by awaiting the cancelled task directly: a runner that
+/// swallowed the cancellation would complete with a SubrunResult and fail
+/// this test. (An outer with_timeout_opt cannot pin this — it returns None
+/// whether or not the body re-raised; review finding.)
+///
 /// Cancellation must still close the bracket — emitted BEFORE the re-raise,
 /// so a reader never shows the sub-run as running forever.
 async test "external cancellation closes the bracket before re-raising" {
@@ -318,7 +240,6 @@ async test "external cancellation closes the bracket before re-raising" {
     return
   }
   let script =
-    #|read line
     #|sleep 60
   let events : Array[@protocol.Event] = []
   @async.with_task_group() <| group => {
@@ -331,9 +252,23 @@ async test "external cancellation closes the bracket before re-raising" {
     })
     @async.sleep(300)
     task.cancel()
-    let _ = Some(task.wait()) catch { _ => None }
+    let mut reraised = false
+    let outcome : @agent_subrun.SubrunResult[String]? = Some(task.wait()) catch {
+      error => {
+        reraised = error is @async.WaitedTaskAlreadyCancelled
+        None
+      }
+    }
+    assert_true(reraised)
+    assert_true(outcome is None)
   }
-  guard events is [SubrunStarted(..), SubrunFinished(status="cancelled", ..)] else {
+  // A result-file child's spend is known only from its result: a cancelled
+  // one's is unknown, never zero.
+  guard events
+    is [
+      SubrunStarted(..),
+      SubrunFinished(status="cancelled", unaccounted=Some(_), ..),
+    ] else {
     fail("expected a cancelled pair, got \{Repr(events)}")
   }
 }
@@ -345,8 +280,7 @@ async test "sub-run ids are unique across runs" {
     return
   }
   let script =
-    #|read line
-    #|printf '{"subrun_report": {"answer": "ok"}}\n'
+    #|result '"status":"completed","output":{"answer":"ok"}'
   let events : Array[@protocol.Event] = []
   let _ = run_script(script, emit_event=bracket_collector(events))
   let _ = run_script(script, emit_event=bracket_collector(events))
@@ -365,14 +299,13 @@ async test "sub-run ids are unique across runs" {
 }
 
 ///|
-async test "an observed context yield closes with its status" {
+async test "a context yield closes with its status" {
   guard can_spawn_sh() else {
     println("skipped: cannot spawn sh")
     return
   }
   let script =
-    #|read line
-    #|printf '{"event":"context_yield","to_sequence":9,"answer":"partial"}\n'
+    #|result '"status":"context_yield","reason":"partial"'
   let events : Array[@protocol.Event] = []
   let result = run_script(script, emit_event=bracket_collector(events))
   debug_inspect(result.terminal(), content="ContextYield")
@@ -383,75 +316,49 @@ async test "an observed context yield closes with its status" {
 }
 
 ///|
-/// With a `ChildSession` the runner appends the child's durable-session
-/// argv AFTER allocating the sub-run id: the scripted child's positional
-/// view of its own argv pins both flag names and the `<parent>-<id>`
-/// derivation, and the result carries the same id.
-async test "child_session appends session argv derived from the sub-run id" {
-  let script =
-    #|read line
-    #|printf '{"subrun_report": {"answer": "%s %s %s %s"}}\n' "$0" "$1" "$2" "$3"
-  guard can_spawn_sh() else {
-    println("skipped: cannot spawn sh")
-    return
-  }
-  let result = @agent_subrun.run_subrun(
-    command="sh",
-    args=["-c", script],
-    input={ "query": "q" },
-    parse_report=parse_answer,
-    wall_deadline_ms=10_000,
-    kind="test-kind",
-    label="argv probe",
-    child_session=ChildSession(root="/tmp/subrun-root", parent="parent-id"),
-  )
-  guard result.value() is Some(argv) else {
-    fail("expected a captured report, got \{Repr(result.terminal())}")
-  }
-  assert_eq(
-    argv,
-    "--session parent-id-\{result.subrun_id()} --session-root /tmp/subrun-root",
-  )
-}
-
-///|
-/// The ChildSession ordinal floor bumps the process counter monotonically:
-/// a resumed parent that scanned 49_999 persisted children never hands out
-/// a session id an earlier process already used. (The floor is absurdly
-/// high so no other test's allocations can reach it first.)
-async test "child_session's ordinal floor skips persisted ids" {
-  let script =
-    #|read line
-    #|printf '{"subrun_report": {"answer": "%s"}}\n' "$1"
-  guard can_spawn_sh() else {
-    println("skipped: cannot spawn sh")
-    return
-  }
-  let result = @agent_subrun.run_subrun(
-    command="sh",
-    args=["-c", script],
-    input={ "query": "q" },
-    parse_report=parse_answer,
-    wall_deadline_ms=10_000,
-    kind="test-kind",
-    label="ordinal floor",
-    child_session=ChildSession(
-      root="/tmp/subrun-root",
-      parent="resumed",
-      first_free=50_000,
-    ),
-  )
-  guard result.value() is Some(session_arg) else {
-    fail("expected a captured report, got \{Repr(result.terminal())}")
-  }
-  // $1 is the --session value: parent + the allocated id, at or past the floor.
-  assert_eq(session_arg, "resumed-\{result.subrun_id()}")
-  guard result.subrun_id().strip_prefix("sr-") is Some(digits) else {
-    fail("unexpected subrun id \{result.subrun_id()}")
+fn ordinal_of(subrun_id : String) -> Int32 raise {
+  guard subrun_id.strip_prefix("sr-") is Some(digits) else {
+    fail("unexpected subrun id \{subrun_id}")
   }
   let mut ordinal = 0
   for c in digits {
     ordinal = ordinal * 10 + (c.to_int() - '0'.to_int())
   }
-  assert_true(ordinal >= 50_000)
+  ordinal
+}
+
+///|
+/// A child session another process already took is stepped over, never
+/// shared. (The floor is far above every other test's allocations.)
+async test "a claim steps over a session that already exists" {
+  let root = @fs.tmpdir(prefix="openseek-subrun-taken-")
+  defer @fs.remove(root, recursive=true)
+  for ordinal in [70_000, 70_001] {
+    @fs.mkdir("\{root}/sessions/taken-sr-\{ordinal}", recursive=true)
+  }
+  let claimed = @agent_subrun.ChildSession(
+    root~,
+    parent="taken",
+    first_free=70_000,
+  ).claim()
+  assert_true(ordinal_of(claimed.subrun_id) >= 70_002)
+  assert_eq(claimed.session, "taken-\{claimed.subrun_id}")
+  assert_true(@fs.exists("\{root}/sessions/\{claimed.session}/claim.json"))
+}
+
+///|
+/// A sibling engine that launched many children since this session's floor
+/// was read does not exhaust the claim: the floor is refreshed past them.
+async test "a claim refreshes a stale floor past a sibling's children" {
+  let root = @fs.tmpdir(prefix="openseek-subrun-stale-")
+  defer @fs.remove(root, recursive=true)
+  for ordinal in 80_000..<80_100 {
+    @fs.mkdir("\{root}/sessions/busy-sr-\{ordinal}", recursive=true)
+  }
+  let claimed = @agent_subrun.ChildSession(
+    root~,
+    parent="busy",
+    first_free=80_000,
+  ).claim()
+  assert_true(ordinal_of(claimed.subrun_id) >= 80_100)
 }

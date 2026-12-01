@@ -3,17 +3,18 @@
 /// event in file order, grouped into turns) or `ModelView` — exactly the
 /// messages `Session::chat_messages` feeds the model, with summaries substituted
 /// for the events they cover and dangling tool calls healed.
+#derive(Eq, Debug)
 pub(all) enum ViewMode {
   RawLog
   ModelView
-} derive(Eq, Debug)
+}
 
 ///|
 /// Render a session under the chosen view mode.
 pub fn render_session(
   session : @agent_session.Session,
   mode : ViewMode,
-  subrun_children? : Map[String, @agent_session.Session] = Map([]),
+  subrun_children~ : Map[String, @agent_session.Session] = Map([]),
 ) -> @html.Html {
   let subrun = SubrunView::{
     parent: session.id().value(),
@@ -33,28 +34,29 @@ pub fn render_session(
 /// and a truncated final record. Returns `@html.nothing` for a clean log so the
 /// caller can stack it unconditionally.
 pub fn render_notices(parsed : @session_log.ParsedLog) -> @html.Html {
-  let notices : Array[@html.Html] = []
-  if parsed.partial_tail {
-    notices.push(
-      @html.div(class="notice notice-warn") <| [
-        @html.text(
-          "⚠ trailing partial line ignored (process likely exited mid-append)",
-        ),
-      ],
-    )
-  }
-  for error in parsed.errors {
-    notices.push(
-      @html.div(class="notice notice-error") <| [
-        @html.div(class="notice-head") <| [
+  let notices : Array[@html.Html] = [
+    ..if parsed.partial_tail {
+      [
+        @html.div(class="notice notice-warn") <| [
           @html.text(
-            "⚠ line \{error.line_number} could not be decoded: \{error.message}",
+            "⚠ trailing partial line ignored (process likely exited mid-append)",
           ),
         ],
-        @html.pre(class="notice-body") <| error.content,
-      ],
-    )
-  }
+      ]
+    },
+    ..[
+      for error in parsed.errors => {
+        @html.div(class="notice notice-error") <| [
+          @html.div(class="notice-head") <| [
+            @html.text(
+              "⚠ line \{error.line_number} could not be decoded: \{error.message}",
+            ),
+          ],
+          @html.pre(class="notice-body") <| error.content,
+        ]
+      }
+    ],
+  ]
   if notices.is_empty() {
     @html.nothing
   } else {
@@ -79,22 +81,24 @@ fn render_raw(
   if turns.is_empty() {
     return empty_state("This session has no events yet.")
   }
-  let blocks : Array[@html.Html] = [prompt_rail(session, subrun)]
-  for index, turn in turns {
-    blocks.push(
-      turn_block(
-        index + 1,
-        turn,
-        briefs,
-        failed,
-        escalated,
-        tags,
-        plans,
-        step_labels,
-        subrun,
-      ),
-    )
-  }
+  let blocks : Array[@html.Html] = [
+    prompt_rail(session, subrun),
+    ..[
+      for index, turn in turns => {
+        turn_block(
+          index + 1,
+          turn,
+          briefs,
+          failed,
+          escalated,
+          tags,
+          plans,
+          step_labels,
+          subrun,
+        )
+      }
+    ],
+  ]
   @html.div(class="log raw-log") <| blocks
 }
 
@@ -127,9 +131,9 @@ fn group_turns(
 /// steering (extra `User` events before the terminal) stays a single turn.
 test "group_turns keeps steering messages within one turn" {
   let s = @agent_session.Session(SessionId("g"), system_prompt="")
-    .append(User(UserMessage("do the thing")))
+    .append(User(UserMessage(Content([Text("do the thing")]))))
     .append(Assistant(AssistantMessage("working")))
-    .append(User(UserMessage("actually, also this")))
+    .append(User(UserMessage(Content([Text("actually, also this")]))))
     .append(Assistant(AssistantMessage("ok")))
     .append(Terminal(Finished("done")))
   let turns = group_turns(s.events())
@@ -142,11 +146,11 @@ test "group_turns keeps steering messages within one turn" {
 /// (cut off mid-flight) becomes its own final group.
 test "group_turns splits on terminals and keeps an unterminated tail" {
   let s = @agent_session.Session(SessionId("g"), system_prompt="")
-    .append(User(UserMessage("one")))
+    .append(User(UserMessage(Content([Text("one")]))))
     .append(Terminal(Finished("first")))
-    .append(User(UserMessage("two")))
+    .append(User(UserMessage(Content([Text("two")]))))
     .append(Terminal(Finished("second")))
-    .append(User(UserMessage("three (still running)")))
+    .append(User(UserMessage(Content([Text("three (still running)")]))))
   let turns = group_turns(s.events())
   inspect(turns.length(), content="3")
   inspect(turns[0].length(), content="2")
@@ -158,9 +162,9 @@ test "group_turns splits on terminals and keeps an unterminated tail" {
 /// Durable session logs do not store the transient `agent_step` events the CLI
 /// emits while running. Each current-format provider response has one
 /// non-replay `Assistant` event, whose sequence gives the stable step label.
-fn agent_step_labels(session : @agent_session.Session) -> Map[Int, String] {
+fn agent_step_labels(session : @agent_session.Session) -> Map[Int32, String] {
   let sequences = agent_step_sequences(session)
-  let labels : Map[Int, String] = Map([])
+  let labels : Map[Int32, String] = Map([])
   for index, sequence in sequences {
     labels.set(sequence, "Step \{index + 1}/\{sequences.length()}")
   }
@@ -169,7 +173,7 @@ fn agent_step_labels(session : @agent_session.Session) -> Map[Int, String] {
 
 ///|
 /// Sequence numbers of the events that represent agent steps, in log order.
-fn agent_step_sequences(session : @agent_session.Session) -> Array[Int] {
+fn agent_step_sequences(session : @agent_session.Session) -> Array[Int32] {
   [
     for event in session.events() if event.is_agent_step() => event.sequence()
   ]
@@ -177,14 +181,14 @@ fn agent_step_sequences(session : @agent_session.Session) -> Array[Int] {
 
 ///|
 fn turn_block(
-  number : Int,
+  number : Int32,
   turn : Array[@agent_session.SessionEvent],
   briefs : Map[String, String],
   failed : Map[String, Unit],
   escalated : Map[String, Unit],
-  tags : Map[String, Int],
+  tags : Map[String, Int32],
   plans : Map[String, Array[@steps.PlanStep]],
-  step_labels : Map[Int, String],
+  step_labels : Map[Int32, String],
   subrun : SubrunView,
 ) -> @html.Html {
   // Offsets are relative to the turn's first stamped event: for reading a
@@ -212,21 +216,23 @@ fn turn_block(
   }
   // Surface failed tools in the turn header so a turn carrying errors is
   // scannable even while its cards are folded or the turn itself is collapsed.
-  let summary : Array[@html.Html] = [@html.text(label)]
   // Same reason for steering: a mid-turn interjection can redirect the whole
   // turn, and it is the one thing in the turn the user wrote themselves.
   let steers = if subrun.delegated { 0 } else { count_turn_steers(turn) }
-  if steers > 0 {
-    summary.push(
-      @html.span(class="turn-steer-badge") <| " · ✋ \{steers} steer\{plural(steers)}",
-    )
-  }
   let errors = count_turn_tool_errors(turn)
-  if errors > 0 {
-    summary.push(
-      @html.span(class="turn-error-badge") <| " · 🚩 \{errors} error\{plural(errors)}",
-    )
-  }
+  let summary : Array[@html.Html] = [
+    @html.text(label),
+    ..if steers > 0 {
+      [
+        @html.span(class="turn-steer-badge") <| " · ✋ \{steers} steer\{plural(steers)}",
+      ]
+    },
+    ..if errors > 0 {
+      [
+        @html.span(class="turn-error-badge") <| " · 🚩 \{errors} error\{plural(errors)}",
+      ]
+    },
+  ]
   @html.details(open=true, class="turn") <| [
     @html.summary(class="turn-summary") <| summary,
     @html.div(class="turn-body") <| cards,
@@ -235,13 +241,13 @@ fn turn_block(
 
 ///|
 /// Number of failed tool results in a turn, for the turn header's error badge.
-fn count_turn_tool_errors(turn : Array[@agent_session.SessionEvent]) -> Int {
+fn count_turn_tool_errors(turn : Array[@agent_session.SessionEvent]) -> Int32 {
   turn.count_if(event => event.item() is Tool(result) && result.is_error())
 }
 
 ///|
 /// `""` for one, `"s"` otherwise — for pluralizing a count in a label.
-fn plural(n : Int) -> String {
+fn plural(n : Int32) -> String {
   if n == 1 {
     ""
   } else {
@@ -302,10 +308,10 @@ fn format_span_total_seconds(span_ms : Int64) -> String {
 fn turn_preview(turn : Array[@agent_session.SessionEvent]) -> String {
   for event in turn {
     if event.item() is User(message) {
-      return if message.content() == @agent_session.GoalContinuePrompt {
+      return if message.content().text() == @agent_session.GoalContinuePrompt {
         "↻ auto-continue"
       } else {
-        truncate(one_line(message.content()), 80)
+        truncate(one_line(message.content().text()), 80)
       }
     }
   }
@@ -315,9 +321,11 @@ fn turn_preview(turn : Array[@agent_session.SessionEvent]) -> String {
 ///|
 test "an auto-continued turn is named rather than previewed" {
   let session = @agent_session.Session(SessionId("t"), system_prompt="")
-    .append(User(UserMessage(@agent_session.GoalContinuePrompt)))
+    .append(
+      User(UserMessage(Content([Text(@agent_session.GoalContinuePrompt)]))),
+    )
     .append(Terminal(Finished("done")))
-    .append(User(UserMessage("now do the other thing")))
+    .append(User(UserMessage(Content([Text("now do the other thing")]))))
     .append(Terminal(Finished("done again")))
   let turns = group_turns(session.events())
   inspect(turn_preview(turns[0]), content="↻ auto-continue")
@@ -327,10 +335,12 @@ test "an auto-continued turn is named rather than previewed" {
 ///|
 test "the turn header counts only the steers a person typed" {
   let session = @agent_session.Session(SessionId("t"), system_prompt="")
-    .append(User(UserMessage("start")))
+    .append(User(UserMessage(Content([Text("start")]))))
     .append(Assistant(AssistantMessage("working")))
-    .append(User(UserMessage("actually, also this")))
-    .append(User(UserMessage(@agent_session.GoalContinuePrompt)))
+    .append(User(UserMessage(Content([Text("actually, also this")]))))
+    .append(
+      User(UserMessage(Content([Text(@agent_session.GoalContinuePrompt)]))),
+    )
     .append(Terminal(Finished("done")))
   let turns = group_turns(session.events())
   // The opening prompt is not a steer, and the engine's prompt never is.
@@ -342,7 +352,7 @@ test "the turn header counts only the steers a person typed" {
 /// person actually typed. A collapsed turn hides its cards, so the header
 /// carries a count — without it, an interjection that redirected a whole turn
 /// is invisible until the turn is expanded.
-fn count_turn_steers(turn : Array[@agent_session.SessionEvent]) -> Int {
+fn count_turn_steers(turn : Array[@agent_session.SessionEvent]) -> Int32 {
   let mut steers = 0
   let mut seen_first = false
   for event in turn {
@@ -351,7 +361,7 @@ fn count_turn_steers(turn : Array[@agent_session.SessionEvent]) -> Int {
       seen_first = true
       continue
     }
-    if user_input(message.content(), delegated=false) is Typed {
+    if user_input(message.content().text(), delegated=false) is Typed {
       steers += 1
     }
   }
@@ -454,7 +464,7 @@ fn event_card(
   briefs : Map[String, String],
   failed : Map[String, Unit],
   escalated : Map[String, Unit],
-  tags : Map[String, Int],
+  tags : Map[String, Int32],
   plans : Map[String, Array[@steps.PlanStep]],
   step_label~ : String,
   subrun : SubrunView,
@@ -463,10 +473,10 @@ fn event_card(
   match event.item() {
     User(message) => {
       let (kind, label) = user_input(
-        message.content(),
+        message.content().text(),
         delegated=subrun.delegated,
       ).card_style()
-      card(kind, label, seq, time~, [text_block(message.content())])
+      card(kind, label, seq, time~, model_content_view(message.content()))
     }
     Assistant(message) =>
       assistant_card(
@@ -478,6 +488,7 @@ fn event_card(
         tags,
         plans,
         step_label~,
+        session_id=subrun.parent,
       )
     Tool(result) => tool_card(seq, time, result, escalated, tags, subrun)
     Runtime(notice) => runtime_card(seq, time, notice.content())
@@ -495,7 +506,7 @@ fn event_card(
 /// goal reminders and finish-time goal checks — surfaces the goal text
 /// itself instead of a wall of boilerplate. Any other runtime notice keeps
 /// the generic card.
-fn runtime_card(seq : Int, time : String, content : String) -> @html.Html {
+fn runtime_card(seq : Int32, time : String, content : String) -> @html.Html {
   if content.has_prefix(@agent_session.PlanReminderPrefix) {
     return plan_reminder_card(seq, time, content)
   }
@@ -544,24 +555,24 @@ fn runtime_card(seq : Int, time : String, content : String) -> @html.Html {
 ///|
 /// A plan-cadence reminder card: prose kept verbatim, the re-surfaced
 /// checklist (when present) as a progress meter plus status-classed rows.
-fn plan_reminder_card(seq : Int, time : String, content : String) -> @html.Html {
-  let body : Array[@html.Html] = []
-  match split_plan_checklist(content) {
-    Some((prose, steps)) => {
-      body.push(text_block(prose))
-      body.push(
+fn plan_reminder_card(
+  seq : Int32,
+  time : String,
+  content : String,
+) -> @html.Html {
+  let body : Array[@html.Html] = match split_plan_checklist(content) {
+    Some((prose, steps)) =>
+      [
+        text_block(prose),
         plan_progress_view(
           steps.count_if(step => reminder_step_status(step) is Some("completed")),
           steps.length(),
         ),
-      )
-      body.push(
         @html.ul(class="plan-steps") <| [
           for step in steps => plan_step_item(step)
         ],
-      )
-    }
-    None => body.push(text_block(content))
+      ]
+    None => [text_block(content)]
   }
   card("runtime plan-reminder", "Plan reminder", seq, time~, body)
 }
@@ -575,7 +586,7 @@ fn plan_reminder_card(seq : Int, time : String, content : String) -> @html.Html 
 fn goal_notice_card(
   kind : String,
   label : String,
-  seq : Int,
+  seq : Int32,
   time : String,
   content : String,
   boilerplate~ : String,
@@ -730,7 +741,7 @@ fn plan_baselines(
       continue
     }
     if call.id != "" &&
-      id_counts.get(call.id) == Some(1) &&
+      id_counts.get(call.id) is Some(1) &&
       previous is Some(prev) {
       baselines.set(call.id, prev)
     }
@@ -792,23 +803,27 @@ fn plan_args_view(
   }
   let diff_base = if plan_evolves(steps, baseline) { baseline } else { None }
   let rows : Array[@html.Html] = [
-    for index, step in steps => plan_call_step(index + 1, step, diff_base)
+    ..[
+      for index, step in steps => plan_call_step(index + 1, step, diff_base)
+    ],
+    ..[
+      for dropped in dropped_steps(steps, diff_base) => {
+        dropped_step_row(dropped)
+      }
+    ],
   ]
-  for dropped in dropped_steps(steps, diff_base) {
-    rows.push(dropped_step_row(dropped))
-  }
   let body : Array[@html.Html] = [
     plan_progress_view(
       steps.count_if(step => step.status is Completed),
       steps.length(),
     ),
+    ..if diff_base is None && baseline is Some(prev) && !prev.is_empty() {
+      [
+        @html.div(class="plan-rewrite-note") <| "rewritten — replaces the previous plan",
+      ]
+    },
+    @html.ul(class="plan-steps") <| rows,
   ]
-  if diff_base is None && baseline is Some(prev) && !prev.is_empty() {
-    body.push(
-      @html.div(class="plan-rewrite-note") <| "rewritten — replaces the previous plan",
-    )
-  }
-  body.push(@html.ul(class="plan-steps") <| rows)
   @html.div(class="tool-call-args-rendered plan-args") <| body
 }
 
@@ -838,7 +853,7 @@ fn plan_evolves(
 /// A compact progress meter: a proportional fill plus a `completed/total`
 /// tally. The fill switches to the "added" green only when every step is
 /// completed, so a finished plan reads differently from one merely underway.
-fn plan_progress_view(completed : Int, total : Int) -> @html.Html {
+fn plan_progress_view(completed : Int32, total : Int32) -> @html.Html {
   let percent = if total == 0 { 0 } else { completed * 100 / total }
   let fill_class = if completed == total {
     "plan-progress-fill complete"
@@ -855,7 +870,7 @@ fn plan_progress_view(completed : Int, total : Int) -> @html.Html {
 
 ///|
 fn plan_call_step(
-  number : Int,
+  number : Int32,
   step : @steps.PlanStep,
   baseline : Array[@steps.PlanStep]?,
 ) -> @html.Html {
@@ -878,16 +893,18 @@ fn plan_call_step(
 /// as the row's CSS class.
 fn plan_step_row(
   status~ : String,
-  number? : String = "",
+  number~ : String = "",
   title~ : String,
   chip~ : @html.Html,
 ) -> @html.Html {
-  let cells : Array[@html.Html] = [status_cell(status)]
-  if !number.is_empty() {
-    cells.push(@html.span(class="step-num") <| number)
-  }
-  cells.push(@html.span(class="step-title") <| title)
-  cells.push(chip)
+  let cells : Array[@html.Html] = [
+    status_cell(status),
+    ..if !number.is_empty() {
+      [@html.span(class="step-num") <| number]
+    },
+    @html.span(class="step-title") <| title,
+    chip,
+  ]
   @html.li(class="plan-step \{status}") <| cells
 }
 
@@ -982,34 +999,37 @@ fn plan_ribbon(steps : Array[@steps.PlanStep]) -> @html.Html {
 
 ///|
 fn assistant_card(
-  seq : Int,
+  seq : Int32,
   time : String,
   message : @agent_session.AssistantMessage,
   briefs : Map[String, String],
   failed : Map[String, Unit],
-  tags : Map[String, Int],
+  tags : Map[String, Int32],
   plans : Map[String, Array[@steps.PlanStep]],
   step_label~ : String,
+  session_id~ : String,
 ) -> @html.Html {
-  let body : Array[@html.Html] = []
-  if message.reasoning_content() is Some(reasoning) && !reasoning.is_blank() {
-    body.push(
-      @html.details(class="reasoning") <| [
-        @html.summary("reasoning"),
-        text_block(reasoning),
-      ],
-    )
-  }
-  if !message.content().is_blank() {
-    body.push(text_block(message.content()))
-  }
   let calls = message.tool_calls()
-  if !calls.is_empty() {
-    let call_views : Array[@html.Html] = [
-      for call in calls => tool_call_view(call, briefs, failed, tags, plans)
-    ]
-    body.push(@html.div(class="tool-calls") <| call_views)
-  }
+  let body : Array[@html.Html] = [
+    ..if message.reasoning_content() is Some(reasoning) && !reasoning.is_blank() {
+      [
+        @html.details(class="reasoning") <| [
+          @html.summary("reasoning"),
+          text_block(reasoning),
+        ],
+      ]
+    },
+    ..if !message.content().is_blank() {
+      workspace_file_content(message.content(), session_id~)
+    },
+    ..if !calls.is_empty() {
+      [
+        @html.div(class="tool-calls") <| [
+          for call in calls => tool_call_view(call, briefs, failed, tags, plans)
+        ],
+      ]
+    },
+  ]
   card("assistant", "Assistant", seq, time~, body, step_label~)
 }
 
@@ -1036,39 +1056,13 @@ fn tool_call_view(
   call : @deepseek.ToolCall,
   briefs : Map[String, String],
   failed : Map[String, Unit],
-  tags : Map[String, Int],
+  tags : Map[String, Int32],
   plans : Map[String, Array[@steps.PlanStep]],
 ) -> @html.Html {
-  let name_row : Array[@html.Html] = [
-    @html.text("→ "),
-    @html.strong(call.name),
-  ]
-  if briefs.get(call.id) is Some(brief) && !brief.is_blank() {
-    name_row.push(@html.span(class="tool-call-brief") <| " · \{brief}")
-  }
-  if call.name == "mbtx" {
-    let arguments = Some(@json.parse(call.arguments)) catch { _ => None }
-    if arguments is Some({ "description": String(description), .. }) &&
-      !description.is_blank() {
-      name_row.push(@html.span(class="tool-call-brief", " · \{description}"))
-    }
-  }
   let plan_steps = plan_call_steps(call)
-  if plan_steps is Some(steps) {
-    name_row.push(plan_ribbon(steps))
-  }
   // When this call forms an unambiguous pair with a result, tag it `call N` and
   // link forward to that result's card; the same number labels the result.
   let pair = tags.get(call.id)
-  if pair is Some(n) {
-    name_row.push(
-      pair_link(
-        n,
-        href="#\{tool_result_anchor(n)}",
-        title="Jump to this call's result (call \{n})",
-      ),
-    )
-  }
   let anchor = pair.map(n => tool_call_anchor(n))
   let cls = match (failed.contains(call.id), tool_call_is_escalated(call)) {
     (false, false) => "tool-call"
@@ -1076,13 +1070,8 @@ fn tool_call_view(
     (false, true) => "tool-call tool-call-escalated"
     (true, true) => "tool-call tool-call-failed tool-call-escalated"
   }
-  // A failed mbtx call names its STAGE — a build error is fixed in the
-  // source, a runtime error in the program's behavior. A build-failed row
-  // says it through its own brief, which already reads "build failed" /
-  // "build timeout": appending a word there repeated the brief verbatim
-  // ("· mbtx (build failed, exit=1) build error"), so the stage rides the
-  // class alone and the stylesheet turns the brief amber. The runtime word
-  // stays — "exit=1" never names the stage.
+  // The engine's brief names the failed phase. Build failures read amber;
+  // runtime failures retain their explicit error marker.
   let build_failed = tool_call_is_build_failed(call, briefs, failed, tags)
   let run_failed = !build_failed &&
     tool_call_is_run_failed(call, briefs, failed, tags)
@@ -1093,11 +1082,36 @@ fn tool_call_view(
   } else {
     cls
   }
-  if run_failed {
-    name_row.push(
-      @html.span(class="tool-stage tool-stage-run") <| " runtime error",
-    )
-  }
+  let name_row : Array[@html.Html] = [
+    @html.text("→ "),
+    @html.strong(call.name),
+    ..if call_brief_display(briefs.get(call.id), failed.contains(call.id))
+      is Some(brief) &&
+      !brief.is_blank() &&
+      // mbtx briefs a successful call with its description, shown next.
+      !(mbtx_description(call) is Some(description) &&
+      description.trim() == brief) {
+      [@html.span(class="tool-call-brief") <| " · \{brief}"]
+    },
+    ..if mbtx_description(call) is Some(description) {
+      [@html.span(class="tool-call-brief", " · \{description}")]
+    },
+    ..if plan_steps is Some(steps) {
+      [plan_ribbon(steps)]
+    },
+    ..if pair is Some(n) {
+      [
+        pair_link(
+          n,
+          href="#\{tool_result_anchor(n)}",
+          title="Jump to this call's result (call \{n})",
+        ),
+      ]
+    },
+    ..if run_failed {
+      [@html.span(class="tool-stage tool-stage-run") <| " runtime error"]
+    },
+  ]
   let original = pretty_json(call.arguments)
   if is_blank_args(original) {
     return @html.div(id?=anchor, class=cls) <| [
@@ -1119,6 +1133,20 @@ fn tool_call_view(
 }
 
 ///|
+/// The one-line `description` an `mbtx` call carries in its arguments, when it
+/// has one worth showing; `None` for every other tool and for a blank or
+/// unparseable description.
+fn mbtx_description(call : @deepseek.ToolCall) -> String? {
+  guard call.name == "mbtx" else { return None }
+  let arguments = Some(@json.parse(call.arguments)) catch { _ => None }
+  guard arguments is Some({ "description": String(description), .. }) &&
+    !description.is_blank() else {
+    return None
+  }
+  Some(description)
+}
+
+///|
 /// The human-friendly rendering of a tool call's arguments: one row per field,
 /// with the value shown verbatim rather than as a quoted-and-escaped JSON string,
 /// so a `write_file` body or a `bash` command reads as plain text. Falls back to
@@ -1135,8 +1163,13 @@ fn render_args_friendly(tool_name : String, raw : String) -> @html.Html {
   let json = augment_with_diffs(tool_name, json)
   match json {
     Object(fields) if !fields.is_empty() => {
+      let path = if fields.get("path") is Some(String(path)) {
+        Some(path)
+      } else {
+        None
+      }
       let rows : Array[@html.Html] = [
-        for key, value in fields => arg_field(tool_name, key, value)
+        for key, value in fields => arg_field(tool_name, key, value, path?)
       ]
       @html.div(class="tool-call-args-rendered") <| rows
     }
@@ -1151,8 +1184,14 @@ fn render_args_friendly(tool_name : String, raw : String) -> @html.Html {
 /// One `key: value` row of the friendly arguments view. String values render
 /// verbatim — a multi-line value (e.g. a file body) as a preformatted block, a
 /// single-line value inline. Non-string scalars render inline; nested arrays and
-/// objects keep their JSON form, which is rare for tool arguments.
-fn arg_field(tool_name : String, key : String, value : Json) -> @html.Html {
+/// objects keep their JSON form, which is rare for tool arguments. `path` is the
+/// call's own `path` argument, which picks the highlighter for a `write` body.
+fn arg_field(
+  tool_name : String,
+  key : String,
+  value : Json,
+  path? : String,
+) -> @html.Html {
   // A synthesized `generated_diff` string renders as a colored diff block; every
   // other field uses the generic recursive rendering.
   let value_html = match value {
@@ -1162,6 +1201,12 @@ fn arg_field(tool_name : String, key : String, value : Json) -> @html.Html {
     String(source) if tool_name == "mbtx" && key == "source" =>
       @html.pre(class="arg-value moonbit-source", [
         @syntax_html.moonbit_numbered_source(source),
+      ])
+    // A file body, highlighted by its path's extension and numbered like the
+    // `mbtx` source; an unrecognized extension keeps plain numbered lines.
+    String(content) if tool_name == "write" && key == "content" =>
+      @html.pre(class="arg-value moonbit-source", [
+        @syntax_html.numbered_source(content, tokenizer?=path_tokenizer(path)),
       ])
     _ => render_value(value)
   }
@@ -1264,11 +1309,7 @@ fn scalar_text(value : Json) -> String {
     True => "true"
     False => "false"
     Null => "null"
-    Number(n, repr~) =>
-      match repr {
-        Some(text) => text
-        None => n.to_string()
-      }
+    Number(n, repr~) => repr.unwrap_or_else(() => n.to_string())
     String(text) => text
     other => other.stringify()
   }
@@ -1280,13 +1321,14 @@ fn scalar_text(value : Json) -> String {
 /// view (it shows every event); the model view instead uses
 /// `model_tool_call_briefs` so it never captions a compacted/healed call. Only
 /// results that carry a brief appear; older logs and briefless tools produce no
-/// entry (the call renders as a plain name).
+/// entry. Keep these raw for classification; the call renderer adds status.
 fn tool_call_briefs(session : @agent_session.Session) -> Map[String, String] {
   let briefs : Map[String, String] = Map([])
   for event in session.events() {
     if event.item() is Tool(result) {
-      if call_brief_display(result.brief(), result.is_error()) is Some(display) {
-        briefs.set(result.tool_call_id(), display)
+      match result.brief() {
+        Some(brief) => briefs.set(result.tool_call_id(), brief)
+        None => briefs.remove(result.tool_call_id())
       }
     }
   }
@@ -1311,7 +1353,7 @@ fn call_brief_display(brief : String?, is_error : Bool) -> String? {
 /// Whether a tool call's (pretty-printed) arguments carry nothing worth folding
 /// away — empty text or an empty object.
 fn is_blank_args(args : String) -> Bool {
-  let trimmed = args.trim().to_owned()
+  let trimmed = args.trim()
   trimmed.is_empty() || trimmed == "{}"
 }
 
@@ -1320,21 +1362,16 @@ fn is_blank_args(args : String) -> Bool {
 /// keeps the tool name and, on failure, a red flag — both visible while the card
 /// is collapsed — so a failed tool stands out without expanding it.
 fn tool_card(
-  seq : Int,
+  seq : Int32,
   time : String,
   result : @agent_session.ToolResult,
   escalated : Map[String, Unit],
-  tags : Map[String, Int],
+  tags : Map[String, Int32],
   subrun : SubrunView,
 ) -> @html.Html {
   let is_error = result.is_error()
   let is_escalated = escalated.contains(result.tool_call_id())
-  let kind = match (is_error, is_escalated) {
-    (false, false) => "tool"
-    (true, false) => "tool error"
-    (false, true) => "tool escalated"
-    (true, true) => "tool error escalated"
-  }
+  let kind = tool_card_kind(is_error~, is_escalated~)
   // Tag mbtx build failures so the build-errors-only filter keeps this result
   // card — the diagnostics live here — beside its originating call.
   let kind = if result_is_build_failed(result) {
@@ -1358,22 +1395,41 @@ fn tool_card(
     Some(n) => tool_result_anchor(n)
     None => seq_anchor(seq)
   }
-  let summary = card_head(label, seq, time~, flag~, link~)
-  let body : Array[@html.Html] = [
-    tool_result_content(Some(result), result.content()),
-  ]
   // A subrun result gets a chip to its child session and — when the caller
   // loaded that child — the transcript itself, nested inside this card.
-  if subrun_child_id(result, subrun.parent) is Some(child_id) {
-    summary.push(subrun_chip(child_id))
-    if subrun.children.get(child_id) is Some(child) {
-      body.push(subrun_transcript(child))
-    }
-  }
+  let child_id = subrun_child_id(result, subrun.parent)
+  let summary : Array[@html.Html] = [
+    ..card_head(label, seq, time~, flag~, link~),
+    ..if child_id is Some(id) {
+      [subrun_chip(id)]
+    },
+  ]
+  let body : Array[@html.Html] = [
+    ..if result.content().is_text_only() {
+      [tool_result_content(Some(result), result.content().text())]
+    } else {
+      model_content_view(result.content())
+    },
+    ..if child_id is Some(id) && subrun.children.get(id) is Some(child) {
+      [subrun_transcript(child)]
+    },
+  ]
   @html.details(id=anchor, class="card \{kind}") <| [
     @html.summary(class="card-label") <| summary,
     @html.div(class="card-body") <| body,
   ]
+}
+
+///|
+/// The card class for a tool-result card, by whether the result errored and
+/// whether its call asked for escalation — one classification for both views.
+fn tool_card_kind(is_error~ : Bool, is_escalated~ : Bool) -> String {
+  match (is_error, is_escalated) {
+    (false, false) => "tool"
+    (true, false) => "tool error"
+    (false, true) => "tool escalated"
+    (true, true) => "tool error escalated"
+  }
 }
 
 ///|
@@ -1390,9 +1446,7 @@ fn failed_flag(is_error : Bool) -> @html.Html {
 ///|
 /// The collapsed-card flag for a durable result: an mbtx build failure names
 /// its stage (the fix lives in the source, not the program), every other
-/// failure keeps the generic word. The run stage is deliberately not named
-/// here — the result alone cannot see the call's target, and the call card
-/// beside it already says it.
+/// failure keeps the generic word. The call card already names run failures.
 fn result_flag(result : @agent_session.ToolResult) -> @html.Html {
   if result_is_build_failed(result) {
     @html.span(class="tool-flag tool-stage-build") <| "🚩 build error"
@@ -1404,7 +1458,7 @@ fn result_flag(result : @agent_session.ToolResult) -> @html.Html {
 ///|
 /// The `call N` chip on a result card, linking back to the originating call;
 /// nothing for an unpaired result.
-fn result_back_link(pair : Int?) -> @html.Html {
+fn result_back_link(pair : Int32?) -> @html.Html {
   match pair {
     Some(n) =>
       pair_link(
@@ -1418,7 +1472,7 @@ fn result_back_link(pair : Int?) -> @html.Html {
 
 ///|
 fn summary_card(
-  seq : Int,
+  seq : Int32,
   time : String,
   summary : @agent_session.SessionSummary,
 ) -> @html.Html {
@@ -1432,29 +1486,32 @@ fn summary_card(
 ///|
 /// Caption for a compaction summary, shared by the raw log's card and the
 /// model view's projection of the same event so the two cannot drift.
-fn summary_label(from~ : Int, to~ : Int) -> String {
+fn summary_label(from~ : Int32, to~ : Int32) -> String {
   "Summary · covers events \{from}..\{to}"
 }
 
 ///|
 fn terminal_card(
-  seq : Int,
+  seq : Int32,
   time : String,
   terminal : @agent_session.TurnTerminal,
   step_label~ : String,
 ) -> @html.Html {
   let (kind, message) = match terminal {
-    Finished(answer) => ("finished", answer)
+    // A yield and step exhaustion keep the badges older logs rendered them
+    // with, so a session reads the same whichever build wrote it.
+    Finished(answer) | ContextYield(answer) => ("finished", answer)
     Aborted(reason) => ("aborted", reason)
     Interrupted(reason) => ("interrupted", reason)
+    MaxStepsExhausted => ("failed", @agent_session.MaxStepsExhaustedMessage)
     Failed(message) => ("failed", message)
   }
   let body : Array[@html.Html] = [
     @html.span(class="badge badge-\{kind}") <| kind,
+    ..if !message.is_blank() {
+      [text_block(message)]
+    },
   ]
-  if !message.is_blank() {
-    body.push(text_block(message))
-  }
   card("terminal", "Turn ended", seq, time~, body, step_label~)
 }
 
@@ -1502,9 +1559,9 @@ pub fn step_scrubber(session : @agent_session.Session) -> @html.Html {
 /// the last one at or before the error.
 fn steps_with_errors(
   session : @agent_session.Session,
-  seqs : Array[Int],
-) -> Map[Int, Unit] {
-  let flagged : Map[Int, Unit] = Map([])
+  seqs : Array[Int32],
+) -> Map[Int32, Unit] {
+  let flagged : Map[Int32, Unit] = Map([])
   for event in session.events() {
     guard event.item() is Tool(result) && result.is_error() else { continue }
     for index in (seqs.length() - 1)>=..0 {
@@ -1525,10 +1582,10 @@ fn steps_with_errors(
 /// whether the work it started hit tool errors, and how the model's reply
 /// opened.
 priv struct PromptMark {
-  seq : Int
+  seq : Int32
   time : String
   text : String
-  mut errors : Int
+  mut errors : Int32
   mut reply : String
 }
 
@@ -1546,11 +1603,11 @@ fn prompt_marks(
   for event in session.events() {
     match event.item() {
       User(message) =>
-        if user_input(message.content(), delegated~) is Typed {
+        if user_input(message.content().text(), delegated~) is Typed {
           marks.push({
             seq: event.sequence(),
             time: wall_clock_label(event.unix_ms()),
-            text: message.content(),
+            text: message.content().text(),
             errors: 0,
             reply: "",
           })
@@ -1592,23 +1649,23 @@ fn prompt_rail(
           one_line(mark.text),
           220,
         ),
+        ..if !mark.time.is_empty() {
+          [@html.div(class="rail-preview-time") <| mark.time]
+        },
+        ..if mark.errors > 0 {
+          [
+            @html.div(class="rail-preview-errors") <| "had error\{plural(mark.errors)}",
+          ]
+        },
+        ..if !mark.reply.is_blank() {
+          [
+            @html.blockquote(class="rail-preview-reply") <| truncate(
+              one_line(mark.reply),
+              180,
+            ),
+          ]
+        },
       ]
-      if !mark.time.is_empty() {
-        preview.push(@html.div(class="rail-preview-time") <| mark.time)
-      }
-      if mark.errors > 0 {
-        preview.push(
-          @html.div(class="rail-preview-errors") <| "had error\{plural(mark.errors)}",
-        )
-      }
-      if !mark.reply.is_blank() {
-        preview.push(
-          @html.blockquote(class="rail-preview-reply") <| truncate(
-            one_line(mark.reply),
-            180,
-          ),
-        )
-      }
       @html.a(class="rail-mark", href="#\{seq_anchor(mark.seq)}", [
         @html.span(class="rail-tick") <| "",
         @html.div(class="rail-preview") <| preview,
@@ -1652,7 +1709,7 @@ fn wall_clock_label(unix_ms : Int64) -> String {
 /// derives — month, day, hour and minute, so `n` is always in 0..=59. The
 /// domain matters: `pad_start` pads the rendered text, so a negative would
 /// come back as "-5" rather than a zero-padded field.
-fn pad2(n : Int) -> String {
+fn pad2(n : Int32) -> String {
   n.to_string().pad_start(2, '0')
 }
 
@@ -1672,22 +1729,24 @@ test "wall_clock_label converts unix ms to a civil UTC stamp" {
 /// auto-continue prompt) contribute no mark at all.
 test "prompt_marks segments errors and replies by typed prompt" {
   let s = @agent_session.Session(SessionId("rail"), system_prompt="")
-    .append(User(UserMessage("ship the feature")))
+    .append(User(UserMessage(Content([Text("ship the feature")]))))
     .append(Assistant(AssistantMessage("Starting on it.")))
     .append(
       Tool(
         ToolResult(
           tool_call_id="c1",
           tool_name="shell",
-          content="boom",
+          content=[Text("boom")],
           is_error=true,
         ),
       ),
     )
-    .append(User(UserMessage("also fix the docs")))
+    .append(User(UserMessage(Content([Text("also fix the docs")]))))
     .append(Assistant(AssistantMessage("Docs updated.")))
     .append(Terminal(Finished("done")))
-    .append(User(UserMessage(@agent_session.GoalContinuePrompt)))
+    .append(
+      User(UserMessage(Content([Text(@agent_session.GoalContinuePrompt)]))),
+    )
     .append(Terminal(Finished("done again")))
   let marks = prompt_marks(s, delegated=false)
   inspect(marks.length(), content="2")
@@ -1754,17 +1813,15 @@ fn render_model(
   if cards.is_empty() {
     return empty_state("The model projection is empty.")
   }
-  let blocks : Array[@html.Html] = [prompt_rail(session, subrun)]
-  blocks.append(cards)
-  @html.div(class="log model-log") <| blocks
+  @html.div(class="log model-log") <| [prompt_rail(session, subrun), ..cards]
 }
 
 ///|
 /// Relative event-time labels, keyed by durable event sequence. This uses the
 /// same per-turn base as the raw log, but keeps labels in total seconds so
 /// minute-boundary chips stay unambiguous in the compact model projection.
-fn event_time_labels(session : @agent_session.Session) -> Map[Int, String] {
-  let labels : Map[Int, String] = Map([])
+fn event_time_labels(session : @agent_session.Session) -> Map[Int32, String] {
+  let labels : Map[Int32, String] = Map([])
   for turn in group_turns(session.events()) {
     let base = turn_base_ms(turn)
     for event in turn {
@@ -1777,7 +1834,7 @@ fn event_time_labels(session : @agent_session.Session) -> Map[Int, String] {
 ///|
 fn model_summary_covers_event(
   summary_event : @agent_session.SessionEvent,
-  sequence : Int,
+  sequence : Int32,
 ) -> Bool {
   guard summary_event.item() is Summary(summary) else { return false }
   summary_event.sequence() > sequence &&
@@ -1829,10 +1886,9 @@ fn terminal_projects_model_message(
     // context-yield terminals never reach the model, so they must not
     // consume a model-view label either — one extra label here shifts
     // every later timestamp/step chip after a continued yield.
-    Finished(answer) =>
-      !answer.is_blank() &&
-      !answer.has_prefix(@agent_session.ContextYieldAnswerPrefix)
-    Aborted(_) | Interrupted(_) | Failed(_) => true
+    Finished(answer) => !answer.is_blank()
+    ContextYield(_) => false
+    Aborted(_) | Interrupted(_) | MaxStepsExhausted | Failed(_) => true
   }
 }
 
@@ -1846,7 +1902,7 @@ fn item_projects_model_message(item : @agent_session.SessionItem) -> Bool {
 
 ///|
 fn event_label(
-  labels : Map[Int, String],
+  labels : Map[Int32, String],
   event : @agent_session.SessionEvent,
 ) -> String {
   labels.get(event.sequence()).unwrap_or("")
@@ -1890,7 +1946,7 @@ priv enum MessageOrigin {
   FromRuntime
   /// A compaction summary, carrying the range it covers so the model view can
   /// caption it exactly as the raw log's own card does.
-  FromSummary(from~ : Int, to~ : Int)
+  FromSummary(from~ : Int32, to~ : Int32)
   /// An assistant/tool/terminal event, or a message with no durable event at
   /// all: the system prompt and the projection's synthesized tool repairs.
   Other
@@ -2020,16 +2076,18 @@ test "model-view user cards keep the caption of the event behind them" {
       system_prompt="sys",
     )
     .append(Runtime(RuntimeNotice("\{@agent_session.GoalPrefix}\nship it")))
-    .append(User(UserMessage("do the thing")))
+    .append(User(UserMessage(Content([Text("do the thing")]))))
     .append(Assistant(AssistantMessage("on it")))
     .append(
       Summary(SessionSummary(content="covered", from_sequence=1, to_sequence=3)),
     )
-    .append(User(UserMessage(@agent_session.GoalContinuePrompt)))
+    .append(
+      User(UserMessage(Content([Text(@agent_session.GoalContinuePrompt)]))),
+    )
     .append(
       Runtime(RuntimeNotice("\{@agent_session.GoalReminderPrefix}\nship it")),
     )
-    .append(User(UserMessage("one more thing")))
+    .append(User(UserMessage(Content([Text("one more thing")]))))
     .append(Terminal(Finished("done")))
   let messages = session.chat_messages()
   let origins = model_message_origins(session)
@@ -2038,7 +2096,7 @@ test "model-view user cards keep the caption of the event behind them" {
   for index, message in messages {
     guard message.role is User else { continue }
     let (_, label) = user_role_card_style(
-      message.content,
+      message.content.text(),
       origin=origins[index],
       delegated=false,
     )
@@ -2076,7 +2134,7 @@ test "message origins stay aligned with the projection" {
       system_prompt="sys",
     )
     .append(Runtime(RuntimeNotice("\{@agent_session.GoalPrefix}\nobjective")))
-    .append(User(UserMessage("first")))
+    .append(User(UserMessage(Content([Text("first")]))))
     .append(
       Assistant(
         AssistantMessage("calling", tool_calls=[
@@ -2087,11 +2145,11 @@ test "message origins stay aligned with the projection" {
     // No result for `dangling`: the projection heals it with a synthetic tool
     // message that no durable event backs.
     .append(Terminal(Finished("first answer")))
-    .append(User(UserMessage("second")))
+    .append(User(UserMessage(Content([Text("second")]))))
     .append(Assistant(AssistantMessage("answer")))
     // Repeats the assistant final, so it projects no extra message.
     .append(Terminal(Finished("answer")))
-    .append(User(UserMessage("third")))
+    .append(User(UserMessage(Content([Text("third")]))))
     .append(
       Summary(SessionSummary(content="covered", from_sequence=8, to_sequence=8)),
     )
@@ -2113,10 +2171,10 @@ test "message origins stay aligned with the projection" {
 ///|
 test "model metadata omits an assistant final's duplicate terminal" {
   let session = @agent_session.Session(SessionId("labels"), system_prompt="")
-    .append(User(UserMessage("first")))
+    .append(User(UserMessage(Content([Text("first")]))))
     .append(Assistant(AssistantMessage("answer")))
     .append(Terminal(Finished("answer")))
-    .append(User(UserMessage("second")))
+    .append(User(UserMessage(Content([Text("second")]))))
     .append(Terminal(Finished("done")))
   let messages = session.chat_messages()
   let anchors = model_message_anchor_seqs(session)
@@ -2138,9 +2196,11 @@ fn model_tool_call_briefs(
   let briefs : Map[String, String] = Map([])
   for message in messages {
     guard message.role is Tool(id) else { continue }
-    if model_shown_result(message, tool_results) is Some(result) &&
-      call_brief_display(result.brief(), result.is_error()) is Some(display) {
-      briefs.set(id, display)
+    if model_shown_result(message, tool_results) is Some(result) {
+      match result.brief() {
+        Some(brief) => briefs.set(id, brief)
+        None => briefs.remove(id)
+      }
     }
   }
   briefs
@@ -2185,15 +2245,12 @@ fn tool_call_is_escalated(call : @deepseek.ToolCall) -> Bool {
 }
 
 ///|
-/// Whether a failed `mbtx` call's brief reports a BUILD-stage failure — the
-/// staged engine's `mbtx (build …)` shapes (`build failed`, `build timeout`,
-/// `build fault`), which only it ever writes, so the tag carries no
-/// pre-staging or single-shot ambiguity.
+/// Whether an unambiguous call/result pair reports the staged build phase.
 fn tool_call_is_build_failed(
   call : @deepseek.ToolCall,
   briefs : Map[String, String],
   failed : Map[String, Unit],
-  tags : Map[String, Int],
+  tags : Map[String, Int32],
 ) -> Bool {
   // `tags` holds exactly the unambiguous 1:1 call/result pairs. A duplicated
   // id collapses briefs into one map entry, which would make a call's stage
@@ -2207,32 +2264,22 @@ fn tool_call_is_build_failed(
   // name on either side is what would let them diverge.
   tags.contains(call.id) &&
   failed.contains(call.id) &&
-  briefs.get(call.id) is Some(brief) &&
-  brief.has_prefix("mbtx (build")
+  briefs.get(call.id) is Some("mbtx build")
 }
 
 ///|
-/// Whether a failed `mbtx` call reads as a RUN-stage failure: an exit brief
-/// on the staged wasm path (target absent or `"wasm"` in the call's own
-/// arguments). A single-shot target's one exit code covers both stages and
-/// claims neither. A wasm failure recorded before the staged engine shares
-/// the brief shape and reads as runtime — an accepted imprecision, by
-/// explicit owner decision (no backwards compatibility for old transcripts).
+/// The producer names the run phase only when staging proved the build
+/// succeeded. No target inference or diagnostic parsing is needed here.
 fn tool_call_is_run_failed(
   call : @deepseek.ToolCall,
   briefs : Map[String, String],
   failed : Map[String, Unit],
-  tags : Map[String, Int],
+  tags : Map[String, Int32],
 ) -> Bool {
-  guard tags.contains(call.id) &&
-    call.name == "mbtx" &&
-    failed.contains(call.id) &&
-    briefs.get(call.id) is Some(brief) &&
-    brief.has_prefix("mbtx (exit=") else {
-    return false
-  }
-  let json = @json.parse(call.arguments) catch { _ => return false }
-  json is { "target"? : None | Some(String("wasm") | Null), .. }
+  tags.contains(call.id) &&
+  call.name == "mbtx" &&
+  failed.contains(call.id) &&
+  briefs.get(call.id) is Some("mbtx run")
 }
 
 ///|
@@ -2242,11 +2289,8 @@ fn tool_call_is_run_failed(
 fn result_is_build_failed(result : @agent_session.ToolResult) -> Bool {
   // Brief-only, matching `tool_call_is_build_failed`: one identity for both
   // sides of a pair keeps the tags and the toolbar count consistent even on
-  // logs whose call name and result tool_name disagree. The `mbtx (build`
-  // shape is written only by the staged engine.
-  result.is_error() &&
-  result.brief() is Some(brief) &&
-  brief.has_prefix("mbtx (build")
+  // logs whose call name and result tool_name disagree.
+  result.is_error() && result.brief() is Some("mbtx build")
 }
 
 ///|
@@ -2256,7 +2300,7 @@ fn result_is_build_failed(result : @agent_session.ToolResult) -> Bool {
 /// the relationship ambiguous.
 fn raw_escalated_result_ids(
   session : @agent_session.Session,
-  tags : Map[String, Int],
+  tags : Map[String, Int32],
 ) -> Map[String, Unit] {
   let ids : Map[String, Unit] = Map([])
   for event in session.events() {
@@ -2276,7 +2320,7 @@ fn raw_escalated_result_ids(
 /// and result messages that the model projection actually renders.
 fn model_escalated_result_ids(
   messages : Array[@deepseek.ChatMessage],
-  tags : Map[String, Int],
+  tags : Map[String, Int32],
 ) -> Map[String, Unit] {
   let ids : Map[String, Unit] = Map([])
   for message in messages {
@@ -2308,10 +2352,10 @@ fn model_escalated_result_ids(
 fn assign_pair_tags(
   call_ids : Array[String],
   result_ids : Array[String],
-) -> Map[String, Int] {
+) -> Map[String, Int32] {
   let call_counts = occurrence_counts(call_ids)
   let result_counts = occurrence_counts(result_ids)
-  let tags : Map[String, Int] = Map([])
+  let tags : Map[String, Int32] = Map([])
   let mut next = 1
   // A call_count of 1 means the id occurs exactly once in `call_ids`, so the loop
   // reaches each tagged id once and assigns it a unique number in call order.
@@ -2328,8 +2372,8 @@ fn assign_pair_tags(
 
 ///|
 /// How many times each id occurs in `ids`.
-fn occurrence_counts(ids : Array[String]) -> Map[String, Int] {
-  let counts : Map[String, Int] = Map([])
+fn occurrence_counts(ids : Array[String]) -> Map[String, Int32] {
+  let counts : Map[String, Int32] = Map([])
   for id in ids {
     counts.set(id, counts.get(id).unwrap_or(0) + 1)
   }
@@ -2338,7 +2382,7 @@ fn occurrence_counts(ids : Array[String]) -> Map[String, Int] {
 
 ///|
 /// Pair numbers for the raw view, drawn from every durable event it renders.
-fn raw_pair_tags(session : @agent_session.Session) -> Map[String, Int] {
+fn raw_pair_tags(session : @agent_session.Session) -> Map[String, Int32] {
   let call_ids : Array[String] = []
   let result_ids : Array[String] = []
   for event in session.events() {
@@ -2359,7 +2403,9 @@ fn raw_pair_tags(session : @agent_session.Session) -> Map[String, Int] {
 /// (so a healed synthetic tool message is a valid result partner, and a call
 /// compacted away contributes nothing). Only the structural id feeds this — the
 /// error flag, tool name, and brief still come solely through `model_shown_result`.
-fn model_pair_tags(messages : Array[@deepseek.ChatMessage]) -> Map[String, Int] {
+fn model_pair_tags(
+  messages : Array[@deepseek.ChatMessage],
+) -> Map[String, Int32] {
   let call_ids : Array[String] = []
   let result_ids : Array[String] = []
   for message in messages {
@@ -2375,13 +2421,13 @@ fn model_pair_tags(messages : Array[@deepseek.ChatMessage]) -> Map[String, Int] 
 
 ///|
 /// DOM anchor id for a tool call, keyed by pair number.
-fn tool_call_anchor(n : Int) -> String {
+fn tool_call_anchor(n : Int32) -> String {
   "\{anchor_namespace.val}tool-call-\{n}"
 }
 
 ///|
 /// DOM anchor id for a tool result, keyed by pair number.
-fn tool_result_anchor(n : Int) -> String {
+fn tool_result_anchor(n : Int32) -> String {
   "\{anchor_namespace.val}tool-result-\{n}"
 }
 
@@ -2389,7 +2435,7 @@ fn tool_result_anchor(n : Int) -> String {
 /// The `call N` chip shown on both a tool call and its result. It is an anchor
 /// that jumps to its partner (`href`), so clicking the chip on a call scrolls to
 /// its result card and vice versa; `title` states the direction.
-fn pair_link(n : Int, href~ : String, title~ : String) -> @html.Html {
+fn pair_link(n : Int32, href~ : String, title~ : String) -> @html.Html {
   @html.a(class="tool-link", href~, title~) <| "call \{n}"
 }
 
@@ -2414,13 +2460,255 @@ fn model_failed_call_ids(
 }
 
 ///|
+/// Renders ordered session content without exposing base64 as transcript text.
+fn model_content_view(content : @agent_session.Content) -> Array[@html.Html] {
+  content
+  .iter()
+  .filter_map(part => {
+    match part {
+      Text(text) => if text.is_blank() { None } else { Some(text_block(text)) }
+      Image(image) =>
+        Some(
+          if standalone_export() {
+            @html.img(src=image.data_url(), alt="Image", style=[
+              "max-width:100%",
+            ])
+          } else {
+            text_block(
+              "[Image: \{image.media_type}, \{image.bytes.length()} bytes]",
+            )
+          },
+        )
+    }
+  })
+  .collect()
+}
+
+///|
+const ARTIFACT_FRAME_POLICY = "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; frame-src 'none'; base-uri 'none'; form-action 'none'"
+
+///|
+const ARTIFACT_FRAME_THEME_STYLE = "<style>:root[data-theme=\"light\"]{color-scheme:light}:root[data-theme=\"dark\"]{color-scheme:dark}</style>"
+
+///|
+/// Read-only host context bridge for standalone/viewer artifact iframes.
+/// Keeps `srcdoc` invariant across theme switches so toggling the viewer theme
+/// updates the iframe live via `postMessage` without reloading its state.
+let artifact_frame_bridge : String =
+  #|let hostContext = null;
+  #|const applyHostContext = next => {
+  #|  const theme = next?.theme === "dark" ? "dark" : "light";
+  #|  const locale = typeof next?.locale === "string" && next.locale ? next.locale : "en";
+  #|  const root = document.documentElement;
+  #|  if (root) {
+  #|    root.dataset.theme = theme;
+  #|    root.style.colorScheme = theme;
+  #|  }
+  #|  hostContext = Object.freeze({ theme, locale });
+  #|  return hostContext;
+  #|};
+  #|const systemTheme = () =>
+  #|  typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches
+  #|    ? "dark"
+  #|    : "light";
+  #|const defaultLocale = () =>
+  #|  typeof navigator === "object" && typeof navigator.language === "string" && navigator.language
+  #|    ? navigator.language
+  #|    : "en";
+  #|applyHostContext({ theme: systemTheme(), locale: defaultLocale() });
+  #|const contextListeners = new Set();
+  #|addEventListener("message", event => {
+  #|  if (event.source !== parent) return;
+  #|  const data = event.data;
+  #|  if (!data || data.type !== "openseek-artifact-context" || data.version !== 2) return;
+  #|  const prev = hostContext;
+  #|  const next = applyHostContext(data);
+  #|  if (next.theme === prev.theme && next.locale === prev.locale) return;
+  #|  for (const listener of contextListeners) {
+  #|    try { listener(next); } catch {}
+  #|  }
+  #|});
+  #|window.openseekArtifact = {
+  #|  get hostContext() {
+  #|    return hostContext;
+  #|  },
+  #|  onHostContextChange: listener => {
+  #|    if (typeof listener !== "function") return () => {};
+  #|    contextListeners.add(listener);
+  #|    return () => contextListeners.delete(listener);
+  #|  },
+  #|};
+  #|const requestHostContext = () => {
+  #|  parent.postMessage({ type: "openseek-artifact-ready", version: 2 }, "*");
+  #|};
+  #|requestHostContext();
+  #|addEventListener("DOMContentLoaded", () => {
+  #|  applyHostContext(hostContext);
+  #|  requestHostContext();
+  #|});
+
+///|
+/// Reports the rendered artifact height so the viewer can size the frame
+/// without hardcoding a fixed height or clobbering it on re-render.
+let artifact_frame_resize : String =
+  #|const send = () => parent.postMessage({
+  #|  type: "openseek-artifact-height",
+  #|  height: Math.ceil(document.body?.scrollHeight || 420),
+  #|}, "*");
+  #|addEventListener("load", () => {
+  #|  if (document.body && typeof ResizeObserver === "function") {
+  #|    new ResizeObserver(send).observe(document.body);
+  #|  }
+  #|  send();
+  #|});
+
+///|
+fn artifact_srcdoc(content : String) -> String {
+  "<meta http-equiv=\"Content-Security-Policy\" content=\"\{ARTIFACT_FRAME_POLICY}\"><meta name=\"referrer\" content=\"no-referrer\">" +
+  ARTIFACT_FRAME_THEME_STYLE +
+  "<script>(() => {\n\{artifact_frame_bridge}\n})();</script>" +
+  content +
+  "<script>(() => {\n\{artifact_frame_resize}\n})();</script>"
+}
+
+///|
+/// Project assistant text into ordinary preformatted pieces and static file
+/// cards. The source remains in the durable JSONL; this function only changes
+/// the visual projection used by the standalone viewer.
+fn workspace_file_content(
+  content : String,
+  session_id~ : String = "",
+) -> Array[@html.Html] {
+  let out : Array[@html.Html] = []
+  for part in @workspace_file_ref.markdown_parts(content) {
+    match part {
+      Text(text) => if !text.is_blank() { out.push(text_block(text)) }
+      File(reference) => {
+        let content = embedded_artifact(session_id, reference.path).to_option()
+        if reference.artifact && content is Some(content) {
+          out.push(
+            @html.iframe(
+              class="workspace-artifact",
+              title=reference.name,
+              sandbox="allow-scripts",
+              attrs=@html.Attrs::build().srcdoc(artifact_srcdoc(content)),
+            ),
+          )
+        } else {
+          out.push(workspace_file_card(reference))
+        }
+      }
+    }
+  }
+  if out.is_empty() {
+    [text_block(content)]
+  } else {
+    out
+  }
+}
+
+///|
+extern "js" fn embedded_artifact(
+  session : String,
+  path : String,
+) -> @js.Nullable[String] =
+  #|(session, path) => {
+  #|  const entry = globalThis.__OPENSEEK_DATA__?.["/api/artifacts/" + session];
+  #|  if (typeof entry !== "string") return null;
+  #|  const files = JSON.parse(entry);
+  #|  return typeof files[path] === "string" ? files[path] : null;
+  #|}
+
+///|
+extern "js" fn standalone_export() -> Bool =
+  #|() => typeof globalThis.__OPENSEEK_DATA__ === "object"
+
+///|
+/// A standalone export has no desktop host to open a path through. Keep this
+/// card inert and show the reference without embedding or fetching its bytes.
+fn workspace_file_card(
+  reference : @workspace_file_ref.WorkspaceFileRef,
+) -> @html.Html {
+  let kind_class = workspace_file_kind_class(reference.kind)
+  @html.div(
+    class="workspace-file-card \{kind_class} workspace-file-card-static",
+    attrs=@html.Attrs::build().aria_label("Workspace file: \{reference.path}"),
+    [
+      @html.span(
+        class="workspace-file-glyph \{kind_class}",
+        attrs=@html.Attrs::build().aria_hidden("true"),
+        [workspace_file_icon(reference.kind)],
+      ),
+      @html.span(class="workspace-file-copy", [
+        @html.span(class="workspace-file-name", reference.name),
+        @html.span(
+          class="workspace-file-kind",
+          workspace_file_kind_label(reference.kind),
+        ),
+      ]),
+    ],
+  )
+}
+
+///|
+fn workspace_file_icon(kind : @workspace_file_ref.FileKind) -> @html.Html {
+  @svg.svg(
+    width=22,
+    height=22,
+    view_box="0 0 16 16",
+    attrs=@svg.Attrs::build().fill("currentColor"),
+    [@svg.path(d=@workspace_file_ref.file_icon_path(kind))],
+  )
+}
+
+///|
+fn workspace_file_kind_class(kind : @workspace_file_ref.FileKind) -> String {
+  match kind {
+    Spreadsheet => "spreadsheet"
+    Document => "document"
+    Presentation => "presentation"
+    Image => "image"
+    Pdf => "pdf"
+    Archive => "archive"
+    Code => "code"
+    Text => "text"
+    Generic => "generic"
+  }
+}
+
+///|
+fn workspace_file_kind_label(kind : @workspace_file_ref.FileKind) -> String {
+  match kind {
+    Spreadsheet => "Spreadsheet"
+    Document => "Document"
+    Presentation => "Presentation"
+    Image => "Image"
+    Pdf => "PDF document"
+    Archive => "Archive"
+    Code => "Code file"
+    Text => "Text file"
+    Generic => "File"
+  }
+}
+
+///|
+test "viz projects workspace file fences without accepting unsafe paths" {
+  let blocks = workspace_file_content(
+    "intro\n\n```openseek-file\nreports/matrix.xlsx\n```\n\noutro",
+  )
+  assert_eq(blocks.length(), 3)
+  let invalid = workspace_file_content("```openseek-file\n../matrix.xlsx\n```")
+  assert_eq(invalid.length(), 1)
+}
+
+///|
 fn message_card(
   message : @deepseek.ChatMessage,
   tool_results : Map[String, @agent_session.ToolResult],
   failed : Map[String, Unit],
   escalated : Map[String, Unit],
   briefs : Map[String, String],
-  tags : Map[String, Int],
+  tags : Map[String, Int32],
   plans : Map[String, Array[@steps.PlanStep]],
   time~ : String,
   step_label~ : String,
@@ -2436,15 +2724,28 @@ fn message_card(
             "System prompt",
             time~,
           ),
-          text_block(message.content),
+          ..request_content_view(message.content),
         ],
       ]
     User => {
-      let (kind, label) = user_role_card_style(
-        message.content,
-        origin~,
-        delegated=subrun.delegated,
-      )
+      let (kind, label) = if message.content.is_text_only() {
+        user_role_card_style(
+          message.content.text(),
+          origin~,
+          delegated=subrun.delegated,
+        )
+      } else {
+        match origin {
+          FromRuntime => ("runtime", "Runtime notice")
+          FromSummary(from~, to~) => ("summary", summary_label(from~, to~))
+          FromUser | Other =>
+            if subrun.delegated {
+              UserInput::Delegated.card_style()
+            } else {
+              UserInput::Typed.card_style()
+            }
+        }
+      }
       model_card(
         kind,
         label,
@@ -2456,6 +2757,7 @@ fn message_card(
         time~,
         step_label~,
         anchor~,
+        session_id=subrun.parent,
       )
     }
     Assistant =>
@@ -2470,6 +2772,7 @@ fn message_card(
         time~,
         step_label~,
         anchor~,
+        session_id=subrun.parent,
       )
     Tool(_) =>
       model_tool_card(
@@ -2486,19 +2789,21 @@ fn message_card(
 
 ///|
 /// The durable `ToolResult` the model view is allowed to surface for a projected
-/// tool message: the one looked up by id whose content is exactly what the model
-/// was fed. The projection skips results covered by a later summary and heals a
+/// tool message: the one looked up by id whose full projected content matches,
+/// including the order and contents of text and image parts. The projection
+/// skips results covered by a later summary and heals a
 /// dangling call with a synthetic message; in those cases the looked-up result
 /// is not what the model saw, so the content guard rejects it (returns `None`)
 /// rather than misrepresent the model view. Shared by `model_tool_card` and
-/// `rendered_error_count` so the on-screen flags and the error count never drift.
+/// `rendered_result_count` so the on-screen flags and the counts never drift.
 fn model_shown_result(
   message : @deepseek.ChatMessage,
   tool_results : Map[String, @agent_session.ToolResult],
 ) -> @agent_session.ToolResult? {
   guard message.role is Tool(id) else { return None }
   match tool_results.get(id) {
-    Some(result) if result.content() == message.content => Some(result)
+    Some(result) if message.content.0 ==
+      @agent_session.to_deepseek_parts(result.content()) => Some(result)
     _ => None
   }
 }
@@ -2512,20 +2817,32 @@ fn model_shown_result(
 pub fn rendered_error_count(
   session : @agent_session.Session,
   mode : ViewMode,
-) -> Int {
+) -> Int32 {
+  rendered_result_count(session, mode, result => result.is_error())
+}
+
+///|
+/// How many tool results `render_session` draws for `mode` that satisfy
+/// `counts`: every durable `ToolResult` in `RawLog`, and in `ModelView` only
+/// those the projection shows (`model_shown_result`).
+fn rendered_result_count(
+  session : @agent_session.Session,
+  mode : ViewMode,
+  counts : (@agent_session.ToolResult) -> Bool,
+) -> Int32 {
   match mode {
     RawLog =>
       session
       .events()
       .iter()
-      .count_if(event => event.item() is Tool(result) && result.is_error())
+      .count_if(event => event.item() is Tool(result) && counts(result))
     ModelView => {
       let tool_results = tool_results_by_id(session)
       session
       .chat_messages()
       .count_if(message => {
         model_shown_result(message, tool_results) is Some(result) &&
-        result.is_error()
+        counts(result)
       })
     }
   }
@@ -2539,7 +2856,7 @@ pub fn rendered_error_count(
 pub fn rendered_escalated_count(
   session : @agent_session.Session,
   mode : ViewMode,
-) -> Int {
+) -> Int32 {
   let mut count = 0
   match mode {
     RawLog =>
@@ -2567,25 +2884,8 @@ pub fn rendered_escalated_count(
 pub fn rendered_build_error_count(
   session : @agent_session.Session,
   mode : ViewMode,
-) -> Int {
-  match mode {
-    RawLog =>
-      session
-      .events()
-      .iter()
-      .count_if(event => {
-        event.item() is Tool(result) && result_is_build_failed(result)
-      })
-    ModelView => {
-      let tool_results = tool_results_by_id(session)
-      session
-      .chat_messages()
-      .count_if(message => {
-        model_shown_result(message, tool_results) is Some(result) &&
-        result_is_build_failed(result)
-      })
-    }
-  }
+) -> Int32 {
+  rendered_result_count(session, mode, result_is_build_failed)
 }
 
 ///|
@@ -2623,26 +2923,18 @@ fn model_tool_card(
   message : @deepseek.ChatMessage,
   shown : @agent_session.ToolResult?,
   escalated : Map[String, Unit],
-  tags : Map[String, Int],
+  tags : Map[String, Int32],
   subrun : SubrunView,
   time~ : String,
   anchor~ : String?,
 ) -> @html.Html {
   let is_error = shown is Some(r) && r.is_error()
-  let name = match shown {
-    Some(r) => r.tool_name()
-    None => ""
-  }
+  let name = shown.map_or("", r => r.tool_name())
   let is_escalated = match message.role {
     Tool(id) => escalated.contains(id)
     _ => false
   }
-  let kind = match (is_error, is_escalated) {
-    (false, false) => "tool"
-    (true, false) => "tool error"
-    (false, true) => "tool escalated"
-    (true, true) => "tool error escalated"
-  }
+  let kind = tool_card_kind(is_error~, is_escalated~)
   // Same build-failure tag as the raw view's result card, derived only from
   // the result the projection actually shows.
   let kind = if shown is Some(r) && result_is_build_failed(r) {
@@ -2672,17 +2964,23 @@ fn model_tool_card(
     Some(r) => result_flag(r)
     None => failed_flag(is_error)
   }
-  let summary = model_card_head(label, time~, flag~, link~)
   // Chip only, no nested transcript: the model view shows what the model
   // was fed, and the child's transcript never was.
-  if shown is Some(result) &&
-    subrun_child_id(result, subrun.parent) is Some(child_id) {
-    summary.push(subrun_chip(child_id))
-  }
+  let summary : Array[@html.Html] = [
+    ..model_card_head(label, time~, flag~, link~),
+    ..if shown is Some(result) &&
+      subrun_child_id(result, subrun.parent) is Some(child_id) {
+      [subrun_chip(child_id)]
+    },
+  ]
   @html.details(id?=anchor, class="card \{kind}") <| [
     @html.summary(class="card-label") <| summary,
     @html.div(class="card-body") <| [
-      tool_result_content(shown, message.content),
+      ..if message.content.is_text_only() {
+        [tool_result_content(shown, message.content.text())]
+      } else {
+        request_content_view(message.content)
+      },
     ],
   ]
 }
@@ -2694,32 +2992,37 @@ fn model_card(
   message : @deepseek.ChatMessage,
   briefs : Map[String, String],
   failed : Map[String, Unit],
-  tags : Map[String, Int],
+  tags : Map[String, Int32],
   plans : Map[String, Array[@steps.PlanStep]],
   time~ : String,
   step_label~ : String,
   anchor~ : String?,
+  session_id~ : String,
 ) -> @html.Html {
-  let body : Array[@html.Html] = []
-  if message.reasoning_content is Some(reasoning) && !reasoning.is_blank() {
-    body.push(
-      @html.details(class="reasoning") <| [
-        @html.summary("reasoning"),
-        text_block(reasoning),
-      ],
-    )
-  }
-  if !message.content.is_blank() {
-    body.push(text_block(message.content))
-  }
-  if !message.tool_calls.is_empty() {
-    let call_views : Array[@html.Html] = [
-      for call in message.tool_calls => {
-        tool_call_view(call, briefs, failed, tags, plans)
-      }
-    ]
-    body.push(@html.div(class="tool-calls") <| call_views)
-  }
+  let body : Array[@html.Html] = [
+    ..if message.reasoning_content is Some(reasoning) && !reasoning.is_blank() {
+      [
+        @html.details(class="reasoning") <| [
+          @html.summary("reasoning"),
+          text_block(reasoning),
+        ],
+      ]
+    },
+    ..request_content_view(
+      message.content,
+      render_workspace_files=message.role is Assistant,
+      session_id~,
+    ),
+    ..if !message.tool_calls.is_empty() {
+      [
+        @html.div(class="tool-calls") <| [
+          for call in message.tool_calls => {
+            tool_call_view(call, briefs, failed, tags, plans)
+          }
+        ],
+      ]
+    },
+  ]
   @html.section(id?=anchor, class="card \{kind}") <| [
     @html.div(class="card-label") <| model_card_head(label, time~, step_label~),
     @html.div(class="card-body") <| body,
@@ -2732,28 +3035,31 @@ fn model_card(
 fn model_card_head(
   label : String,
   time~ : String,
-  flag? : @html.Html = @html.nothing,
-  link? : @html.Html = @html.nothing,
-  step_label? : String = "",
+  flag~ : @html.Html = @html.nothing,
+  link~ : @html.Html = @html.nothing,
+  step_label~ : String = "",
 ) -> Array[@html.Html] {
-  let head : Array[@html.Html] = [flag, @html.text(label), link]
-  if !step_label.is_empty() {
-    head.push(@html.span(class="card-step") <| step_label)
-  }
-  if !time.is_empty() {
-    head.push(@html.span(class="card-ts") <| time)
-  }
-  head
+  [
+    flag,
+    @html.text(label),
+    link,
+    ..if !step_label.is_empty() {
+      [@html.span(class="card-step") <| step_label]
+    },
+    ..if !time.is_empty() {
+      [@html.span(class="card-ts") <| time]
+    },
+  ]
 }
 
 ///|
 fn card(
   kind : String,
   label : String,
-  seq : Int,
+  seq : Int32,
   time~ : String,
   body : Array[@html.Html],
-  step_label? : String = "",
+  step_label~ : String = "",
 ) -> @html.Html {
   // Every raw-view card anchors at its durable sequence: the id is what the
   // shell's scrollspy/restore and the step scrubber navigate by, and the
@@ -2767,7 +3073,7 @@ fn card(
 
 ///|
 /// DOM anchor id for the card of the event with durable sequence `seq`.
-fn seq_anchor(seq : Int) -> String {
+fn seq_anchor(seq : Int32) -> String {
   "\{anchor_namespace.val}seq-\{seq}"
 }
 
@@ -2778,11 +3084,11 @@ fn seq_anchor(seq : Int) -> String {
 /// its summary; it defaults to nothing for ordinary cards.
 fn card_head(
   label : String,
-  seq : Int,
+  seq : Int32,
   time~ : String,
-  flag? : @html.Html = @html.nothing,
-  link? : @html.Html = @html.nothing,
-  step_label? : String = "",
+  flag~ : @html.Html = @html.nothing,
+  link~ : @html.Html = @html.nothing,
+  step_label~ : String = "",
 ) -> Array[@html.Html] {
   [
     @html.span(class="card-seq") <| "#\{seq}",
@@ -2802,16 +3108,15 @@ fn text_block(content : String) -> @html.Html {
 }
 
 ///|
-/// A read result whose tool-owned brief names a MoonBit file keeps its gutter
+/// A read workflow result with MoonBit file headings keeps its gutter
 /// and footer plain while the source uses the shared editor tokenizer.
 fn tool_result_content(
   result : @agent_session.ToolResult?,
   content : String,
 ) -> @html.Html {
   if result is Some(result) &&
-    result.tool_name() == "read" &&
-    result.brief() is Some(brief) &&
-    @read_html.moonbit_output_for_brief(brief, content) is Some(rendered) {
+    result.tool_name() == "mbtx" &&
+    @read_html.read_workflow_output(content) is Some(rendered) {
     @html.div([
       @html.pre(class="content tool-call-args-rendered", [rendered]),
       @html.pre(class="content tool-call-args-original", content),
@@ -2847,7 +3152,7 @@ fn one_line(text : String) -> String {
 ///|
 /// Keep the first `limit` characters, appending an ellipsis when text is cut.
 /// Iterates by character so it never splits a surrogate pair.
-fn truncate(text : String, limit : Int) -> String {
+fn truncate(text : String, limit : Int32) -> String {
   if text.length() <= limit {
     text
   } else {
@@ -2927,8 +3232,8 @@ fn subrun_child_id(
   let tokens = brief.split(" ").collect()
   guard tokens.get(1) is Some(token) else { return None }
   guard token.has_prefix("sr-") else { return None }
-  let digits = token.view(start_offset=3)
-  guard !digits.is_empty() && digits.iter().all(c => c.is_ascii_digit()) else {
+  let digits = token.exact_view(start=3)
+  guard !digits.is_empty() && digits.all(c => c.is_ascii_digit()) else {
     return None
   }
   Some("\{parent}-\{token}")
@@ -2959,13 +3264,13 @@ fn encode_hash_component(value : String) -> String {
     "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F",
   ]
   let out = StringBuilder()
-  fn put_byte(b : Int) -> Unit {
+  fn put_byte(b : Int32) -> Unit {
     out <+ "%\{hex[b >> 4 & 0xF]}\{hex[b & 0xF]}"
   }
 
   for c in value {
     let code = c.to_int()
-    if c is ('a'..='z' | 'A'..='Z' | '0'..='9' | '-' | '_' | '.' | '~') {
+    if c is ('a'..<='z' | 'A'..<='Z' | '0'..<='9' | '-' | '_' | '.' | '~') {
       out <+ "\{c}"
     } else if code < 0x80 {
       put_byte(code)
@@ -3054,7 +3359,62 @@ pub fn subrun_child_ids(
 }
 
 ///|
-pub extend ViewMode with Debug::{to_repr}
+/// Render provider content without exposing image URLs or base64 payloads.
+/// Assistant text may additionally project workspace-file fences into static
+/// cards; the other roles keep the raw viewer presentation.
+fn request_content_view(
+  content : @deepseek.Content,
+  render_workspace_files~ : Bool = false,
+  session_id~ : String = "",
+) -> Array[@html.Html] {
+  let out : Array[@html.Html] = []
+  for part in content.iter() {
+    match part {
+      Text(text) =>
+        if !text.is_blank() {
+          if render_workspace_files {
+            out.append(workspace_file_content(text, session_id~))
+          } else {
+            out.push(text_block(text))
+          }
+        }
+      File(file_id~) => out.push(text_block("Image file: \{file_id}"))
+      ImageUrl(url~) => {
+        let image = if standalone_export() {
+          Some(@agent_session.Image::from_data_url(url)) catch {
+            _ => None
+          }
+        } else {
+          None
+        }
+        match image {
+          Some(image) =>
+            out.push(
+              @html.img(src=image.data_url(), alt="Image", style=[
+                "max-width:100%",
+              ]),
+            )
+          None => out.push(text_block("[Image]"))
+        }
+      }
+    }
+  }
+  out
+}
 
 ///|
-pub extend ViewMode with Eq::{equal, not_equal}
+test "artifact_srcdoc injects strict CSP, read-only host context bridge, and auto-resize" {
+  let html = artifact_srcdoc("<div id=\"app\">Hello</div>")
+  assert_true(html.contains("Content-Security-Policy"))
+  assert_true(html.contains("default-src 'none'"))
+  assert_true(html.contains("connect-src 'none'"))
+  assert_true(html.contains("name=\"referrer\" content=\"no-referrer\""))
+  assert_true(html.contains(":root[data-theme=\"dark\"]{color-scheme:dark}"))
+  assert_true(html.contains("window.openseekArtifact"))
+  assert_true(html.contains("onHostContextChange"))
+  assert_true(html.contains("openseek-artifact-ready"))
+  assert_true(html.contains("openseek-artifact-context"))
+  assert_true(html.contains("openseek-artifact-height"))
+  assert_false(html.contains("sendFollowUpMessage"))
+  assert_true(html.contains("<div id=\"app\">Hello</div>"))
+}

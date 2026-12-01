@@ -1,29 +1,31 @@
 ///|
 /// One task's ordered activity and unacknowledged terminal outcome.
+#derive(Eq)
 priv struct CodexActivityEntry {
   running : Bool
   unseen_outcome : (String, @conversation.RunOutcome)?
-  revision : Int
-} derive(Eq)
+  revision : Int32
+}
 
 ///|
 /// The request-time cut carried by every app-server snapshot. Reserving a cut
 /// orders concurrent requests as well as live lifecycle notifications, so a
 /// newer snapshot wins even when its reply arrives first.
 priv struct CodexActivityFrontier {
-  connection_epoch : Int
-  revision : Int
+  connection_epoch : Int32
+  revision : Int32
 }
 
 ///|
 /// Ordered frontend-local activity for Codex tasks. Snapshots recover runtime
 /// but idle snapshots cannot manufacture or erase an unread terminal outcome. Revisions fence
 /// stale replies; backend-independent display priority lives in the shared row.
+#derive(Eq)
 priv struct CodexActivityLedger {
   entries : Map[String, CodexActivityEntry]
-  revision : Int
-  connection_epoch : Int
-} derive(Eq)
+  revision : Int32
+  connection_epoch : Int32
+}
 
 ///|
 fn CodexActivityLedger::empty() -> CodexActivityLedger {
@@ -91,16 +93,14 @@ fn CodexActivityLedger::completed(
 ) -> CodexActivityLedger {
   // Keep an idle tombstone even if this frontend missed turn/started: it must
   // still beat an active snapshot requested before the completion arrived.
-  let unseen_outcome = match turn {
-    Some(turn) =>
-      match turn.status {
-        "completed" => Some((turn.id, @conversation.Completed))
-        "failed" => Some((turn.id, @conversation.Failed))
-        "interrupted" => Some((turn.id, @conversation.Stopped))
-        _ => None
-      }
-    None => None
-  }
+  let unseen_outcome = turn.bind(turn => {
+    match turn.status {
+      "completed" => Some((turn.id, @conversation.Completed))
+      "failed" => Some((turn.id, @conversation.Failed))
+      "interrupted" => Some((turn.id, @conversation.Stopped))
+      _ => None
+    }
+  })
   self.record(thread_id, false, unseen_outcome?)
 }
 
@@ -158,8 +158,7 @@ fn CodexActivityLedger::reconcile_snapshot(
   guard frontier.connection_epoch == self.connection_epoch else { return self }
   let entries = self.entries.copy()
   let mut accepted = false
-  for status in statuses {
-    let (thread_id, runtime) = status
+  for (thread_id, runtime) in statuses {
     guard runtime is Some(runtime) else { continue }
     let current = self.entry(thread_id)
     guard current.revision <= frontier.revision else { continue }

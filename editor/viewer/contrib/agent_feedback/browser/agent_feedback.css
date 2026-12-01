@@ -1,12 +1,5 @@
-/* Agent-feedback contrib styling: a transcription of vscode
-   sessions/contrib/agentFeedback/browser/media/agentFeedbackEditorInput.css.
-   The upstream file leans on the new design-token vars
-   (--vscode-spacing-*, --vscode-cornerRadius-*, --vscode-shadow-lg,
-   --vscode-icon-plus-content/-font-family); the viewer's theme.css carries
-   none of those, so they are inlined to their default values (spacing-size60
-   = 6px, size120 = 12px, size200 = 20px, cornerRadius-small/large = 2px/6px)
-   and the icons are the vendored codicon font (plus \ea60, send \ec0f —
-   codiconsLibrary.ts codepoints), following the comments.css precedent. */
+/* Agent-feedback surfaces use the viewer's host-neutral theme variables.
+   Icon glyphs use the vendored codicon font, like the comment widgets. */
 
 /* --- hover "+" gutter glyph -------------------------------------------- */
 
@@ -16,12 +9,9 @@
 }
 
 .margin-view-overlays .agent-feedback-glyph.line-hover {
-  margin-left: 12px;
-  /* Keep the lane element itself inside the gutter band: the upstream
-     20px-wide element would spill its click target past the gutter edge
-     into the text (the comments glyph's width recipe). The visible plus is
-     the ::before, drawn back over the lane. */
-  width: 4px !important;
+  /* The feedback reservation owns the first 18px of the decoration lane.
+     Keep the visible icon and its pointer target in the same box. */
+  width: 18px !important;
 }
 
 .margin-view-overlays .agent-feedback-glyph.line-hover::before {
@@ -30,8 +20,8 @@
   font-size: 14px;
   position: absolute;
   height: 100%;
-  width: 18px;
-  left: -8px;
+  width: 100%;
+  left: 0;
   z-index: 10;
   color: var(--vscode-editorGutter-commentGlyphForeground, var(--vscode-foreground));
   background-color: var(--vscode-editorGutter-commentRangeForeground);
@@ -45,20 +35,24 @@
 
 /* --- inline input widget ------------------------------------------------ */
 
+/* A compact composer: UI typography, one border around the surface, and
+   a Batch control and submit icon aligned with the input's last line. */
 .agent-feedback-input-widget {
   position: absolute;
   z-index: 10000;
   pointer-events: auto;
-  background-color: var(--vscode-panel-background, var(--vscode-editorWidget-background));
+  color: var(--vscode-foreground);
+  background: var(--vscode-panel-background, var(--vscode-editorWidget-background));
   border: 1px solid var(--vscode-editorWidget-border, var(--vscode-contrastBorder, #454545));
-  box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
-  border-radius: 6px;
+  box-shadow: 0 8px 30px -8px var(--vscode-widget-shadow, rgba(0, 0, 0, 0.25));
+  border-radius: 9px;
   box-sizing: border-box;
-  padding: 8px;
+  padding: 0.75em;
   display: flex;
-  flex-direction: column;
-  align-items: stretch;
-  gap: 8px;
+  align-items: flex-end;
+  gap: 0.5em;
+  font: var(--ui-font-size, 13px) / 1.5 var(--ui-font-family, system-ui, sans-serif);
+  white-space: normal;
   animation: agentFeedbackInputAppear 0.15s ease-out;
 }
 
@@ -82,18 +76,15 @@
 
 .agent-feedback-input-widget textarea {
   box-sizing: border-box;
-  width: 100%;
+  flex: 1;
   min-width: 0;
-  min-height: 64px;
-  max-height: 180px;
-  padding: 6px 8px;
-  border: 1px solid var(--vscode-input-border, transparent);
-  background-color: var(--vscode-input-background);
-  color: var(--vscode-input-foreground);
+  min-height: 2.5em;
+  max-height: 11em;
+  padding: 0.25em 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
   font: inherit;
-  font-size: 13px;
-  line-height: 18px;
-  border-radius: 3px;
   outline: none;
   resize: none;
   overflow-y: auto;
@@ -103,7 +94,6 @@
 }
 
 .agent-feedback-input-widget textarea:focus {
-  border-color: var(--vscode-focusBorder);
   outline: none !important;
 }
 
@@ -113,49 +103,69 @@
 
 .agent-feedback-input-widget .agent-feedback-input-actions {
   display: flex;
+  flex: none;
   align-items: center;
-  justify-content: flex-end;
-  gap: 6px;
+  gap: 0.5em;
 }
 
 .agent-feedback-input-widget .agent-feedback-input-action {
-  box-sizing: border-box;
-  min-height: 28px;
-  padding: 4px 10px;
-  border: 1px solid var(--vscode-button-border, transparent);
-  border-radius: 3px;
   font: inherit;
-  font-size: 12px;
-  line-height: 18px;
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  width: 2.5em;
+  height: 2.5em;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  color: var(--vscode-descriptionForeground, var(--vscode-foreground));
+  background: transparent;
   cursor: pointer;
 }
 
-.agent-feedback-input-widget .agent-feedback-input-action-cancel,
-.agent-feedback-input-widget .agent-feedback-input-action-secondary {
-  color: var(--vscode-button-secondaryForeground);
-  background: var(--vscode-button-secondaryBackground);
+.agent-feedback-input-widget .agent-feedback-input-action:hover:not([disabled]) {
+  color: var(--vscode-foreground);
+  background: var(--vscode-toolbar-hoverBackground);
 }
 
-.agent-feedback-input-widget .agent-feedback-input-action-primary {
-  color: var(--vscode-button-foreground);
-  background: var(--vscode-button-background);
-}
-
-.agent-feedback-input-widget
-  .agent-feedback-input-action-cancel:hover:not([disabled]),
-.agent-feedback-input-widget
-  .agent-feedback-input-action-secondary:hover:not([disabled]) {
-  background: var(--vscode-button-secondaryHoverBackground);
-}
-
-.agent-feedback-input-widget
-  .agent-feedback-input-action-primary:hover:not([disabled]) {
-  background: var(--vscode-button-hoverBackground);
+.agent-feedback-input-widget .agent-feedback-input-action:focus-visible {
+  outline: 1px solid var(--vscode-focusBorder);
+  outline-offset: 1px;
 }
 
 .agent-feedback-input-widget .agent-feedback-input-action[disabled] {
   opacity: 0.4;
   cursor: default;
+}
+
+.agent-feedback-input-icon::before {
+  font: normal normal normal 16px/1 codicon;
+}
+
+.agent-feedback-input-batch {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 0.25em;
+  min-height: 2.5em;
+  color: var(--vscode-descriptionForeground, var(--vscode-foreground));
+  cursor: pointer;
+  white-space: nowrap;
+}
+
+.agent-feedback-input-batch input {
+  margin: 0;
+  accent-color: var(--vscode-focusBorder);
+}
+
+.agent-feedback-input-action[data-agent-feedback-action="add"] .agent-feedback-input-icon::before {
+  content: "\ea60";
+}
+
+.agent-feedback-input-action[data-agent-feedback-action="apply"] .agent-feedback-input-icon::before {
+  content: "\ec0f";
 }
 
 /* --- feedback speech-bubble widget --------------------------------------
@@ -168,12 +178,12 @@
   position: absolute;
   pointer-events: auto;
   max-width: 280px;
-  min-width: 180px;
+  min-width: 15em;
   background-color: var(--vscode-editorWidget-background);
   border: 1px solid var(--vscode-editorWidget-border, var(--vscode-contrastBorder, #454545));
   border-radius: 6px;
   box-shadow: 0 4px 12px rgba(0, 0, 0, 0.25);
-  font-size: 12px;
+  font-size: calc(var(--ui-font-size, 13px) * 12 / 13);
   line-height: 1.4;
   opacity: 0;
   transition: opacity 0.2s ease-in-out;
@@ -195,12 +205,12 @@
 .agent-feedback-widget-header {
   display: flex;
   align-items: center;
-  padding: 4px 4px 4px 8px;
+  padding: 0.25em 0.25em 0.25em 0.75em;
   border-bottom: 1px solid var(--vscode-editorWidget-border, var(--vscode-widget-border));
   border-radius: 6px 6px 0 0;
   overflow: hidden;
   cursor: pointer;
-  gap: 6px;
+  gap: 0.5em;
 }
 
 .agent-feedback-widget.collapsed .agent-feedback-widget-header {
@@ -221,7 +231,7 @@
 
 .agent-feedback-widget-title {
   font-weight: 600;
-  line-height: 16px;
+  line-height: 1.35;
   color: var(--vscode-foreground);
   white-space: nowrap;
   overflow: hidden;
@@ -237,9 +247,9 @@
   display: flex;
   align-items: center;
   justify-content: center;
-  width: 22px;
-  height: 22px;
-  min-width: 22px;
+  width: 2em;
+  height: 2em;
+  min-width: 2em;
   border-radius: 4px;
   cursor: pointer;
   color: var(--vscode-foreground);
@@ -280,11 +290,11 @@
 .agent-feedback-widget-item {
   display: flex;
   flex-direction: column;
-  padding: 4px 4px 8px 8px;
+  padding: 0.25em 0.25em 0.75em 0.75em;
   border-bottom: 1px solid var(--vscode-editorWidget-border, var(--vscode-widget-border));
   cursor: pointer;
   position: relative;
-  gap: 6px;
+  gap: 0.5em;
 }
 
 .agent-feedback-widget-item:last-child {
@@ -304,13 +314,13 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 0.75em;
 }
 
 .agent-feedback-widget-item-meta {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 0.5em;
   min-width: 0;
   flex-wrap: wrap;
 }
@@ -322,7 +332,7 @@
   visibility: hidden;
   pointer-events: none;
   display: flex;
-  gap: 2px;
+  gap: 0.25em;
 }
 
 .agent-feedback-widget-item:hover .agent-feedback-widget-item-actions {
@@ -332,9 +342,10 @@
 }
 
 .agent-feedback-widget-action {
-  width: 16px;
-  height: 16px;
-  padding: 2px;
+  font: inherit;
+  width: 1.5em;
+  height: 1.5em;
+  padding: 0.25em;
   border: none;
   border-radius: 3px;
   background: transparent;
@@ -369,9 +380,9 @@
 .agent-feedback-widget-item-type {
   display: inline-flex;
   align-items: center;
-  padding: 2px 6px;
+  padding: 0.25em 0.5em;
   border-radius: 2px;
-  font-size: 10px;
+  font-size: 0.85em;
   font-weight: 600;
   letter-spacing: 0.2px;
   background: color-mix(in srgb, var(--vscode-charts-purple, #b180d7) 22%, var(--vscode-editorWidget-background));
@@ -379,7 +390,7 @@
 }
 
 .agent-feedback-widget-line-info {
-  font-size: 10px;
+  font-size: 0.85em;
   font-weight: 600;
   color: var(--vscode-descriptionForeground);
   text-transform: uppercase;
@@ -402,8 +413,8 @@
 .agent-feedback-widget-text code,
 .agent-feedback-widget-reply-text code {
   font-family: var(--monaco-monospace-font, monospace);
-  font-size: 10px;
-  padding: 1px 4px;
+  font-size: 0.85em;
+  padding: 0.125em 0.25em;
   border-radius: 2px;
   background: color-mix(in srgb, var(--vscode-editorWidget-border, var(--vscode-widget-border)) 25%, transparent);
 }
@@ -430,19 +441,18 @@
 }
 
 .agent-feedback-widget-text.editing {
-  padding: 0 4px 0 0;
+  padding: 0 0.25em 0 0;
 }
 
 .agent-feedback-widget-edit-textarea {
   width: 100%;
-  min-height: 22px;
-  padding: 4px 6px;
+  min-height: 2em;
+  padding: 0.25em 0.5em;
   border: 1px solid var(--vscode-focusBorder);
   border-radius: 2px;
   background: var(--vscode-input-background);
   color: var(--vscode-input-foreground);
   font: inherit;
-  font-size: 12px;
   line-height: 1.4;
   resize: none;
   overflow: hidden;
@@ -457,11 +467,11 @@
 .agent-feedback-widget-replies {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 0.25em;
 }
 
 .agent-feedback-widget-reply {
-  padding-top: 4px;
+  padding-top: 0.25em;
   border-top: 1px dashed color-mix(in srgb, var(--vscode-editorWidget-border, var(--vscode-widget-border)) 60%, transparent);
 }
 
@@ -474,7 +484,7 @@
 }
 
 .agent-feedback-widget-add-reply {
-  padding-top: 4px;
+  padding-top: 0.25em;
   border-top: 1px dashed color-mix(in srgb, var(--vscode-editorWidget-border, var(--vscode-widget-border)) 60%, transparent);
 }
 
@@ -485,16 +495,16 @@
 
 .agent-feedback-widget-actions-bar {
   display: flex;
-  gap: 6px;
-  margin-top: 4px;
+  gap: 0.5em;
+  margin-top: 0.25em;
 }
 
 .agent-feedback-widget-actions-bar button {
   flex: 1;
-  padding: 2px 10px;
+  padding: 0.25em 1em;
   width: auto;
-  font-size: 11px;
-  line-height: 18px;
+  font-size: 0.9em;
+  line-height: 1.6;
   border: none;
   border-radius: 2px;
   cursor: pointer;
@@ -516,4 +526,18 @@
 
 .agent-feedback-widget-button-delete:hover {
   background: var(--vscode-button-secondaryHoverBackground);
+}
+
+/* The source remains visible while the feedback textarea owns native focus. */
+.feedback-source-selection-layer {
+  position: absolute;
+  inset: 0;
+  overflow: hidden;
+  pointer-events: none;
+}
+.feedback-source-selection {
+  position: absolute;
+  background: var(--vscode-editor-selectionBackground);
+  opacity: .45;
+  pointer-events: none;
 }

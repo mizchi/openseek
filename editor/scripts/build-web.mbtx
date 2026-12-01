@@ -1,7 +1,9 @@
+---
 import {
   "moonbitlang/async",
   "moonbitlang/async/fs",
 }
+---
 
 ///|
 async fn build_layout_contains(
@@ -42,7 +44,7 @@ async fn resolved_build_dir(
 }
 
 ///|
-async fn main {
+fn main {
   let source_dir = resolved_build_dir(
     "internal/shell/web",
     ["web.js", "web.js.map", "moonbit.d.ts", "web.d.ts"],
@@ -120,6 +122,29 @@ async fn main {
     create_mode=@fs.CreateOrTruncate,
   )
 
+  let preview_source_dir = resolved_build_dir(
+    "internal/shell/examples/diff_preview",
+    ["diff_preview.js", "diff_preview.js.map"],
+  )
+  @fs.write_file(
+    "\{target_dir}/diff-preview.mjs",
+    @fs.read_file("\{preview_source_dir}/diff_preview.js").text().replace(
+      old="//# sourceMappingURL=diff_preview.js.map",
+      new="//# sourceMappingURL=diff-preview.mjs.map",
+    ),
+    create_mode=@fs.CreateOrTruncate,
+  )
+  @fs.write_file(
+    "\{target_dir}/diff-preview.mjs.map",
+    @fs.read_file("\{preview_source_dir}/diff_preview.js.map"),
+    create_mode=@fs.CreateOrTruncate,
+  )
+  @fs.write_file(
+    "\{target_dir}/diff-preview.html",
+    @fs.read_file("internal/shell/examples/diff_preview/index.html"),
+    create_mode=@fs.CreateOrTruncate,
+  )
+
   println("Generated production web assets under web/dist")
 }
 
@@ -128,6 +153,7 @@ fn css_sources() -> Array[String] {
   [
     "internal/shell/workbench/theme.css",
     "internal/shell/workbench/shell.css",
+    "viewer/html/diff_preview.css",
     "internal/shell/widgets/file_tree/file_tree.css",
     "viewer/browser/view/codicon/codicon.css",
     "viewer/browser/view/editor.css",
@@ -149,9 +175,11 @@ fn css_sources() -> Array[String] {
     "viewer/contrib/contextmenu/browser/contextmenu.css",
     "viewer/contrib/definition/browser/definition.css",
     "viewer/contrib/references/browser/references.css",
+    "viewer/contrib/codelens/browser/codelens.css",
     "viewer/contrib/hover/hover.css",
     "viewer/contrib/quick_diff/browser/quick_diff.css",
     "viewer/contrib/agent_feedback/browser/agent_feedback.css",
+    "viewer/browser/markdown_content/markdown_content.css",
     "viewer/browser/diagram_viewport/diagram_viewport.css",
     "viewer/contrib/markdown_comments/browser/markdown_comments.css",
     "internal/viewer/browser/markdown_document/markdown_document.css",
@@ -160,7 +188,7 @@ fn css_sources() -> Array[String] {
 
 ///|
 async fn assembled_style_css() -> String {
-  let css = StringBuilder::new()
+  let css = StringBuilder()
   for source in css_sources() {
     css.write_string("/* " + source + " */\n")
     let source_css = @fs.read_file(source).text()

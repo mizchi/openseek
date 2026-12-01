@@ -6,11 +6,11 @@
 ///|
 test "minimal request: flash model, no response_format, non-stream" {
   let body = @deepseek.encode_chat_request(model=Deepseek(V4Flash)) <| [
-    ChatMessage(System, content="plain text is fine"),
-    ChatMessage(User, content="ping"),
+    ChatMessage(System, content=[Text("plain text is fine")]),
+    ChatMessage(User, content=[Text("ping")]),
   ]
   json_inspect(body, content={
-    "model": "deepseek-v4-flash",
+    "model": "deepseek-flash",
     "messages": [
       { "role": "system", "content": "plain text is fine" },
       { "role": "user", "content": "ping" },
@@ -22,7 +22,7 @@ test "minimal request: flash model, no response_format, non-stream" {
 ///|
 test "model defaults to Deepseek(V4Pro)" {
   let body = @deepseek.encode_chat_request() <| [
-    ChatMessage(User, content="ping"),
+    ChatMessage(User, content=[Text("ping")]),
   ]
   json_inspect(body, content={
     "model": "deepseek-v4-pro",
@@ -37,11 +37,11 @@ test "response_format=JsonObject asks for a JSON object reply" {
     model=Deepseek(V4Flash),
     response_format=JsonObject,
   ) <| [
-    ChatMessage(System, content="json only"),
-    ChatMessage(User, content="ping"),
+    ChatMessage(System, content=[Text("json only")]),
+    ChatMessage(User, content=[Text("ping")]),
   ]
   json_inspect(body, content={
-    "model": "deepseek-v4-flash",
+    "model": "deepseek-flash",
     "messages": [
       { "role": "system", "content": "json only" },
       { "role": "user", "content": "ping" },
@@ -62,10 +62,10 @@ test "tools are advertised as function definitions" {
     model=Deepseek(V4Flash),
     tools=[tool],
   ) <| [
-    ChatMessage(User, content="run tests"),
+    ChatMessage(User, content=[Text("run tests")]),
   ]
   json_inspect(body, content={
-    "model": "deepseek-v4-flash",
+    "model": "deepseek-flash",
     "messages": [{ "role": "user", "content": "run tests" }],
     "stream": false,
     "tools": [
@@ -88,10 +88,10 @@ test "tools are advertised as function definitions" {
 ///|
 test "stream=true requests usage-bearing streaming" {
   let body = @deepseek.encode_chat_request(model=Deepseek(V4Flash), stream=true) <| [
-    ChatMessage(User, content="stream this"),
+    ChatMessage(User, content=[Text("stream this")]),
   ]
   json_inspect(body, content={
-    "model": "deepseek-v4-flash",
+    "model": "deepseek-flash",
     "messages": [{ "role": "user", "content": "stream this" }],
     "stream": true,
     "stream_options": { "include_usage": true },
@@ -101,7 +101,7 @@ test "stream=true requests usage-bearing streaming" {
 ///|
 test "thinking=High enables reasoning at high effort" {
   let body = @deepseek.encode_chat_request(model=Deepseek(V4Pro), thinking=High) <| [
-    ChatMessage(User, content="solve"),
+    ChatMessage(User, content=[Text("solve")]),
   ]
   json_inspect(body, content={
     "model": "deepseek-v4-pro",
@@ -115,7 +115,7 @@ test "thinking=High enables reasoning at high effort" {
 ///|
 test "thinking=Max enables reasoning at max effort" {
   let body = @deepseek.encode_chat_request(model=Deepseek(V4Pro), thinking=Max) <| [
-    ChatMessage(User, content="solve"),
+    ChatMessage(User, content=[Text("solve")]),
   ]
   json_inspect(body, content={
     "model": "deepseek-v4-pro",
@@ -129,7 +129,7 @@ test "thinking=Max enables reasoning at max effort" {
 ///|
 test "thinking=No disables reasoning and omits reasoning_effort" {
   let body = @deepseek.encode_chat_request(model=Deepseek(V4Pro), thinking=No) <| [
-    ChatMessage(User, content="solve"),
+    ChatMessage(User, content=[Text("solve")]),
   ]
   json_inspect(body, content={
     "model": "deepseek-v4-pro",
@@ -151,14 +151,14 @@ test "kimi code omits thinking and preserves assistant reasoning" {
     thinking=Max,
     stream=true,
   ) <| [
-    ChatMessage(User, content="run tests"),
+    ChatMessage(User, content=[Text("run tests")]),
     ChatMessage(
       Assistant,
-      content="",
+      content=[Text("")],
       tool_calls=[call],
       reasoning_content="need to validate first",
     ),
-    ChatMessage(Tool("call_42"), content="exit=0\nok"),
+    ChatMessage(Tool("call_42"), content=[Text("exit=0\nok")]),
   ]
   json_inspect(body, content={
     "model": "kimi-k2.7-code",
@@ -192,7 +192,7 @@ test "kimi highspeed uses the same code-model request policy" {
     model=Kimi(K27CodeHighSpeed),
     thinking=No,
   ) <| [
-    ChatMessage(User, content="solve"),
+    ChatMessage(User, content=[Text("solve")]),
   ]
   json_inspect(body, content={
     "model": "kimi-k2.7-code-highspeed",
@@ -213,14 +213,14 @@ test "glm maps no to low effort and preserves tool-turn reasoning" {
     thinking=No,
     stream=true,
   ) <| [
-    ChatMessage(User, content="run tests"),
+    ChatMessage(User, content=[Text("run tests")]),
     ChatMessage(
       Assistant,
-      content="",
+      content=[Text("")],
       tool_calls=[call],
       reasoning_content="validate before finishing",
     ),
-    ChatMessage(Tool("call_53"), content="exit=0\nok"),
+    ChatMessage(Tool("call_53"), content=[Text("exit=0\nok")]),
   ]
   json_inspect(body, content={
     "model": "glm-5.3",
@@ -253,13 +253,30 @@ test "glm maps no to low effort and preserves tool-turn reasoning" {
 ///|
 test "glm flash enables preserved thinking at max effort" {
   let body = @deepseek.encode_chat_request(model=Glm(G53Flash), thinking=Max) <| [
-    ChatMessage(User, content="solve"),
+    ChatMessage(User, content=[Text("solve")]),
   ]
   json_inspect(body, content={
     "model": "glm-5.3-flash",
     "messages": [{ "role": "user", "content": "solve" }],
     "stream": false,
     "thinking": { "type": "enabled", "clear_thinking": false },
+    "reasoning_effort": "max",
+  })
+}
+
+///|
+test "flash model keeps its canonical wire name with thinking fields" {
+  let body = @deepseek.encode_chat_request(
+    model=Deepseek(V4Flash),
+    thinking=Max,
+  ) <| [
+    ChatMessage(User, content=[Text("solve")]),
+  ]
+  json_inspect(body, content={
+    "model": "deepseek-flash",
+    "messages": [{ "role": "user", "content": "solve" }],
+    "stream": false,
+    "thinking": { "type": "enabled" },
     "reasoning_effort": "max",
   })
 }
@@ -280,24 +297,24 @@ test "deepseek tool-enabled reasoning and tool result round-trip" {
     model=Deepseek(V4Flash),
     tools=[tool],
   ) <| [
-    ChatMessage(System, content="be terse"),
-    ChatMessage(User, content="check the setup"),
+    ChatMessage(System, content=[Text("be terse")]),
+    ChatMessage(User, content=[Text("check the setup")]),
     ChatMessage(
       Assistant,
-      content="ready",
+      content=[Text("ready")],
       reasoning_content="checked the setup",
     ),
-    ChatMessage(User, content="run the tests"),
+    ChatMessage(User, content=[Text("run the tests")]),
     ChatMessage(
       Assistant,
-      content="",
+      content=[Text("")],
       tool_calls=[call],
       reasoning_content="need to run the tests",
     ),
-    ChatMessage(Tool("call_42"), content="exit=0\nok"),
+    ChatMessage(Tool("call_42"), content=[Text("exit=0\nok")]),
   ]
   json_inspect(body, content={
-    "model": "deepseek-v4-flash",
+    "model": "deepseek-flash",
     "messages": [
       { "role": "system", "content": "be terse" },
       { "role": "user", "content": "check the setup" },
@@ -358,10 +375,10 @@ test "multiple tool definitions are all encoded" {
     model=Deepseek(V4Flash),
     tools=[shell, read_tool],
   ) <| [
-    ChatMessage(User, content="look around"),
+    ChatMessage(User, content=[Text("look around")]),
   ]
   json_inspect(body, content={
-    "model": "deepseek-v4-flash",
+    "model": "deepseek-flash",
     "messages": [{ "role": "user", "content": "look around" }],
     "stream": false,
     "tools": [

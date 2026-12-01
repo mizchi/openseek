@@ -5,6 +5,7 @@ import {
   "moonbit-community/rabbita/dom",
   "moonbitlang/editor/base/common",
   "moonbitlang/editor/internal/viewer/contrib/agent_feedback",
+  "moonbitlang/editor/viewer/common/localization",
 }
 
 // Values
@@ -18,9 +19,9 @@ pub(all) struct AgentFeedbackEditorInputContribution {
   mut pinned_range : @common.Range?
   mut anchor_position : @common.Position?
   mut prefer_below : Bool
-  mut hover_line_number : Int
+  mut hover_line_number : Int32
   mut hover_decoration_ids : Array[String]
-  mut lane_base_width : Int?
+  mut lane_base_width : Int32?
   mut mouse_down : Bool
   mut suppress_selection_change_once : Bool
 }
@@ -28,8 +29,8 @@ pub fn AgentFeedbackEditorInputContribution::AgentFeedbackEditorInputContributio
 pub fn AgentFeedbackEditorInputContribution::reset_model_state(Self) -> Unit
 
 type AgentFeedbackEditorWidget
-pub fn AgentFeedbackEditorWidget::AgentFeedbackEditorWidget(AgentFeedbackEditorWidgetHost, String, Array[@agent_feedback.SessionEditorComment], Map[String, String], focused_reply? : String) -> Self
-pub fn AgentFeedbackEditorWidget::anchor_line(Self) -> Int
+pub fn AgentFeedbackEditorWidget::AgentFeedbackEditorWidget(localization? : @localization.Localization, AgentFeedbackEditorWidgetHost, String, Array[@agent_feedback.SessionEditorComment], Map[String, String], focused_reply? : String) -> Self
+pub fn AgentFeedbackEditorWidget::anchor_line(Self) -> Int32
 pub fn AgentFeedbackEditorWidget::collapse(Self) -> Unit
 pub fn AgentFeedbackEditorWidget::comment_ids(Self) -> Array[String]
 pub fn AgentFeedbackEditorWidget::contains_feedback(Self, String) -> Bool
@@ -42,14 +43,14 @@ pub fn AgentFeedbackEditorWidget::mark_disposed(Self) -> Unit
 pub fn AgentFeedbackEditorWidget::measured_header_height(Self) -> Double
 pub fn AgentFeedbackEditorWidget::measured_height(Self) -> Double
 pub fn AgentFeedbackEditorWidget::measured_width(Self) -> Double
-pub fn AgentFeedbackEditorWidget::set_anchor_line(Self, Int) -> Unit
+pub fn AgentFeedbackEditorWidget::set_anchor_line(Self, Int32) -> Unit
 pub fn AgentFeedbackEditorWidget::set_position(Self, Double, Double) -> Unit
 pub fn AgentFeedbackEditorWidget::widget_id(Self) -> String
 
 pub(all) struct AgentFeedbackEditorWidgetContribution {
   widgets : Array[AgentFeedbackEditorWidget]
   reply_drafts : Map[String, String]
-  mut widget_id_pool : Int
+  mut widget_id_pool : Int32
   mut highlight_decoration_ids : Array[String]
 }
 pub fn AgentFeedbackEditorWidgetContribution::AgentFeedbackEditorWidgetContribution() -> Self
@@ -68,7 +69,7 @@ pub(all) struct AgentFeedbackEditorWidgetHost {
 }
 
 type AgentFeedbackInputWidget
-pub fn AgentFeedbackInputWidget::AgentFeedbackInputWidget(AgentFeedbackInputWidgetHost) -> Self
+pub fn AgentFeedbackInputWidget::AgentFeedbackInputWidget(localization? : @localization.Localization, AgentFeedbackInputWidgetHost, on_change? : (String) -> Unit, allow_empty_submit? : Bool, on_batch_change? : (Bool) -> Unit) -> Self
 pub fn AgentFeedbackInputWidget::clear_input(Self) -> Unit
 pub fn AgentFeedbackInputWidget::focus_input(Self) -> Unit
 pub fn AgentFeedbackInputWidget::get_dom_node(Self) -> @dom.Element
@@ -76,6 +77,9 @@ pub fn AgentFeedbackInputWidget::has_text(Self) -> Bool
 pub fn AgentFeedbackInputWidget::hide(Self) -> Unit
 pub fn AgentFeedbackInputWidget::measured_height(Self) -> Double
 pub fn AgentFeedbackInputWidget::measured_width(Self) -> Double
+pub fn AgentFeedbackInputWidget::refresh_labels(Self) -> Unit
+pub fn AgentFeedbackInputWidget::resize(Self) -> Unit
+pub fn AgentFeedbackInputWidget::restore_input(Self, String, batch? : Bool) -> Unit
 pub fn AgentFeedbackInputWidget::set_placeholder(Self, String) -> Unit
 pub fn AgentFeedbackInputWidget::set_position(Self, Double, Double) -> Unit
 pub fn AgentFeedbackInputWidget::show(Self) -> Unit
@@ -89,6 +93,12 @@ pub(all) struct AgentFeedbackInputWidgetHost {
   on_blur_empty : () -> Unit
   content_width : () -> Double
 }
+
+type FeedbackComposerWidget
+pub fn FeedbackComposerWidget::FeedbackComposerWidget(@dom.Element, viewport~ : @dom.Element, layout_source~ : @dom.Element, localization~ : @localization.Localization, on_submit~ : (String, Bool) -> Unit, on_change~ : (String) -> Unit, on_cancel~ : () -> Unit, allow_empty_submit? : Bool, on_batch_change? : (Bool) -> Unit) -> Self
+pub fn FeedbackComposerWidget::dispose(Self) -> Unit
+pub fn FeedbackComposerWidget::hide(Self) -> Unit
+pub fn FeedbackComposerWidget::show(Self, () -> @dom.DOMRect?, prefer_below~ : Bool, selection_rects~ : () -> Array[@dom.DOMRect], text? : String, batch? : Bool) -> Unit
 
 // Type aliases
 

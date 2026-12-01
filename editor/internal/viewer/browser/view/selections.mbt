@@ -20,11 +20,12 @@ fn SelectionsOverlay::SelectionsOverlay() -> SelectionsOverlay {
 /// The rounded-corner classification of a selection edge, Monaco's
 /// `CornerStyle`: `Extern` rounds outward, `Intern` is a reverse (inverse)
 /// corner cut into an adjacent line, `Flat` leaves a straight edge.
+#derive(Eq)
 priv enum CornerStyle {
   Extern
   Intern
   Flat
-} derive(Eq)
+}
 
 ///|
 /// One measured selection rectangle plus the corner styles of its four corners,
@@ -42,7 +43,7 @@ priv struct StyledRange {
 /// The styled selection rectangles for one view line, Monaco's
 /// `LineVisibleRangesWithStyle`.
 priv struct LineSelectionRanges {
-  line_number : Int
+  line_number : Int32
   ranges : Array[StyledRange]
 }
 
@@ -66,7 +67,7 @@ fn new_styled_range(left : Double, width : Double) -> StyledRange {
 /// `(left,width)` pairs, preserving the geometry handoff for direct tests.
 fn prepare_selections_render_from_visible_ranges(
   viewport : @view_layout.ViewportData,
-  visible_ranges : Array[(Int, Array[(Double, Double)])],
+  visible_ranges : Array[(Int32, Array[(Double, Double)])],
   space_width : Double,
 ) -> Array[String] {
   let lines : Array[LineSelectionRanges] = []
@@ -124,8 +125,8 @@ fn enrich_visible_ranges_with_style(
   space_width : Double,
 ) -> Unit {
   let epsilon = space_width / 4.0
-  for i in 0..<lines.length() {
-    let cur = lines[i].ranges[0]
+  for i, line in lines {
+    let cur = line.ranges[0]
     let cur_left = cur.left
     let cur_right = cur.left + cur.width
     if i > 0 {

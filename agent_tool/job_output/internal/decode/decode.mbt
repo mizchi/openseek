@@ -1,10 +1,11 @@
 ///|
 /// Arguments of the immediate job_output read. An absent/null offset means
 /// the recent tail; a supplied offset selects a window from the start.
+#derive(Debug)
 pub struct JobOutputInput {
   job_id : String
-  offset : Int?
-} derive(Debug)
+  offset : Int32?
+}
 
 ///|
 /// Decode arguments locally because the dispatcher does not enforce schemas.
@@ -22,12 +23,12 @@ pub fn decode(arguments : Json) -> JobOutputInput raise {
 ///|
 /// Decode the optional `offset` argument: a character offset from the start of
 /// the captured output, zero or more. Absent/null means the recent tail.
-fn offset(arguments : Json) -> Int? raise {
+fn offset(arguments : Json) -> Int32? raise {
   match arguments {
     { "offset": Number(value, ..), .. } => {
       let offset = value.to_int()
-      if offset < 0 {
-        fail("job_output offset must be zero or a positive number")
+      if offset < 0 || offset.to_double() != value {
+        fail("job_output offset must be a nonnegative integer")
       } else {
         Some(offset)
       }
@@ -37,6 +38,3 @@ fn offset(arguments : Json) -> Int? raise {
     _ => None
   }
 }
-
-///|
-pub extend JobOutputInput with Debug::{to_repr}

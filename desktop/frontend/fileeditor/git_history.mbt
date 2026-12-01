@@ -7,52 +7,62 @@ const GitHistoryPageSize = 50
 
 ///|
 fn history_diff_key(diff : @dock.GitHistoryDiff) -> String {
-  diff.commit + "\u{0}" + diff.path.0
+  "\{diff.commit}\u{0}\{diff.path.0}"
 }
 
 ///|
-fn short_commit(commit : String) -> String {
+/// The first eight characters of a commit id.
+pub fn short_commit(commit : String) -> String {
   if commit.length() <= 8 {
     commit
   } else {
-    commit.view(end_offset=8).to_owned()
+    commit.exact_view(end=8).to_owned()
   }
 }
 
 ///|
 fn request_git_history(
   dispatch : @cmd.Emit[Msg],
-  owner : @interop.ConversationKey,
-  generation : Int,
+  owner : @interop.ConversationIdentity,
+  generation : Int32,
   append : Bool,
   snapshot : @protocol.GitHistorySnapshot?,
-  skip : Int,
+  skip : Int32,
   workspace~ : @common.Uri?,
+  cloud? : CloudFiles,
+  locale~ : @i18n.Locale = English,
 ) -> @cmd.Cmd {
-  match workspace {
-    Some(resource) if !@resource.belongs_to(resource, owner.channel) =>
-      return dispatch(
-        GitHistoryFailed(
-          owner~,
-          generation~,
-          append~,
-          message="workspace moved to another host before Git history refresh",
-        ),
-      )
-    _ => ()
+  guard owner is @interop.Cloud(..) ||
+    (
+      workspace is Some(root) &&
+      owner
+      .host()
+      .map_or(false, host => @resource.belongs_to(root, host.channel))
+    ) else {
+    // Settle the in-flight request even when its workspace is unavailable.
+    return dispatch(
+      GitHistoryFailed(
+        owner~,
+        generation~,
+        append~,
+        message="conversation workspace is unavailable on this host",
+      ),
+    )
   }
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
-      let reply = @interop.bridge_request(
-        owner.channel,
+    @js.Promise::from_async(() => {
+      let reply = read_review_source(
+        owner,
+        cloud,
         @commands.git_history,
         {
-          session: owner.session,
-          workspace: workspace.map(value => value.path),
+          session: owner.session(),
+          workspace: workspace.map_or("", value => value.path),
           snapshot,
           skip,
           limit: GitHistoryPageSize,
         },
+        endpoint="history",
       ) catch {
         error => {
           scheduler.add(
@@ -61,7 +71,7 @@ fn request_git_history(
                 owner~,
                 generation~,
                 append~,
-                message=@interop.bridge_error_text(error),
+                message=review_error_text(error, locale),
               ),
             ),
           )
@@ -72,19 +82,24 @@ fn request_git_history(
         dispatch(GitHistoryLoaded(owner~, generation~, append~, reply~)),
       )
     })
+    |> ignore
   })
 }
 
 ///|
 fn request_git_commit_changes(
   dispatch : @cmd.Emit[Msg],
-  owner : @interop.ConversationKey,
-  generation : Int,
+  owner : @interop.ConversationIdentity,
+  generation : Int32,
   commit : String,
   workspace~ : @common.Uri?,
+  cloud? : CloudFiles,
+  locale~ : @i18n.Locale = English,
 ) -> @cmd.Cmd {
   match workspace {
-    Some(resource) if !@resource.belongs_to(resource, owner.channel) =>
+    Some(resource) if owner
+      .host()
+      .map_or(false, host => !@resource.belongs_to(resource, host.channel)) =>
       return dispatch(
         GitCommitChangesFailed(
           owner~,
@@ -96,15 +111,17 @@ fn request_git_commit_changes(
     _ => ()
   }
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
-      let reply = @interop.bridge_request(
-        owner.channel,
+    @js.Promise::from_async(() => {
+      let reply = read_review_source(
+        owner,
+        cloud,
         @commands.git_commit_changes,
         {
-          session: owner.session,
+          session: owner.session(),
           workspace: workspace.map(value => value.path),
           commit,
         },
+        endpoint="commit-changes",
       ) catch {
         error => {
           scheduler.add(
@@ -113,7 +130,7 @@ fn request_git_commit_changes(
                 owner~,
                 generation~,
                 commit~,
-                message=@interop.bridge_error_text(error),
+                message=review_error_text(error, locale),
               ),
             ),
           )
@@ -124,22 +141,27 @@ fn request_git_commit_changes(
         dispatch(GitCommitChangesLoaded(owner~, generation~, reply~)),
       )
     })
+    |> ignore
   })
 }
 
 ///|
 fn request_history_blob(
   dispatch : @cmd.Emit[Msg],
-  owner : @interop.ConversationKey,
+  owner : @interop.ConversationIdentity,
   key : String,
-  generation : Int,
+  generation : Int32,
   side : HistoryDiffSide,
   path : @pathx.Relative,
   revision : String,
   workspace~ : @common.Uri?,
+  cloud? : CloudFiles,
+  locale~ : @i18n.Locale = English,
 ) -> @cmd.Cmd {
   match workspace {
-    Some(resource) if !@resource.belongs_to(resource, owner.channel) =>
+    Some(resource) if owner
+      .host()
+      .map_or(false, host => !@resource.belongs_to(resource, host.channel)) =>
       return dispatch(
         HistoryBlobFailed(
           owner~,
@@ -152,16 +174,18 @@ fn request_history_blob(
     _ => ()
   }
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
-      let blob = @interop.bridge_request(
-        owner.channel,
+    @js.Promise::from_async(() => {
+      let blob = read_review_source(
+        owner,
+        cloud,
         @commands.git_original_file,
         {
-          session: owner.session,
+          session: owner.session(),
           workspace: workspace.map(value => value.path),
           path: path.0,
           revision: Some(revision),
         },
+        endpoint="original-file",
       ) catch {
         error => {
           scheduler.add(
@@ -171,7 +195,7 @@ fn request_history_blob(
                 key~,
                 generation~,
                 side~,
-                message=@interop.bridge_error_text(error),
+                message=review_error_text(error, locale),
               ),
             ),
           )
@@ -182,6 +206,7 @@ fn request_history_blob(
         dispatch(HistoryBlobLoaded(owner~, key~, generation~, side~, blob~)),
       )
     })
+    |> ignore
   })
 }
 
@@ -190,29 +215,39 @@ fn refresh_git_graph(
   dispatch : @cmd.Emit[Msg],
   state : State,
   ctx : Ctx,
+  background~ : Bool = false,
 ) -> (@cmd.Cmd, State) {
-  guard state.owner == Some(ctx.owner) &&
+  let owner = ctx.owner
+
+  guard state.owner is Some(state_owner) &&
+    state_owner == ctx.owner &&
     ctx.checkout_ready() &&
-    !ctx.owner.session.is_empty() else {
+    !owner.session().is_empty() else {
     return (@cmd.none, state)
   }
   let generation = state.git_graph_generation + 1
   (
     request_git_history(
       dispatch,
-      ctx.owner,
+      owner,
       generation,
       false,
       None,
       0,
       workspace=ctx.workspace(),
+      cloud?=ctx.cloud_files,
+      locale=ctx.locale,
     ),
-    {
-      ..state,
-      git_graph: GitGraphLoading,
-      git_graph_generation: generation,
-      git_graph_selected: None,
-      git_commit_files: GitCommitFilesIdle,
+    if background && state.git_graph is GitGraphReady(loading_more=false, ..) {
+      { ..state, git_graph_generation: generation, }
+    } else {
+      {
+        ..state,
+        git_graph: GitGraphLoading,
+        git_graph_generation: generation,
+        git_graph_selected: None,
+        git_commit_files: GitCommitFilesIdle,
+      }
     },
   )
 }
@@ -223,7 +258,10 @@ fn load_more_git_history(
   state : State,
   ctx : Ctx,
 ) -> (@cmd.Cmd, State) {
-  guard state.owner == Some(ctx.owner) &&
+  let owner = ctx.owner
+
+  guard state.owner is Some(state_owner) &&
+    state_owner == ctx.owner &&
     ctx.checkout_ready() &&
     state.git_graph
     is GitGraphReady(
@@ -240,12 +278,14 @@ fn load_more_git_history(
   (
     request_git_history(
       dispatch,
-      ctx.owner,
+      owner,
       generation,
       true,
       Some(snapshot),
       commits.length(),
       workspace=ctx.workspace(),
+      cloud?=ctx.cloud_files,
+      locale=ctx.locale,
     ),
     {
       ..state,
@@ -269,7 +309,9 @@ fn select_git_commit(
   ctx : Ctx,
   commit : String,
 ) -> (@cmd.Cmd, State) {
-  if state.git_graph_selected == Some(commit) {
+  let owner = ctx.owner
+
+  if state.git_graph_selected is Some(selected) && selected == commit {
     return (
       @cmd.none,
       {
@@ -287,10 +329,12 @@ fn select_git_commit(
   (
     request_git_commit_changes(
       dispatch,
-      ctx.owner,
+      owner,
       generation,
       commit,
       workspace=ctx.workspace(),
+      cloud?=ctx.cloud_files,
+      locale=ctx.locale,
     ),
     {
       ..state,
@@ -308,7 +352,10 @@ fn retry_git_commit_changes(
   ctx : Ctx,
   commit : String,
 ) -> (@cmd.Cmd, State) {
-  guard state.git_graph_selected == Some(commit) &&
+  let owner = ctx.owner
+
+  guard state.git_graph_selected is Some(selected_commit) &&
+    selected_commit == commit &&
     state.git_graph is GitGraphReady(repository=true, commits~, ..) &&
     commits.any(item => item.id == commit) else {
     return (@cmd.none, state)
@@ -317,10 +364,12 @@ fn retry_git_commit_changes(
   (
     request_git_commit_changes(
       dispatch,
-      ctx.owner,
+      owner,
       generation,
       commit,
       workspace=ctx.workspace(),
+      cloud?=ctx.cloud_files,
+      locale=ctx.locale,
     ),
     {
       ..state,
@@ -344,7 +393,7 @@ fn HistoryBlob::text(self : HistoryBlob) -> String? {
 
 ///|
 fn show_history_doc(
-  owner : @interop.ConversationKey,
+  owner : @interop.ConversationIdentity,
   doc : HistoryDiffDoc,
 ) -> @cmd.Cmd {
   guard doc.original.text() is Some(original) &&
@@ -361,13 +410,15 @@ pub fn open_history_diff(
   ctx : Ctx,
   diff : @dock.GitHistoryDiff,
 ) -> (@cmd.Cmd, State) {
+  let owner = ctx.owner
+
   guard ctx.placement_ready() && diff.kind == "file" else {
     return (@cmd.none, state)
   }
   let key = history_diff_key(diff)
   if state.history_docs.get(key) is Some(doc) {
     return (
-      @cmd.batch([show_history_doc(ctx.owner, doc), request_viewer_remeasure()]),
+      @cmd.batch([show_history_doc(owner, doc), request_viewer_remeasure()]),
       state,
     )
   }
@@ -390,26 +441,30 @@ pub fn open_history_diff(
     cmds.push(
       request_history_blob(
         dispatch,
-        ctx.owner,
+        owner,
         key,
         generation,
         HistoryOriginal,
         diff.original_path.unwrap_or(diff.path),
         parent,
         workspace=ctx.workspace(),
+        cloud?=ctx.cloud_files,
+        locale=ctx.locale,
       ),
     )
   }
   cmds.push(
     request_history_blob(
       dispatch,
-      ctx.owner,
+      owner,
       key,
       generation,
       HistoryModified,
       diff.path,
       diff.commit,
       workspace=ctx.workspace(),
+      cloud?=ctx.cloud_files,
+      locale=ctx.locale,
     ),
   )
   (@cmd.batch(cmds), { ..state, history_docs, history_generation: generation, })
@@ -422,13 +477,12 @@ pub fn activate_history_diff(
   ctx : Ctx,
   diff : @dock.GitHistoryDiff,
 ) -> (@cmd.Cmd, State) {
+  let owner = ctx.owner
+
   match state.history_docs.get(history_diff_key(diff)) {
     Some(doc) =>
       (
-        @cmd.batch([
-          show_history_doc(ctx.owner, doc),
-          request_viewer_remeasure(),
-        ]),
+        @cmd.batch([show_history_doc(owner, doc), request_viewer_remeasure()]),
         state,
       )
     None => open_history_diff(dispatch, state, ctx, diff)
@@ -443,16 +497,18 @@ pub fn close_history_diff(state : State, diff : @dock.GitHistoryDiff) -> State {
 }
 
 ///|
+#derive(Eq)
 struct GraphLane {
   id : String
-  color : Int
-} derive(Eq)
+  color : Int32
+}
 
 ///|
+#derive(Eq)
 struct GraphRow {
   input_swimlanes : Array[GraphLane]
   output_swimlanes : Array[GraphLane]
-} derive(Eq)
+}
 
 ///|
 /// VS Code cycles five graph colors for ordinary lanes, while refs with a
@@ -469,7 +525,7 @@ const GraphUpstreamColor = 6
 const GraphBaseColor = 7
 
 ///|
-fn git_history_ref_rank(kind : String) -> Int {
+fn git_history_ref_rank(kind : String) -> Int32 {
   match kind {
     "current" => 0
     "head" => 1
@@ -483,9 +539,9 @@ fn git_history_ref_rank(kind : String) -> Int {
 fn graph_ref_color(
   snapshot : @protocol.GitHistorySnapshot,
   revision : String,
-) -> Int? {
+) -> Int32? {
   let mut best_rank = 5
-  let mut result : Int? = None
+  let mut result : Int32? = None
   for ref_ in snapshot.refs {
     guard ref_.revision == revision else { continue }
     let rank = git_history_ref_rank(ref_.kind)
@@ -505,7 +561,7 @@ fn graph_ref_color(
 }
 
 ///|
-fn find_graph_lane(lanes : Array[GraphLane], id : String) -> Int? {
+fn find_graph_lane(lanes : Array[GraphLane], id : String) -> Int32? {
   lanes.search_by(lane => lane.id == id)
 }
 
@@ -739,13 +795,3 @@ test "Git graph semantic colors follow refs through the pagination boundary" {
   assert_eq(rows[2].output_swimlanes.map(lane => lane.color), [GraphBaseColor])
   assert_eq(graph_ref_color(snapshot, "remote"), Some(GraphUpstreamColor))
 }
-
-///|
-#deprecated("Use `==` or the `Eq` trait directly", skip_current_package=true)
-#doc(hidden)
-pub extend GraphLane with Eq::{equal, not_equal}
-
-///|
-#deprecated("Use `==` or the `Eq` trait directly", skip_current_package=true)
-#doc(hidden)
-pub extend GraphRow with Eq::{equal, not_equal}

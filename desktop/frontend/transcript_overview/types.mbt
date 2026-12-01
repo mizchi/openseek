@@ -9,13 +9,17 @@
 /// a fixture written without sequences). Sequences are per-session, so a key
 /// must never outlive a conversation switch — the root resets the overview
 /// state when the active conversation changes.
+#derive(Eq, Debug)
 pub(all) enum TurnKey {
-  Durable(Int)
-  Local(Int)
-} derive(Eq, Debug)
+  Durable(Int32)
+  Local(Int32)
+}
 
 ///|
-pub fn TurnKey::of(item : @transcript.TranscriptItem, index~ : Int) -> TurnKey {
+pub fn TurnKey::of(
+  item : @transcript.TranscriptItem,
+  index~ : Int32,
+) -> TurnKey {
   match item.sequence {
     Some(sequence) => Durable(sequence)
     None => Local(index)
@@ -46,9 +50,8 @@ pub fn TurnKey::from_anchor(id : String) -> TurnKey? {
 }
 
 ///|
-fn ordinal_after(id : String, prefix : String) -> Int? {
-  guard id.has_prefix(prefix) else { return None }
-  let digits = id.clamped_view(start=prefix.length())
+fn ordinal_after(id : String, prefix : String) -> Int32? {
+  guard id.strip_prefix(prefix) is Some(digits) else { return None }
   let value = @string.parse_int(digits) catch { _ => return None }
   Some(value)
 }
@@ -56,6 +59,7 @@ fn ordinal_after(id : String, prefix : String) -> Int? {
 ///|
 /// One user turn on the rail: its key, the display form of the prompt, when
 /// it was sent, and the answer it got.
+#derive(Eq, Debug)
 pub(all) struct Entry {
   key : TurnKey
   // Display form of the prompt. The caller supplies the projection — it owns
@@ -70,21 +74,21 @@ pub(all) struct Entry {
   // it went wrong; the rail is the only view of the whole conversation, so it
   // is the only place that question can be answered without scrolling.
   //
-  // The turn's own failures, not the run's health: a turn that recovered still
-  // marks, because "the agent hit an error here and worked around it" is the
-  // same place a reader wants to land.
+  // Detailed mode includes failed attempts; minimal mode marks only a failed
+  // terminal, so a recovered tool call or user stop does not signal an error.
   failed : Bool
-} derive(Eq, Debug)
+}
 
 ///|
 /// Project the visible transcript into rail entries, one per user turn.
 pub fn entries(
   items : Array[@transcript.TranscriptItem],
   display~ : (String) -> String,
+  minimal~ : Bool = false,
 ) -> Array[Entry] {
   let result : Array[Entry] = []
   for index, item in items {
-    guard item.kind is User(prompt) else { continue }
+    guard item.kind is User(content=prompt) else { continue }
     // The turn's answer is the first prose the agent said — a response that
     // only thought or only ran tools is not an answer yet. An abort/failure
     // bubble counts: it is what the turn got.
@@ -96,24 +100,26 @@ pub fn entries(
     let mut failed = false
     for cursor in (index + 1)..<items.length() {
       let item = items[cursor]
-      if item.kind is User(_) {
+      if item.kind is User(..) {
         break
       }
       match item.kind {
-        Assistant(calls~, ..) =>
-          if calls.iter().any(call => call.outcome is Done(is_error=true, ..)) {
+        Failure(_) if minimal => failed = true
+        Assistant(calls~, ..) if !minimal =>
+          if calls.any(call => call.outcome is Done(is_error=true, ..)) {
             failed = true
           }
-        Notice(is_error=true, ..) => failed = true
+        Notice(is_error=true, ..) if !minimal => failed = true
         _ => ()
       }
-      if reply is None && item.kind is (Assistant(..) | Answer(_) | Failure(_)) {
+      if reply is None &&
+        item.kind is (Assistant(..) | Answer(_) | Failure(_) | Stopped(_)) {
         reply = item.text()
       }
     }
     result.push({
       key: TurnKey::of(item, index~),
-      text: display(prompt),
+      text: display(prompt.text()),
       ts: item.ts,
       reply,
       failed,

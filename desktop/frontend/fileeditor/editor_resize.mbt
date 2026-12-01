@@ -10,9 +10,9 @@
 const ResizeHandleId = "editor-resize-handle"
 
 ///|
-/// The class toggled on the document element for the duration of a drag, so CSS
-/// can show the resize cursor and suppress text selection everywhere.
-const ResizingClass = "is-resizing"
+/// The attribute toggled on the active handle (for its highlight) and on the
+/// document element (with the drag axis, for cursor and viewer mouse isolation).
+const ResizingAttr = "data-resizing"
 
 ///|
 /// The editor never shrinks below this. A hard floor only — collapse the tree
@@ -32,10 +32,10 @@ const MinChatWidth = 240
 let resize_installed : Ref[Bool] = Ref(false)
 
 ///|
-/// Whether a drag is in progress. The document-level move/up listeners are
-/// permanent and simply gate on this, so there is nothing to add and remove per
-/// drag.
-let resizing : Ref[Bool] = Ref(false)
+/// The handle being dragged, when a drag is in progress. The document-level
+/// move/up listeners are permanent and simply gate on this, so there is nothing
+/// to add and remove per drag.
+let resizing : Ref[@dom.Element?] = Ref(None)
 
 ///|
 /// Whether a viewer re-measure is already queued for the next frame, so a burst
@@ -57,11 +57,9 @@ fn request_resize_handle_mount() -> @cmd.Cmd {
         is Some(handle) else {
         return
       }
-      @interop.add_capture_listener(
-        @js.Value::cast_from(handle),
-        "mousedown",
-        start_resize,
-      )
+      @interop.add_capture_listener(@js.Value::cast_from(handle), "mousedown", event => {
+        start_resize(handle, event)
+      })
       let document : @js.Value = @js.globalThis.get_with_string("document")
       @interop.add_capture_listener(document, "mousemove", on_resize_move)
       @interop.add_capture_listener(document, "mouseup", _ => end_drag(resizing))
@@ -73,14 +71,13 @@ fn request_resize_handle_mount() -> @cmd.Cmd {
 
 ///|
 /// Begin a drag on a left-button press over the handle.
-fn start_resize(event : @dom.Event) -> Unit {
+fn start_resize(handle : @dom.Element, event : @dom.Event) -> Unit {
   guard event.to_mouse_event() is Some(mouse) && mouse.get_button() == 0 else {
     return
   }
   // Stop the press from starting a text selection in the viewer underneath.
   event.prevent_default()
-  resizing.val = true
-  set_root_class(ResizingClass)
+  begin_drag(resizing, handle, "col")
 }
 
 ///|
@@ -90,7 +87,7 @@ fn start_resize(event : @dom.Event) -> Unit {
 /// the travel is as wide as the layout allows and is unaffected by the sidebar
 /// being open or collapsed.
 fn on_resize_move(event : @dom.Event) -> Unit {
-  guard resizing.val &&
+  guard resizing.val is Some(_) &&
     event.to_mouse_event() is Some(mouse) &&
     @dom.document().query_selector(".content").to_option() is Some(content) else {
     return
@@ -98,7 +95,7 @@ fn on_resize_move(event : @dom.Event) -> Unit {
   let rect = content.get_bounding_client_rect()
   set_editor_width(
     drag_size(
-      rect.get_right() - mouse.get_client_x().to_double(),
+      rect.get_right() - mouse.get_client_x(),
       floor=MinEditorWidth.to_double(),
       max=rect.get_width() - MinChatWidth.to_double(),
     ),
@@ -110,18 +107,38 @@ fn on_resize_move(event : @dom.Event) -> Unit {
 /// Clamp a dragged edge-to-cursor distance into the pane's allowed range.
 /// Shared by the editor's width drag and both of the tree panel's axes.
 /// On a very narrow window the floor wins, even past the ceiling.
-fn drag_size(raw : Double, floor~ : Double, max~ : Double) -> Int {
+fn drag_size(raw : Double, floor~ : Double, max~ : Double) -> Int32 {
   let ceiling = if max > floor { max } else { floor }
   raw.clamp(min=floor, max=ceiling).to_int()
 }
 
 ///|
-/// End a drag and give the viewer a final, exact re-measure. `active` is the
-/// drag flag of whichever resizer is ending — see `resizing` / `tree_resizing`.
-fn end_drag(active : Ref[Bool]) -> Unit {
-  guard active.val else { return }
-  active.val = false
-  set_root_class("")
+/// Start a drag on `handle` along `axis` (`"col"` or `"row"`), highlighting the
+/// handle itself and marking the document element for cursor and viewer mouse
+/// isolation.
+fn begin_drag(
+  active : Ref[@dom.Element?],
+  handle : @dom.Element,
+  axis : String,
+) -> Unit {
+  active.val = Some(handle)
+  handle.set_attribute(ResizingAttr, "")
+  if @dom.document().get_document_element() is Some(root) {
+    root.set_attribute(ResizingAttr, axis)
+  }
+}
+
+///|
+/// End a drag and give the viewer a final, exact re-measure. `active` holds
+/// the handle of whichever resizer is ending — see `resizing` /
+/// `tree_resizing` / `git_graph_resizing`.
+fn end_drag(active : Ref[@dom.Element?]) -> Unit {
+  guard active.val is Some(handle) else { return }
+  active.val = None
+  handle.remove_attribute(ResizingAttr)
+  if @dom.document().get_document_element() is Some(root) {
+    root.remove_attribute(ResizingAttr)
+  }
   layout_active_editor_surface()
 }
 
@@ -129,13 +146,13 @@ fn end_drag(active : Ref[Bool]) -> Unit {
 /// The dragged sizes, kept so the resizers (editor width, tree height, tree
 /// width) can rewrite the shared root `style` attribute without erasing each
 /// other's property.
-let editor_width : Ref[Int?] = Ref(None)
+let editor_width : Ref[Int32?] = Ref(None)
 
 ///|
-let tree_height : Ref[Int?] = Ref(None)
+let tree_height : Ref[Int32?] = Ref(None)
 
 ///|
-let tree_width : Ref[Int?] = Ref(None)
+let tree_width : Ref[Int32?] = Ref(None)
 
 ///|
 /// Write the dragged sizes as individual custom properties on the document
@@ -143,15 +160,15 @@ let tree_width : Ref[Int?] = Ref(None)
 /// CSSOM preserves sizes owned by other panels, including the terminal height;
 /// setting one shared `style` attribute here would erase those values.
 fn sync_root_style() -> Unit {
-  guard document_element() is Some(root) else { return }
-  let style : @js.Value = @js.Value::cast_from(root).get_with_string("style")
+  guard @dom.document().get_document_element() is Some(root) &&
+    root.to_html_element() is Some(html) else {
+    return
+  }
+  let style = html.get_style()
   // One `style` handle, one `setProperty` per set size, in the same order.
-  fn set_px(name : String, size : Int?) -> Unit {
+  fn set_px(name : String, size : Int32?) -> Unit {
     if size is Some(px) {
-      let _ : @js.Value = style.apply_with_string("setProperty", [
-        @js.Value::cast_from(name),
-        @js.Value::cast_from("\{px}px"),
-      ])
+      style.set_property(name, "\{px}px")
     }
   }
 
@@ -161,34 +178,21 @@ fn sync_root_style() -> Unit {
 }
 
 ///|
-fn set_editor_width(width : Int) -> Unit {
+fn set_editor_width(width : Int32) -> Unit {
   editor_width.val = Some(width)
   sync_root_style()
 }
 
 ///|
-fn set_tree_height(height : Int) -> Unit {
+fn set_tree_height(height : Int32) -> Unit {
   tree_height.val = Some(height)
   sync_root_style()
 }
 
 ///|
-fn set_tree_width(width : Int) -> Unit {
+fn set_tree_width(width : Int32) -> Unit {
   tree_width.val = Some(width)
   sync_root_style()
-}
-
-///|
-/// Toggle a class on the document element (empty string clears it).
-fn set_root_class(class_name : String) -> Unit {
-  if document_element() is Some(root) {
-    root.set_attribute("class", class_name)
-  }
-}
-
-///|
-fn document_element() -> @dom.Element? {
-  @dom.document().query_selector("html").to_option()
 }
 
 ///|

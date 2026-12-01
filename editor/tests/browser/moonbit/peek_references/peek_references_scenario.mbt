@@ -5,24 +5,24 @@
 
 ///|
 priv struct PeekReferencesFixtureState {
-  mut resolver_calls : Int
-  mut resolver_acquires : Int
-  mut resolver_releases : Int
+  mut resolver_calls : Int32
+  mut resolver_acquires : Int32
+  mut resolver_releases : Int32
   resolved_uris : Array[String]
   open_modes : Array[String]
   open_uris : Array[String]
-  open_lines : Array[Int]
-  open_columns : Array[Int]
+  open_lines : Array[Int32]
+  open_columns : Array[Int32]
 }
 
 ///|
 fn peek_references_location(
   uri : @base_common.Uri,
-  line : Int,
-  start_column : Int,
-  end_column : Int,
+  line : Int32,
+  start_column : Int32,
+  end_column : Int32,
 ) -> @language.Location {
-  { uri, range: Range(line, start_column, line, end_column), }
+  { is_test: None, uri, range: Range(line, start_column, line, end_column), }
 }
 
 ///|
@@ -66,15 +66,19 @@ fn peek_references_state_json(
   state : PeekReferencesFixtureState,
 ) -> String {
   Json({
-    "resolverCalls": state.resolver_calls.to_json(),
-    "resolverAcquires": state.resolver_acquires.to_json(),
-    "resolverReleases": state.resolver_releases.to_json(),
-    "resolvedUris": state.resolved_uris.to_json(),
-    "openModes": state.open_modes.to_json(),
-    "openUris": state.open_uris.to_json(),
-    "openLines": state.open_lines.to_json(),
-    "openColumns": state.open_columns.to_json(),
-    "codeHasTextFocus": code_viewer.has_text_focus().to_json(),
+    "resolverCalls": Json(state.resolver_calls),
+    "resolverAcquires": Json(state.resolver_acquires),
+    "resolverReleases": Json(state.resolver_releases),
+    "resolvedUris": Json(state.resolved_uris),
+    "openModes": Json(state.open_modes),
+    "openUris": Json(state.open_uris),
+    "openLines": Json(state.open_lines),
+    "openColumns": Json(state.open_columns),
+    "codeHasTextFocus": Json(code_viewer.has_text_focus()),
+    "position": match code_viewer.get_position() {
+      Some(position) => Json([position.line_number, position.column])
+      None => null
+    },
   }).stringify()
 }
 
@@ -106,7 +110,7 @@ pub fn run_peek_references_browser_test() -> Unit {
   let remote_uri = try! @base_common.Uri::from(
     scheme="inmemory",
     authority="references",
-    path="/workspace/lib/remote.mbt",
+    path="/workspace/remote.mbt",
   )
   let other_uri = try! @base_common.Uri::from(
     scheme="inmemory",
@@ -180,6 +184,14 @@ pub fn run_peek_references_browser_test() -> Unit {
   let services = @viewer.ViewerServices(
     location_opener=opener,
     text_model_resolver=resolver,
+    resource_path_label=uri => {
+      let root = try! @base_common.Uri::parse("inmemory://references/workspace")
+      if @base_common.ext_uri.is_equal_or_parent(uri, root) {
+        @base_common.ext_uri.relative_path(root, uri)
+      } else {
+        None
+      }
+    },
   )
   let options = @viewer.ViewerOptions(
     soft_wrap=false,
@@ -210,6 +222,30 @@ pub fn run_peek_references_browser_test() -> Unit {
       code_viewer.show_references(Position(4, 1), code_locations)
     },
     () => {
+      code_viewer.show_references(Position(4, 1), [
+        {
+          ..peek_references_location(source_uri, 1, 1, 7),
+          is_test: Some(false),
+        },
+        {
+          ..peek_references_location(source_uri, 3, 1, 7),
+          is_test: Some(true),
+        },
+        {
+          ..peek_references_location(remote_uri, 1, 8, 14),
+          is_test: Some(true),
+        },
+      ])
+    },
+    () => {
+      code_viewer.show_references(Position(4, 1), [
+        {
+          ..peek_references_location(source_uri, 3, 1, 7),
+          is_test: Some(true),
+        },
+      ])
+    },
+    () => {
       state.open_modes.clear()
       state.open_uris.clear()
       state.open_lines.clear()
@@ -222,7 +258,7 @@ pub fn run_peek_references_browser_test() -> Unit {
 ///|
 fn wait_for_peek_references_fixture(
   ctx : @support.BrowserTestContext,
-  remaining : Int,
+  remaining : Int32,
 ) -> Unit {
   if @support.query_count(
       ".peek-references-code-host > .monaco-editor.readonly-editor",
@@ -253,12 +289,16 @@ fn wait_for_peek_references_fixture(
 extern "js" fn install_peek_references_controls(
   state_json : () -> String,
   show_code : () -> Unit,
+  show_mixed_tests : () -> Unit,
+  show_only_tests : () -> Unit,
   clear_opens : () -> Unit,
 ) -> Unit =
-  #| (stateJson, showCode, clearOpens) => {
+  #| (stateJson, showCode, showMixedTests, showOnlyTests, clearOpens) => {
   #|   globalThis.__peekReferencesControls = {
   #|     state: () => JSON.parse(stateJson()),
   #|     show_code: showCode,
+  #|     show_mixed_tests: showMixedTests,
+  #|     show_only_tests: showOnlyTests,
   #|     clear_opens: clearOpens,
   #|   };
   #| }

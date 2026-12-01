@@ -8,34 +8,66 @@
 fn fetch_projects(
   dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
-  connection_generation : Int,
-  request_generation : Int,
+  connection_generation : Int32,
+  request_generation : Int32,
 ) -> @cmd.Cmd {
   let dispatch = dispatch.map((msg : DeviceMsg) => FromDevice(channel, msg))
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
-      // A host without the op just reads as "no projects attached".
+    @js.Promise::from_async(() => {
       let reply = @interop.bridge_request(
         channel,
         @commands.workspace_list,
         @protocol.EmptyPayload::NoPayload,
       ) catch {
-        _ => return
+        error => {
+          if @interop.bridge_connection_lost(channel, error) {
+            return
+          }
+          WorkspaceError(@interop.bridge_error_text(error))
+        }
       }
       // Translate the existing wire name at the protocol boundary; frontend
       // state consistently calls this registered directory list projects.
-      guard reply is Workspaces(listed) else { return }
+      let (listed, chat_root) = match reply {
+        Workspaces(listed, chat_root~) => (listed, chat_root)
+        WorkspaceError(message) => {
+          scheduler.add(
+            dispatch(
+              ProjectsLoadFailed(
+                message~,
+                connection_generation~,
+                request_generation~,
+              ),
+            ),
+          )
+          return
+        }
+      }
       let projects : Array[@common.Uri] = []
       for path in listed {
         guard @resource.of_path(channel, path) is Some(resource) else { return }
         projects.push(resource)
       }
+      let chat_root : Result[@common.Uri, String]? = match chat_root {
+        Some(Ready(path)) => {
+          guard @resource.of_path(channel, path) is Some(root) else { return }
+          Some(Ok(root))
+        }
+        Some(Failed(message)) => Some(Err(message))
+        None => None
+      }
       scheduler.add(
         dispatch(
-          ProjectsLoaded(projects, connection_generation~, request_generation~),
+          ProjectsLoaded(
+            projects,
+            connection_generation~,
+            request_generation~,
+            chat_root~,
+          ),
         ),
       )
     })
+    |> ignore
   })
 }
 
@@ -72,10 +104,10 @@ fn project_action(
     @protocol.WorkspacesReply,
   ],
   payload : @protocol.WorkspacePayload,
-  report_added? : Bool = false,
+  report_added~ : Bool = false,
 ) -> @cmd.Cmd {
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       project_action_into(
         scheduler,
         dispatch,
@@ -85,6 +117,7 @@ fn project_action(
         report_added~,
       )
     })
+    |> ignore
   })
 }
 
@@ -114,7 +147,7 @@ async fn project_action_into(
     // ordering information and must not touch the fenced list state — but
     // for an add it is the one reply causally tied to our own commit, so
     // it alone may resolve which row a pending add-and-focus is about.
-    Workspaces(listed) =>
+    Workspaces(listed, ..) =>
       if report_added {
         let committed : Array[@common.Uri] = []
         for path in listed {
@@ -251,6 +284,8 @@ test "detaching the active workspace opens the newest remaining conversation" {
           workspace: kept_workspace,
           workspace_name: "kept",
           updated_at_ms: None,
+          model_settings: None,
+          pull_requests: [],
         },
         {
           id: "desktop-test",
@@ -258,6 +293,8 @@ test "detaching the active workspace opens the newest remaining conversation" {
           workspace: gone,
           workspace_name: "gone",
           updated_at_ms: None,
+          model_settings: None,
+          pull_requests: [],
         },
       ],
     })
@@ -267,6 +304,7 @@ test "detaching the active workspace opens the newest remaining conversation" {
       [kept_workspace],
       connection_generation=0,
       request_generation=0,
+      chat_root=None,
     ),
     model,
   )
@@ -286,6 +324,7 @@ test "detaching the active workspace opens the newest remaining conversation" {
       [kept_workspace],
       connection_generation=0,
       request_generation=0,
+      chat_root=None,
     ),
     model,
   )
@@ -304,6 +343,7 @@ test "detaching the active workspace opens the newest remaining conversation" {
       [kept_workspace],
       connection_generation=0,
       request_generation=0,
+      chat_root=None,
     ),
     attached,
   )
@@ -342,6 +382,8 @@ test "detaching the active workspace preserves a fallback worktree" {
           workspace: kept_project,
           workspace_name: "kept",
           updated_at_ms: None,
+          model_settings: None,
+          pull_requests: [],
         },
         {
           id: "desktop-test",
@@ -349,10 +391,16 @@ test "detaching the active workspace preserves a fallback worktree" {
           workspace: gone,
           workspace_name: "gone",
           updated_at_ms: None,
+          model_settings: None,
+          pull_requests: [],
         },
       ],
     })
-  let (_, next) = update_dev(dispatch, ProjectsChanged([kept_project]), model)
+  let (_, next) = update_dev(
+    dispatch,
+    ProjectsChanged([kept_project], chat_root=None),
+    model,
+  )
   assert_eq(next.active_session, fallback.session_id)
   assert_eq(next.active().workspace, Worktree(project=kept_project, name="wt"))
   assert_eq(next.dev().active_project, Some(kept_project))
@@ -378,10 +426,16 @@ test "detaching the last workspace leaves the app on onboarding" {
           workspace: gone,
           workspace_name: "gone",
           updated_at_ms: None,
+          model_settings: None,
+          pull_requests: [],
         },
       ],
     })
-  let (_, detached) = update_dev(dispatch, ProjectsChanged([]), model)
+  let (_, detached) = update_dev(
+    dispatch,
+    ProjectsChanged([], chat_root=None),
+    model,
+  )
   inspect(detached.active_session, content="")
   inspect(detached.dev().sessions.length(), content="0")
   assert_true(detached.dev().active_project is None)
@@ -395,6 +449,8 @@ test "detaching the last workspace leaves the app on onboarding" {
         workspace: gone,
         workspace_name: "gone",
         updated_at_ms: None,
+        model_settings: None,
+        pull_requests: [],
       },
     ]),
     detached,
@@ -415,7 +471,11 @@ test "detaching the last workspace leaves the app on onboarding" {
   // Attaching one again is what ends onboarding: the registry snapshot asks
   // for a fresh session, and that rotation lands in the new project.
   let project = @interop.ChannelId::Local.test_resource("/attached")
-  let (_, attached) = update_dev(dispatch, ProjectsChanged([project]), rotated)
+  let (_, attached) = update_dev(
+    dispatch,
+    ProjectsChanged([project], chat_root=None),
+    rotated,
+  )
   assert_true(attached.active_conversation() is None)
   let (_, opened) = update(
     dispatch,
@@ -437,7 +497,12 @@ test "an older workspace reply cannot replace a newer same-connection reply" {
   })
   let (_, newest) = update_dev(
     dispatch,
-    ProjectsLoaded([current], connection_generation=0, request_generation=2),
+    ProjectsLoaded(
+      [current],
+      connection_generation=0,
+      request_generation=2,
+      chat_root=None,
+    ),
     model,
   )
   inspect(newest.dev().projects.length(), content="1")
@@ -445,7 +510,12 @@ test "an older workspace reply cannot replace a newer same-connection reply" {
   inspect(newest.dev().sessions_request_generation, content="1")
   let (_, stale) = update_dev(
     dispatch,
-    ProjectsLoaded([old], connection_generation=0, request_generation=1),
+    ProjectsLoaded(
+      [old],
+      connection_generation=0,
+      request_generation=1,
+      chat_root=None,
+    ),
     newest,
   )
   inspect(stale.dev().projects.length(), content="1")
@@ -463,14 +533,23 @@ test "a workspace commit broadcast supersedes list replies and refreshes session
     projects: [current],
     projects_request_generation: 2,
   })
-  let (_, changed) = update_dev(dispatch, ProjectsChanged([new_]), model)
+  let (_, changed) = update_dev(
+    dispatch,
+    ProjectsChanged([new_], chat_root=None),
+    model,
+  )
   inspect(changed.dev().projects_request_generation, content="3")
   inspect(changed.dev().projects.length(), content="1")
   assert_eq(changed.dev().projects[0], new_)
   inspect(changed.dev().sessions_request_generation, content="1")
   let (_, stale) = update_dev(
     dispatch,
-    ProjectsLoaded([current], connection_generation=0, request_generation=2),
+    ProjectsLoaded(
+      [current],
+      connection_generation=0,
+      request_generation=2,
+      chat_root=None,
+    ),
     changed,
   )
   assert_eq(stale.dev().projects[0], new_)
@@ -480,9 +559,12 @@ test "a workspace commit broadcast supersedes list replies and refreshes session
 test "workspace commit decoder carries the canonical registry list" {
   guard notification_msg(
       @interop.ChannelId::Local,
-      @protocol.Notification::WorkspaceChanged({ workspaces: ["/one", "/two"], }),
+      @protocol.Notification::WorkspaceChanged({
+        workspaces: ["/one", "/two"],
+        chat_root: None,
+      }),
     )
-    is Some(FromDevice(_, ProjectsChanged(paths))) else {
+    is Some(FromDevice(_, ProjectsChanged(paths, chat_root=None))) else {
     fail("expected a workspace change")
   }
   inspect(paths.length(), content="2")
@@ -502,6 +584,8 @@ test "opening a stored session joins its project and loaded worktree" {
         workspace,
         workspace_name: "proj",
         updated_at_ms: None,
+        model_settings: None,
+        pull_requests: [],
       },
     ],
   })
@@ -518,6 +602,7 @@ test "opening a stored session joins its project and loaded worktree" {
   let (_, loaded) = update_dev(
     dispatch,
     SessionLoaded(
+      prediction=None,
       session="desktop-w",
       items=[],
       watermark=0,
@@ -534,7 +619,7 @@ test "opening a stored session joins its project and loaded worktree" {
       [
         {
           name: "feature",
-          session: Some("desktop-w"),
+          sessions: ["desktop-w"],
           codex_thread: None,
           path: None,
           present: true,
@@ -609,7 +694,7 @@ test "a picker message with no picker open is dropped" {
 
 ///|
 /// Test-only: the request fence currently expected by an open picker.
-fn picker_generation(model : Model) -> Int raise {
+fn picker_generation(model : Model) -> Int32 raise {
   guard model.project_picker is Some(picker) else {
     fail("expected an open project picker")
   }
@@ -658,7 +743,7 @@ test "a failed navigation keeps the listing and pops a toast" {
   assert_true(picker == before)
   inspect(failed.notifications.length(), content="1")
   inspect(
-    failed.notifications[0].message,
+    failed.notifications[0].message.text(English),
     content="Cannot open folder: no such directory: /gone",
   )
   // A failure answering a superseded navigation stays silent: its toast
@@ -715,6 +800,53 @@ test "confirming registers the browsed directory and closes the picker" {
 }
 
 ///|
+test "a project list failure preserves inventory and pending additions" {
+  let dispatch = test_dispatch()
+  let picked = @interop.ChannelId::Local.test_resource("/new-project")
+  let model = confirmed_add(dispatch, picked).with_dev(dev => {
+    ..dev,
+    connection_generation: 2,
+    projects_request_generation: 3,
+  })
+  assert_true(model.pending_project_adoption is Some(_))
+  let message = ProjectsLoadFailed(
+    message="workspace list is malformed",
+    connection_generation=2,
+    request_generation=3,
+  )
+  let (_, next) = update_dev(dispatch, message, model)
+  let (_, repeated) = update_dev(dispatch, message, model)
+  assert_true(next == repeated)
+  assert_eq(next.notifications.length(), 1)
+  assert_eq(
+    next.notifications[0].message.text(English),
+    "Workspace error: workspace list is malformed",
+  )
+  assert_true(
+    next.dev() ==
+    {
+      ..model.dev(),
+      project_catalog: Some(Err("workspace list is malformed")),
+    },
+  )
+  assert_true(next.conversations == model.conversations)
+  assert_true(next.pending_project_adoption == model.pending_project_adoption)
+  // A superseded request or connection must not display an obsolete error.
+  for (connection_generation, request_generation) in [(1, 3), (2, 2)] {
+    let (_, stale) = update_dev(
+      dispatch,
+      ProjectsLoadFailed(
+        message="obsolete failure",
+        connection_generation~,
+        request_generation~,
+      ),
+      model,
+    )
+    assert_true(stale == model)
+  }
+}
+
+///|
 test "a workspace failure pops a toast" {
   let dispatch = test_dispatch()
   let (_, next) = update_dev(
@@ -724,7 +856,7 @@ test "a workspace failure pops a toast" {
   )
   inspect(next.notifications.length(), content="1")
   inspect(
-    next.notifications[0].message,
+    next.notifications[0].message.text(English),
     content="Workspace error: not a directory",
   )
 }
@@ -799,8 +931,179 @@ test "a confirmed add keeps the raw host path for reply correlation" {
     ProjectAddCommitted(added="/C:/project", paths=[picked]),
     confirmed,
   )
-  let (_, focused) = update_dev(dispatch, ProjectsChanged([picked]), resolved)
+  let (_, focused) = update_dev(
+    dispatch,
+    ProjectsChanged([picked], chat_root=None),
+    resolved,
+  )
   assert_eq(focused.dev().active_project, Some(picked))
+}
+
+///|
+test "a Codex project add preserves its draft in either reply order" {
+  let dispatch = test_dispatch()
+  let channel = @interop.ChannelId::Local
+  let picked = channel.test_resource("/home/u/proj")
+  for detach_previous in [false, true] {
+    for broadcast_first in [false, true] {
+      let (_, started) = update(
+        dispatch,
+        Codex(channel~, @codex.Msg::start_draft("codex-add-project", "")),
+        { ..test_model(), screen: Codex, default_agent: CodexAgent, },
+      )
+      for
+        initial_dialog in [
+          None,
+          Some(Settings(General)),
+          Some(Skills),
+          Some(Schedules),
+        ] {
+        let (_, confirmed) = adopt_picked_directory(
+          dispatch,
+          channel,
+          picked.path,
+          { ..started, management_dialog: initial_dialog, },
+        )
+        let (_, repeated) = adopt_picked_directory(
+          dispatch,
+          channel,
+          picked.path,
+          { ..started, management_dialog: initial_dialog, },
+        )
+        assert_true(confirmed.codex_project_adoption_pending())
+        assert_true(repeated.codex_project_adoption_pending())
+        assert_true(confirmed.codex == repeated.codex)
+        assert_true(confirmed.management_dialog == initial_dialog)
+        if initial_dialog is None {
+          assert_true(confirmed.codex_model_chip().disabled)
+          let switch_agent = ModelPicked("openseek:deepseek-v4-pro", draft={
+            task: "Keep this draft",
+            mentions: [],
+            images: [],
+          })
+          let (_, unchanged) = update(dispatch, switch_agent, confirmed)
+          let (_, repeated) = update(dispatch, switch_agent, confirmed)
+          assert_true(unchanged.screen is Codex && repeated.screen is Codex)
+          assert_true(unchanged.codex == confirmed.codex)
+          assert_true(repeated.codex == confirmed.codex)
+          assert_true(unchanged.codex_project_adoption_pending())
+        }
+        for
+          management_dialog in [
+            None,
+            Some(Settings(General)),
+            Some(Skills),
+            Some(Schedules),
+          ] {
+          let confirmed = { ..confirmed, management_dialog, }
+          for
+            action in [
+              @codex.Msg::login(),
+              @codex.Msg::logout(),
+              @codex.Msg::cancel_login(),
+            ] {
+            let (_, blocked) = update(
+              dispatch,
+              Codex(channel~, action),
+              confirmed,
+            )
+            let (_, repeated) = update(
+              dispatch,
+              Codex(channel~, action),
+              confirmed,
+            )
+            assert_true(blocked.codex == confirmed.codex)
+            assert_true(repeated.codex == confirmed.codex)
+          }
+          let paths = if detach_previous {
+            [picked]
+          } else {
+            [channel.test_project(), picked]
+          }
+          let reply = ProjectAddCommitted(added=picked.path, paths~)
+          let broadcast = ProjectsChanged(paths, chat_root=None)
+          let (_, first) = update_dev(
+            dispatch,
+            if broadcast_first {
+              broadcast
+            } else {
+              reply
+            },
+            confirmed,
+          )
+          let (_, focused) = update_dev(
+            dispatch,
+            if broadcast_first {
+              reply
+            } else {
+              broadcast
+            },
+            first,
+          )
+          if detach_previous {
+            assert_true(focused.conversation_selection() is None)
+          }
+          assert_true(focused.management_dialog == management_dialog)
+          assert_eq(focused.codex.active_id(), Some("codex-add-project"))
+          assert_eq(focused.codex.new_thread_cwd(), picked.path)
+          assert_eq(focused.dev().active_project, Some(picked))
+          assert_true(focused.pending_project_adoption is None)
+        }
+      }
+    }
+  }
+}
+
+///|
+test "OpenSeek selection supersedes retained Codex project ownership" {
+  let dispatch = test_dispatch()
+  let channel = @interop.ChannelId::Local
+  let picked = channel.test_resource("/other")
+  let (_, started) = update(
+    dispatch,
+    Codex(channel~, @codex.Msg::start_draft("hidden-codex", "/workspace")),
+    { ..test_model(), screen: Codex, },
+  )
+  assert_false(started.can_pick_project(channel))
+  for
+    management_dialog in [
+      None,
+      Some(Settings(General)),
+      Some(Skills),
+      Some(Schedules),
+    ] {
+    let selected = { ..started, screen: Chat, management_dialog, }
+    assert_true(selected.can_pick_project(channel))
+    let (_, focused) = focus_added_project(
+      dispatch,
+      channel,
+      picked,
+      Some("hidden-codex"),
+      selected,
+    )
+    let (_, repeated) = focus_added_project(
+      dispatch,
+      channel,
+      picked,
+      Some("hidden-codex"),
+      selected,
+    )
+    assert_true(focused.screen == selected.screen)
+    assert_eq(focused.dev().active_project, selected.dev().active_project)
+    assert_true(focused.codex == selected.codex)
+    assert_true(repeated.codex == focused.codex)
+    assert_eq(repeated.dev().active_project, focused.dev().active_project)
+    let (_, confirmed) = adopt_picked_directory(
+      dispatch,
+      channel,
+      picked.path,
+      selected,
+    )
+    assert_true(
+      confirmed.pending_project_adoption is Some({ codex_draft: None, .. }),
+    )
+    assert_false(confirmed.codex_project_adoption_pending())
+  }
 }
 
 ///|
@@ -818,14 +1121,18 @@ test "a confirmed add focuses the new project when its commit lands" {
   assert_true(resolved.dev().active_project is None)
   // The commit broadcast brings the row: focus lands, the way the row's
   // own ＋ activates it.
-  let (_, focused) = update_dev(dispatch, ProjectsChanged([picked]), resolved)
+  let (_, focused) = update_dev(
+    dispatch,
+    ProjectsChanged([picked], chat_root=None),
+    resolved,
+  )
   assert_eq(focused.dev().active_project, Some(picked))
   // The adoption is consumed: a later broadcast adding someone else's
   // project must not move the focus again.
   let other = @interop.ChannelId::Local.test_resource("/elsewhere")
   let (_, later) = update_dev(
     dispatch,
-    ProjectsChanged([picked, other]),
+    ProjectsChanged([picked, other], chat_root=None),
     focused,
   )
   assert_eq(later.dev().active_project, Some(picked))
@@ -838,7 +1145,11 @@ test "a commit broadcast that beats the add reply still focuses" {
   let confirmed = confirmed_add(dispatch, picked)
   // The broadcast arrives first: the row exists, but nothing has said it
   // is ours, so the pending stays and focus waits.
-  let (_, arrived) = update_dev(dispatch, ProjectsChanged([picked]), confirmed)
+  let (_, arrived) = update_dev(
+    dispatch,
+    ProjectsChanged([picked], chat_root=None),
+    confirmed,
+  )
   assert_true(arrived.dev().active_project is None)
   let (_, focused) = update_dev(
     dispatch,
@@ -863,7 +1174,7 @@ test "a confirmed add adopts the registry's canonical spelling" {
   )
   let (_, focused) = update_dev(
     dispatch,
-    ProjectsChanged([canonical]),
+    ProjectsChanged([canonical], chat_root=None),
     resolved,
   )
   assert_eq(focused.dev().active_project, Some(canonical))
@@ -877,7 +1188,11 @@ test "another client's commit cannot steal a pending focus" {
   let confirmed = confirmed_add(dispatch, picked)
   // Someone else's commit broadcasts before our reply: it must neither
   // focus nor consume the pending.
-  let (_, theirs) = update_dev(dispatch, ProjectsChanged([other]), confirmed)
+  let (_, theirs) = update_dev(
+    dispatch,
+    ProjectsChanged([other], chat_root=None),
+    confirmed,
+  )
   assert_true(theirs.dev().active_project is None)
   // Our reply then lists both rows; the picked one is provably ours, and
   // its broadcast finishes the focus.
@@ -889,7 +1204,7 @@ test "another client's commit cannot steal a pending focus" {
   assert_true(resolved.dev().active_project is None)
   let (_, focused) = update_dev(
     dispatch,
-    ProjectsChanged([other, picked]),
+    ProjectsChanged([other, picked], chat_root=None),
     resolved,
   )
   assert_eq(focused.dev().active_project, Some(picked))
@@ -909,7 +1224,11 @@ test "an unattributable add reply stands the focus down" {
     ProjectAddCommitted(added=picked.path, paths=[one, two]),
     confirmed,
   )
-  let (_, after) = update_dev(dispatch, ProjectsChanged([one, two]), stood_down)
+  let (_, after) = update_dev(
+    dispatch,
+    ProjectsChanged([one, two], chat_root=None),
+    stood_down,
+  )
   assert_true(after.dev().active_project is None)
 }
 
@@ -927,11 +1246,20 @@ test "a stale list read cannot eat a resolved focus" {
   // the still-current generation: the pending must survive it.
   let (_, raced) = update_dev(
     dispatch,
-    ProjectsLoaded([], connection_generation=0, request_generation=0),
+    ProjectsLoaded(
+      [],
+      connection_generation=0,
+      request_generation=0,
+      chat_root=None,
+    ),
     resolved,
   )
   assert_true(raced.dev().active_project is None)
-  let (_, focused) = update_dev(dispatch, ProjectsChanged([picked]), raced)
+  let (_, focused) = update_dev(
+    dispatch,
+    ProjectsChanged([picked], chat_root=None),
+    raced,
+  )
   assert_eq(focused.dev().active_project, Some(picked))
 }
 
@@ -972,7 +1300,11 @@ test "a superseded confirm's reply cannot resolve the newer pending" {
     ProjectAddCommitted(added=first.path, paths=[first]),
     confirmed_second,
   )
-  let (_, first_row) = update_dev(dispatch, ProjectsChanged([first]), ignored)
+  let (_, first_row) = update_dev(
+    dispatch,
+    ProjectsChanged([first], chat_root=None),
+    ignored,
+  )
   assert_true(first_row.dev().active_project is None)
   // The second's own reply resolves it, and its broadcast focuses it.
   let (_, resolved) = update_dev(
@@ -982,7 +1314,7 @@ test "a superseded confirm's reply cannot resolve the newer pending" {
   )
   let (_, focused) = update_dev(
     dispatch,
-    ProjectsChanged([first, second]),
+    ProjectsChanged([first, second], chat_root=None),
     resolved,
   )
   assert_eq(focused.dev().active_project, Some(second))
@@ -996,7 +1328,11 @@ test "a failed add leaves later project commits unfocused" {
   let (_, failed) = update_dev(dispatch, ProjectFailed("refused"), confirmed)
   // The refusal settled the pending focus; even the picked directory
   // arriving later (added by another client) must not steal the selection.
-  let (_, after) = update_dev(dispatch, ProjectsChanged([picked]), failed)
+  let (_, after) = update_dev(
+    dispatch,
+    ProjectsChanged([picked], chat_root=None),
+    failed,
+  )
   assert_true(after.dev().active_project is None)
 }
 
@@ -1041,7 +1377,11 @@ test "a resolved add wins over the detach fallback in one snapshot" {
   // One snapshot detaches the active conversation's project and carries
   // the added row: the explicit add wins over fallback selection, and the
   // dead conversation leaves with its store.
-  let (_, focused) = update_dev(dispatch, ProjectsChanged([picked]), resolved)
+  let (_, focused) = update_dev(
+    dispatch,
+    ProjectsChanged([picked], chat_root=None),
+    resolved,
+  )
   assert_eq(focused.dev().active_project, Some(picked))
   inspect(focused.active_session, content="")
   assert_true(focused.conversations.is_empty())
@@ -1082,4 +1422,76 @@ test "confirm waits for an in-flight navigation" {
   )
   assert_true(held.project_picker is Some(_))
   assert_true(held.pending_project_adoption is None)
+}
+
+///|
+/// Classification comes from the host's managed root, never a display name.
+fn DeviceState::is_chat_workspace(
+  self : DeviceState,
+  path : @common.Uri,
+) -> Bool {
+  is_chat_workspace(self.channel, self.chat_root, path)
+}
+
+///|
+fn is_chat_workspace(
+  channel : @interop.ChannelId,
+  chat_root : Result[@common.Uri, String]?,
+  path : @common.Uri,
+) -> Bool {
+  guard chat_root is Some(Ok(root)) &&
+    @resource.belongs_to(root, channel) &&
+    @resource.belongs_to(path, channel) else {
+    return false
+  }
+  path.path.has_prefix(root.path + "/")
+}
+
+///|
+fn Model::can_pick_project(self : Model, channel : @interop.ChannelId) -> Bool {
+  channel != self.focused ||
+  !self.codex_work_selected() ||
+  self.codex.can_add_project()
+}
+
+///|
+fn adopt_picked_directory(
+  dispatch : @cmd.Emit[Msg],
+  channel : @interop.ChannelId,
+  path : String,
+  model : Model,
+) -> (@cmd.Cmd, Model) {
+  guard model.can_pick_project(channel) else {
+    return model.notify_error(
+      dispatch, "Finish or leave the current Codex draft before adding a project.",
+    )
+  }
+  guard @resource.of_path(channel, path) is Some(picked) else {
+    return model.notify_error(
+      dispatch, "The selected folder returned an invalid path.",
+    )
+  }
+  guard model.device_state(channel) is Some(dev) else {
+    return (@cmd.none, model)
+  }
+  (
+    add_project(dispatch, channel, path),
+    {
+      ..model,
+      pending_project_adoption: Some({
+        channel,
+        requested: path,
+        picked,
+        known: dev.projects.copy(),
+        resolved: None,
+        codex_draft: if channel == model.focused &&
+          model.codex_work_selected() &&
+          model.codex.composing_draft() {
+          model.codex.active_id()
+        } else {
+          None
+        },
+      }),
+    },
+  )
 }

@@ -3,6 +3,7 @@ let suite_manifest_file_name : String = "suite_manifest.json"
 
 ///|
 /// One benchmark problem in a prompt-task suite.
+#derive(ToJson)
 priv struct ProblemSpec {
   id : String
   prompt_label : String
@@ -14,7 +15,7 @@ priv struct ProblemSpec {
 /// Build one benchmark problem. Empty `prompt_label` falls back to `id`.
 fn ProblemSpec::ProblemSpec(
   id~ : String,
-  prompt_label? : String = "",
+  prompt_label~ : String = "",
   task_file~ : String,
   validation_probes~ : Array[ValidationProbeSpec],
 ) -> ProblemSpec {
@@ -37,10 +38,10 @@ struct SuiteConfig {
   api_key : String
   name : String
   models : Array[@deepseek.Model]
-  runs_per_combo : Int
-  concurrency : Int
-  min_successes : Int
-  max_steps : Int
+  runs_per_combo : Int32
+  concurrency : Int32
+  min_successes : Int32
+  max_steps : Int32
   out_dir : String
   repo_root : String
   engine : String
@@ -55,13 +56,13 @@ fn SuiteConfig::SuiteConfig(
   api_key~ : String,
   name~ : String,
   models~ : Array[@deepseek.Model],
-  runs_per_combo~ : Int,
-  concurrency~ : Int,
-  min_successes~ : Int,
-  max_steps~ : Int,
+  runs_per_combo~ : Int32,
+  concurrency~ : Int32,
+  min_successes~ : Int32,
+  max_steps~ : Int32,
   out_dir~ : String,
   repo_root~ : String,
-  engine? : String = "",
+  engine~ : String = "",
   system_prompt_file~ : String,
   system_prompt_addendum_file~ : String,
   problems~ : Array[ProblemSpec],
@@ -85,6 +86,7 @@ fn SuiteConfig::SuiteConfig(
 
 ///|
 /// One completed model/problem combo inside a suite manifest.
+#derive(ToJson)
 priv struct ComboRun {
   model : String
   problem_id : String
@@ -110,27 +112,31 @@ fn ComboRun::ComboRun(
 ///|
 /// Durable manifest for a completed suite run. It points at normal per-combo
 /// run manifests so analysis can be replayed without rerunning agents.
+#derive(ToJson)
 pub struct SuiteManifest {
   priv name : String
   out_dir : String
-  priv runs_per_combo : Int
-  priv concurrency : Int
-  priv min_successes : Int
-  priv max_steps : Int
+  priv runs_per_combo : Int32
+  priv concurrency : Int32
+  priv min_successes : Int32
+  priv max_steps : Int32
   priv models : Array[String]
   priv problems : Array[ProblemSpec]
   priv combos : Array[ComboRun]
 }
 
 ///|
+pub extend SuiteManifest with ToJson::{to_json}
+
+///|
 /// Build a durable suite manifest.
 fn SuiteManifest::SuiteManifest(
   name~ : String,
   out_dir~ : String,
-  runs_per_combo~ : Int,
-  concurrency~ : Int,
-  min_successes~ : Int,
-  max_steps~ : Int,
+  runs_per_combo~ : Int32,
+  concurrency~ : Int32,
+  min_successes~ : Int32,
+  max_steps~ : Int32,
   models~ : Array[String],
   problems~ : Array[ProblemSpec],
   combos~ : Array[ComboRun],
@@ -152,7 +158,7 @@ fn SuiteManifest::SuiteManifest(
 priv struct SuiteJob {
   model : @deepseek.Model
   problem : ProblemSpec
-  repeat_index : Int
+  repeat_index : Int32
   out_dir : String
 }
 
@@ -169,8 +175,8 @@ priv struct SuiteTrialArtifact {
 struct SuiteReport {
   name : String
   out_dir : String
-  runs_per_combo : Int
-  concurrency : Int
+  runs_per_combo : Int32
+  concurrency : Int32
   reports : Array[EvalReport]
 }
 
@@ -179,8 +185,8 @@ struct SuiteReport {
 fn SuiteReport::SuiteReport(
   name~ : String,
   out_dir~ : String,
-  runs_per_combo~ : Int,
-  concurrency~ : Int,
+  runs_per_combo~ : Int32,
+  concurrency~ : Int32,
   reports~ : Array[EvalReport],
 ) -> SuiteReport {
   { name, out_dir, runs_per_combo, concurrency, reports, }
@@ -209,7 +215,7 @@ pub async fn suite_config_from_file(
   system_prompt_file~ : String,
   system_prompt_addendum_file~ : String,
 ) -> SuiteConfig {
-  let text = @fs.read_file(path).text()
+  let text = @fs.read_text(path)
   let base_dir = dirname(path)
   suite_config_from_json(
     @json.parse(text),
@@ -267,17 +273,27 @@ fn suite_config_from_json(
 }
 
 ///|
+/// Parse the suite's model list. Two entries that name one model — the
+/// canonical `deepseek-flash` and its retired `deepseek-v4-flash` alias — would
+/// run as two combos sharing a single output directory, so a duplicate is
+/// rejected instead of silently collapsed onto one another.
 fn parse_models(fields : Map[String, Json]) -> Array[@deepseek.Model] raise {
   match fields.get("models") {
-    Some(Array(items)) =>
-      [
-        for item in items => {
-          match item {
-            String(value) => @deepseek.Model::parse(value)
-            _ => fail("suite model entries must be strings")
-          }
+    Some(Array(items)) => {
+      let models : Array[@deepseek.Model] = []
+      let context_window = @options.context_window()
+      for item in items {
+        let model = match item {
+          String(value) => @deepseek.Model::parse(value, context_window?)
+          _ => fail("suite model entries must be strings")
         }
-      ]
+        if models.contains(model) {
+          fail("suite models lists \{model} twice")
+        }
+        models.push(model)
+      }
+      models
+    }
     Some(_) => fail("suite models must be an array")
     None => fail("suite models is missing")
   }
@@ -288,29 +304,21 @@ fn parse_problems(
   fields : Map[String, Json],
   base_dir : String,
 ) -> Array[ProblemSpec] raise {
-  match fields.get("problems") {
-    Some(Array(items)) =>
-      [
-        for item in items => ProblemSpec::from_json(item, base_dir)
-      ]
-    Some(_) => fail("suite problems must be an array")
-    None => fail("suite problems is missing")
-  }
+  array_field(fields, "problems", label="suite problems", item => {
+    ProblemSpec::from_json(item, base_dir)
+  })
 }
 
 ///|
 fn ProblemSpec::from_json(json : Json, base_dir : String) -> ProblemSpec raise {
   let fields = object_fields(json, "suite problem")
   let id = string_field(fields, "id")
-  let probes : Array[ValidationProbeSpec] = match
-    fields.get("validation_probes") {
-    Some(Array(items)) =>
-      [
-        for item in items => ValidationProbeSpec::from_json(item)
-      ]
-    Some(_) => fail("suite problem validation_probes must be an array")
-    None => fail("suite problem validation_probes is missing")
-  }
+  let probes = array_field(
+    fields,
+    "validation_probes",
+    label="suite problem validation_probes",
+    ValidationProbeSpec::from_json,
+  )
   guard probes.length() > 0 else {
     fail("suite problem validation_probes must not be empty")
   }
@@ -348,7 +356,7 @@ pub async fn run_suite(config : SuiteConfig) -> SuiteManifest {
 ///|
 async fn prepare_suite_output_dir(out_dir : String) -> Unit {
   if @fs.exists(out_dir) {
-    @fs.rmdir(out_dir, recursive=true)
+    @fs.remove(out_dir, recursive=true)
   }
   @fs.mkdir("\{out_dir}/combos", recursive=true)
 }
@@ -383,7 +391,7 @@ async fn run_suite_job(
   suite : SuiteConfig,
   job : SuiteJob,
 ) -> SuiteTrialArtifact {
-  let task_template = @fs.read_file(job.problem.task_file).text()
+  let task_template = @fs.read_text(job.problem.task_file)
   let config = Config(
     api_key=suite.api_key,
     model=job.model,
@@ -522,32 +530,17 @@ fn relocate_suite_combo(
 
 ///|
 async fn write_suite_manifest(manifest : SuiteManifest) -> Unit {
-  @fs.write_file(
+  @fs.write_text(
     suite_manifest_path(manifest.out_dir),
-    manifest.to_json().stringify(),
+    ToJson::to_json(manifest).stringify(),
     create_mode=CreateOrTruncate,
   )
 }
 
 ///|
 async fn read_suite_manifest(out_dir : String) -> SuiteManifest {
-  let text = @fs.read_file(suite_manifest_path(out_dir)).text()
+  let text = @fs.read_text(suite_manifest_path(out_dir))
   SuiteManifest::from_json(@json.parse(text))
-}
-
-///|
-fn SuiteManifest::to_json(self : SuiteManifest) -> Json {
-  {
-    "name": self.name,
-    "out_dir": self.out_dir,
-    "runs_per_combo": self.runs_per_combo,
-    "concurrency": self.concurrency,
-    "min_successes": self.min_successes,
-    "max_steps": self.max_steps,
-    "models": self.models,
-    "problems": ([ for problem in self.problems => problem.to_json() ] : Json),
-    "combos": ([ for combo in self.combos => combo.to_json() ] : Json),
-  }
 }
 
 ///|
@@ -561,77 +554,36 @@ fn SuiteManifest::from_json(json : Json) -> SuiteManifest raise {
     min_successes=int_field(fields, "min_successes"),
     max_steps=int_field(fields, "max_steps"),
     models=string_array_field(fields, "models"),
-    problems=suite_manifest_problems(fields),
-    combos=suite_manifest_combos(fields),
+    problems=array_field(
+      fields,
+      "problems",
+      label="suite manifest problems",
+      ProblemSpec::from_manifest_json,
+    ),
+    combos=array_field(
+      fields,
+      "combos",
+      label="suite manifest combos",
+      ComboRun::from_json,
+    ),
   )
-}
-
-///|
-fn suite_manifest_problems(
-  fields : Map[String, Json],
-) -> Array[ProblemSpec] raise {
-  match fields.get("problems") {
-    Some(Array(items)) =>
-      [
-        for item in items => ProblemSpec::from_manifest_json(item)
-      ]
-    Some(_) => fail("suite manifest problems must be an array")
-    None => fail("suite manifest problems is missing")
-  }
-}
-
-///|
-fn suite_manifest_combos(fields : Map[String, Json]) -> Array[ComboRun] raise {
-  match fields.get("combos") {
-    Some(Array(items)) => [ for item in items => ComboRun::from_json(item) ]
-    Some(_) => fail("suite manifest combos must be an array")
-    None => fail("suite manifest combos is missing")
-  }
-}
-
-///|
-fn ProblemSpec::to_json(self : ProblemSpec) -> Json {
-  {
-    "id": self.id,
-    "prompt_label": self.prompt_label,
-    "task_file": self.task_file,
-    "validation_probes": (
-      [
-        for probe in self.validation_probes => probe.to_json()
-      ] : Json),
-  }
 }
 
 ///|
 fn ProblemSpec::from_manifest_json(json : Json) -> ProblemSpec raise {
   let fields = object_fields(json, "suite manifest problem")
-  let probes : Array[ValidationProbeSpec] = match
-    fields.get("validation_probes") {
-    Some(Array(items)) =>
-      [
-        for item in items => ValidationProbeSpec::from_json(item)
-      ]
-    Some(_) => fail("suite manifest problem validation_probes must be an array")
-    None => fail("suite manifest problem validation_probes is missing")
-  }
+  let probes = array_field(
+    fields,
+    "validation_probes",
+    label="suite manifest problem validation_probes",
+    ValidationProbeSpec::from_json,
+  )
   ProblemSpec(
     id=string_field(fields, "id"),
     prompt_label=string_field(fields, "prompt_label"),
     task_file=string_field(fields, "task_file"),
     validation_probes=probes,
   )
-}
-
-///|
-fn ComboRun::to_json(self : ComboRun) -> Json {
-  {
-    "model": self.model,
-    "problem_id": self.problem_id,
-    "prompt_label": self.prompt_label,
-    "task_file": self.task_file,
-    "out_dir": self.out_dir,
-    "manifest_path": self.manifest_path,
-  }
 }
 
 ///|
@@ -652,19 +604,12 @@ fn string_array_field(
   fields : Map[String, Json],
   key : String,
 ) -> Array[String] raise {
-  match fields.get(key) {
-    Some(Array(items)) =>
-      [
-        for item in items => {
-          match item {
-            String(value) => value
-            _ => fail("\{key} entries must be strings")
-          }
-        }
-      ]
-    Some(_) => fail("\{key} must be an array")
-    None => fail("\{key} is missing")
-  }
+  array_field(fields, key, label=key, item => {
+    match item {
+      String(value) => value
+      _ => fail("\{key} entries must be strings")
+    }
+  })
 }
 
 ///|
@@ -727,8 +672,8 @@ fn SuiteReport::as_report(self : SuiteReport) -> @report.Report {
       Metric(name="output", value=self.out_dir),
     ],
     metric_columns=[
-      "Model", "Problem", "Successes", "Avg Steps", "Avg Tool Errors", "Avg Shell Failures",
-      "Finished", "Validation",
+      "Model", "Problem", "Successes", "Avg Steps", "Avg Tool Errors", "Finished",
+      "Validation",
     ],
     rows=[
       for index, report in self.reports => {
@@ -742,8 +687,9 @@ fn SuiteReport::as_report(self : SuiteReport) -> @report.Report {
 fn suite_report_row(
   report : EvalReport,
   suite_out_dir~ : String,
-  index~ : Int,
+  index~ : Int32,
 ) -> @report.ReportRow {
+  let output = relative_artifact_path(suite_out_dir, report.out_dir)
   ReportRow(
     index=index + 1,
     name=report.prompt_label,
@@ -756,26 +702,14 @@ fn suite_report_row(
       Metric(name="Successes", value="\{report.successes}/\{report.runs}"),
       Metric(name="Avg Steps", value=average_steps(report)),
       Metric(name="Avg Tool Errors", value=average_tool_errors(report)),
-      Metric(name="Avg Shell Failures", value=average_shell_failures(report)),
       Metric(name="Finished", value=finished_summary(report)),
       Metric(name="Validation", value=validation_summary(report)),
     ],
     details=[
       Metric(name="Task File", value=report.task_file),
-      Metric(
-        name="Combo Report",
-        value=relative_artifact_path(suite_out_dir, report.out_dir) +
-          "/report.html",
-      ),
-      Metric(
-        name="Combo Markdown",
-        value=relative_artifact_path(suite_out_dir, report.out_dir) +
-          "/report.md",
-      ),
-      Metric(
-        name="Output",
-        value=relative_artifact_path(suite_out_dir, report.out_dir),
-      ),
+      Metric(name="Combo Report", value="\{output}/report.html"),
+      Metric(name="Combo Markdown", value="\{output}/report.md"),
+      Metric(name="Output", value=output),
     ],
   )
 }
@@ -810,14 +744,9 @@ fn average_tool_errors(report : EvalReport) -> String {
 }
 
 ///|
-fn average_shell_failures(report : EvalReport) -> String {
-  average_result_metric(report, result => result.shell_failures)
-}
-
-///|
 fn average_result_metric(
   report : EvalReport,
-  metric : (EvalResult) -> Int,
+  metric : (EvalResult) -> Int32,
 ) -> String {
   let total = report.results.fold(init=0, (total, result) => {
     total + metric(result)
@@ -826,7 +755,7 @@ fn average_result_metric(
 }
 
 ///|
-fn format_average(total : Int, count : Int) -> String {
+fn format_average(total : Int32, count : Int32) -> String {
   if count == 0 {
     return "0.0"
   }

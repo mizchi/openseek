@@ -3,7 +3,7 @@
 /// audit reads the worktree against one goal, it does not survey a branch.
 /// Sized so auditing a real workspace (read sources, run the project's own
 /// checks) fits without the child dying at its ceiling unreported.
-pub let default_audit_max_steps : Int = 100
+pub let default_audit_max_steps : Int32 = 100
 
 // `audit_system_prompt()` — the read-only skeptic asking one question, does
 // the worktree actually satisfy the goal the agent just recorded as met? —
@@ -64,21 +64,22 @@ fn audit_task(
 }
 
 ///|
-/// Run the goal audit IN THIS PROCESS (the `openseek subrun review` child
-/// mode calls this; the standalone shape mirrors `run_review`). `None`
-/// when the auditor finished without a valid submission.
+/// Run the goal audit IN THIS PROCESS (`openseek run --kind review` with a
+/// `goal` input calls this, as does the goal-met gate's child; the shape
+/// mirrors `run_review`). `None` when the auditor finished without a valid
+/// submission.
 pub async fn run_goal_audit(
   goal~ : String,
   baseline~ : @agent_session.GoalBaseline?,
   api_key~ : String,
   model~ : @deepseek.Model,
-  max_steps~ : Int,
-  thinking? : @deepseek.ThinkingMode = Max,
+  max_steps~ : Int32,
+  thinking~ : @deepseek.ThinkingMode = Max,
   api_url? : String,
-  retry_attempts? : Int,
-  retry_backoff_ms? : Int,
-  workspace_root? : String = ".",
-  session_id? : String = "goal-audit",
+  retry_attempts? : Int32,
+  retry_backoff_ms? : Int32,
+  workspace_root~ : String = ".",
+  session_id~ : String = "goal-audit",
   append_item? : async (@agent_session.Session, @agent_session.SessionItem) -> @agent_session.Session,
   scratch_dir? : String,
 ) -> ReviewReport? {
@@ -88,8 +89,7 @@ pub async fn run_goal_audit(
     system_prompt=audit_system_prompt(),
     task=audit_task(goal, baseline, scratch_dir),
     tools=captured => {
-      @agent_tool.Tools([
-        @read.definition(workspace_root~),
+      Tools([
         @mbtx.definition(workspace_root~, read_only=true, scratch_dir?),
         submit_review_tool(captured),
       ])
@@ -108,16 +108,16 @@ pub async fn run_goal_audit(
 ///|
 /// Digest bounds: the gate injects this into the model's context and the
 /// durable log UNCLAMPED, so the caps live here, not in hope.
-let digest_max_findings : Int = 10
+let digest_max_findings : Int32 = 10
 
 ///|
 /// Per-finding line cap in the digest.
-let digest_max_line_chars : Int = 200
+let digest_max_line_chars : Int32 = 200
 
 ///|
 /// Total digest cap: the notice enters model context and the durable log
 /// unclamped, so this bound is the only one.
-let digest_max_chars : Int = 4_000
+let digest_max_chars : Int32 = 4_000
 
 ///|
 /// The bounded `[review]` notice for a report: severity tally, trimmed
@@ -133,8 +133,7 @@ pub fn ReviewReport::digest(self : ReviewReport) -> String {
   }
   out <+ " — \{@agent_tool.brief_line(self.summary, limit=160)}"
   let shown = self.findings.length().min(digest_max_findings)
-  for index in 0..<shown {
-    let finding = self.findings[index]
+  for finding in self.findings[:shown] {
     let line = finding.line.map(line => ":\{line}").unwrap_or("")
     let entry = @agent_tool.brief_line(
       "[\{finding.severity}] \{finding.file}\{line} — \{finding.title}",
@@ -160,22 +159,23 @@ pub fn ReviewReport::digest(self : ReviewReport) -> String {
 
 ///|
 test "digest is bounded and counts severities" {
-  let many : Array[Finding] = []
-  for index in 0..<25 {
-    many.push({
-      file: "src/file\{index}.mbt",
-      line: Some(index),
-      severity: if index < 2 {
-        "blocker"
-      } else {
-        "low"
-      },
-      category: "correctness",
-      title: "finding number \{index} with a reasonably descriptive title",
-      detail: "detail",
-      suggestion: None,
-    })
-  }
+  let many : Array[Finding] = [
+    for index in 0..<25 => {
+      {
+        file: "src/file\{index}.mbt",
+        line: Some(index),
+        severity: if index < 2 {
+          "blocker"
+        } else {
+          "low"
+        },
+        category: "correctness",
+        title: "finding number \{index} with a reasonably descriptive title",
+        detail: "detail",
+        suggestion: None,
+      }
+    }
+  ]
   let report : ReviewReport = {
     schema_version: 1,
     scope: { base: "abc", head: "WORKTREE", files: [], },

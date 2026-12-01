@@ -23,20 +23,22 @@
 ///|
 /// Placement of an inline decoration relative to the source text (Monaco's
 /// InlineDecorationType, declared in inlineDecorations.ts).
+#derive(Eq)
 priv enum InlineDecorationType {
   Regular
   Before
   After
   RegularAffectingLetterSpacing
-} derive(Eq)
+}
 
 ///|
 /// An inline decoration over a line/column Range.
+#derive(Eq)
 priv struct InlineDecoration {
   range : @base_common.Range
   inline_class_name : String
   type_ : InlineDecorationType
-} derive(Eq)
+}
 
 ///|
 /// Builds an inline decoration (Monaco new InlineDecoration).
@@ -131,7 +133,7 @@ fn InlineModelDecorationsComputer::InlineModelDecorationsComputer(
 /// Inline decorations for one model line, split by view line.
 fn InlineModelDecorationsComputer::get_inline_decorations(
   self : InlineModelDecorationsComputer,
-  model_line_number : Int,
+  model_line_number : Int32,
 ) -> Array[Array[InlineDecoration]] {
   let model_range = @base_common.Range(
     model_line_number,

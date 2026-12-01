@@ -1,11 +1,23 @@
-// The app's single entry, shared by the two shell executables:
-// `frontend/desktop` (the proton webview) and `frontend/browser` (the
-// console page openseek-api serves). Which personality the page runs is
-// still decided at runtime by `@interop.page_channel()`.
+///|
+fn focused_device_value(
+  state : @rabbita.Val[Model],
+) -> @rabbita.Val[DeviceState?] {
+  state
+  .map(model => model.devices)
+  .map2(state.map(model => model.focused), (devices, channel) => {
+    devices.iter().find_first(dev => dev.channel == channel)
+  })
+}
+
+// The app's entry: the frontend package is the executable, moon emits it as
+// `frontend.js`, and one bundle with one document serves both the proton
+// window and the console page openseek-api hosts. The proton window carries
+// the `__MoonBit__` bridge; Android adds an app token to its User-Agent, and
+// the Local Console marks its document. `main` reads these before rendering.
 
 ///|
 priv suberror AppShortcutSubscription {
-  AppShortcutSubscription(@cmd.Emit[Msg])
+  AppShortcutSubscription(@cmd.Emit[Msg], files~ : Bool, symbols~ : Bool)
 }
 
 ///|
@@ -14,8 +26,10 @@ fn app_shortcut_sub_loader(
   scheduler : &Scheduler,
 ) -> @sub.RunningSub? {
   match payload {
-    AppShortcutSubscription(emit) => {
+    AppShortcutSubscription(emit, files~, symbols~) => {
       let mut emit = emit
+      let mut files = files
+      let mut symbols = symbols
       let target = @dom.document().as_event_target()
       let is_apple = app_shortcut_platform_is_apple()
       let listener : @dom.Listener = event => {
@@ -23,12 +37,23 @@ fn app_shortcut_sub_loader(
           app_shortcut_message(keyboard, is_apple) is Some(message) else {
           return
         }
+        if (message is QuickOpenOpen(@quick_open.Files) && !files) ||
+          (message is QuickOpenOpen(@quick_open.Symbols) && !symbols) {
+          return
+        }
         // In a real browser these chords overlap print/new-tab, new-window,
-        // and bookmark commands. The app deliberately replaces them in both
+        // bookmark, and page zoom commands. The app deliberately replaces them in both
         // shells; capture also reaches past Monaco/xterm before either can
         // consume the event.
         event.prevent_default()
         event.stop_propagation()
+        // This dialog owns interaction while open.
+        guard @dom.document()
+          .query_selector("#workspace-settings-dialog[open]")
+          .to_option()
+          is None else {
+          return
+        }
         scheduler.add(emit(message))
       }
       target.add_event_listener_with_options("keydown", listener, capture=true)
@@ -41,8 +66,17 @@ fn app_shortcut_sub_loader(
           )
         },
         update_tagger: payload => {
-          guard payload is AppShortcutSubscription(next) else { return }
+          guard payload
+            is AppShortcutSubscription(
+              next,
+              files=new_files,
+              symbols=new_symbols,
+            ) else {
+            return
+          }
           emit = next
+          files = new_files
+          symbols = new_symbols
         },
       })
     }
@@ -55,11 +89,19 @@ fn app_shortcut_sub_loader(
 /// browser console. Apple platforms use Cmd; other platforms use Ctrl. P/T
 /// open Quick Open, N starts a chat, O adds a project, B toggles the left
 /// sidebar, Shift+B toggles the right panel, and Shift+F opens Search.
-fn app_shortcut_subscription(emit : @cmd.Emit[Msg]) -> @sub.Sub {
+/// Period opens Settings.
+/// Plus/equal and minus adjust the app font size, including held-key repeats.
+/// Quick Open chords the palette cannot answer keep their browser meaning.
+fn app_shortcut_subscription(emit : @cmd.Emit[Msg], model : Model) -> @sub.Sub {
+  let target = model.quick_open_target()
   @sub.custom_sub(
     "app-shortcut-capture",
     Global,
-    AppShortcutSubscription(emit),
+    AppShortcutSubscription(
+      emit,
+      files=target is Some(_),
+      symbols=target is Some(input) && input.supports(@quick_open.Symbols),
+    ),
     app_shortcut_sub_loader,
   )
 }
@@ -118,11 +160,75 @@ fn Model::context_menu_input(self : Model) -> @action_menu.ContextInput {
     placement.checkout_root() is Some(_)
   let open_web_links_in_app = self.is_desktop &&
     (self.screen is Chat || self.screen is Codex)
-  { platform, open_web_links_in_app, reveal_files, }
+  let ctx = file_ctx(self)
+  {
+    platform,
+    scope: ctx.owner.key() +
+    (if self.screen is Chat { ":chat" } else { ":codex" }),
+    open_web_links_in_app,
+    reveal_files,
+    preview_files: ctx.can_preview_html(desktop=self.is_desktop),
+    share_files: ctx.root() is Some(_),
+    download_files: ctx.owner is @interop.Cloud(..) && ctx.root() is Some(_),
+    downloading: self.file_panel.download is Some(_),
+  }
 }
 
 ///|
-/// Map only the platform's exact, non-repeating command chords to the same
+/// The composer sitting under the transcript on screen.
+#derive(Eq)
+priv enum QuoteScreen {
+  ChatQuote
+  CodexQuote
+}
+
+///|
+/// The composer a reply quoting the transcript on screen is addressed to.
+#derive(Eq)
+priv enum QuoteTarget {
+  ChatComposer(@composer.Identity)
+  CodexComposer(@composer.Identity)
+}
+
+///|
+/// Which composer, if any, is shown with a transcript right now. A read-only
+/// conversation shows its transcript without one.
+fn Model::quote_screen(self : Model) -> QuoteScreen? {
+  guard self.cloud_selected() || !self.is_console_gated() else { return None }
+  match self.screen {
+    Codex => Some(CodexQuote)
+    Chat =>
+      match self.chat_column() {
+        CloudTranscript(..) if !self.cloud_archived() => Some(ChatQuote)
+        Transcript(conversation=conv, ..) if !conv.is_archived_read_only() &&
+          !self.scheduled_session_read_only(conv) => Some(ChatQuote)
+        _ => None
+      }
+  }
+}
+
+///|
+fn Model::artifact_quote_target(self : Model, slot : String) -> QuoteTarget? {
+  guard self.transcript_slot().map(active => active.key()) == Some(slot) else {
+    return None
+  }
+  match self.quote_screen() {
+    Some(ChatQuote) =>
+      self
+      .composer_input()
+      .quote_target()
+      .map(identity => ChatComposer(identity))
+    Some(CodexQuote) =>
+      self
+      .codex_composer_input()
+      .quote_target()
+      .map(identity => CodexComposer(identity))
+    None => None
+  }
+}
+
+///|
+/// Map the platform's command chords to the same
 /// messages used by their corresponding UI buttons.
 fn app_shortcut_message(keyboard : @dom.KeyboardEvent, is_apple : Bool) -> Msg? {
   if keyboard.code() == "Backquote" &&
@@ -139,16 +245,20 @@ fn app_shortcut_message(keyboard : @dom.KeyboardEvent, is_apple : Bool) -> Msg? 
   } else {
     keyboard.ctrl_key() && !keyboard.meta_key()
   }
-  guard command &&
-    !keyboard.alt_key() &&
-    !keyboard.is_composing() &&
-    !keyboard.repeat() else {
+  guard command && !keyboard.alt_key() && !keyboard.is_composing() else {
     return None
   }
+  match keyboard.key() {
+    "+" | "=" => return Some(FontSizeAdjusted(1))
+    "-" if !keyboard.shift_key() => return Some(FontSizeAdjusted(-1))
+    "." if !keyboard.repeat() => return Some(OpenSetup)
+    _ => ()
+  }
+  guard !keyboard.repeat() else { return None }
   match (keyboard.code(), keyboard.shift_key()) {
     ("KeyP", false) => Some(QuickOpenOpen(@quick_open.Files))
     ("KeyT", false) => Some(QuickOpenOpen(@quick_open.Symbols))
-    ("KeyN", false) => Some(NewChat)
+    ("KeyN", false) => Some(NewChatRequested)
     ("KeyO", false) => Some(AddProjectRequested)
     ("KeyB", false) => Some(ToggleSidebar)
     ("KeyB", true) => Some(ToggleRightPanel)
@@ -188,6 +298,11 @@ fn SidebarDispatcher::conversation_open(
   self : SidebarDispatcher,
   id : @conversation.Id,
 ) -> @cmd.Cmd {
+  if id.source() is (@conversation.CloudLive | @conversation.CloudArchived) {
+    return self.emit(
+      OpenCloudConversation(account=id.channel(), session=id.conversation()),
+    )
+  }
   guard @interop.ChannelId::from_uri_authority(id.channel()) is Some(channel) else {
     return self.unroutable("open", "channel \{id.channel()}")
   }
@@ -216,6 +331,17 @@ fn SidebarDispatcher::conversation_archive(
   self : SidebarDispatcher,
   id : @conversation.Id,
 ) -> @cmd.Cmd {
+  if id.source() is @conversation.CloudLive {
+    return self.emit(
+      CloudAction(
+        @cloud.Edit(
+          account=id.channel(),
+          session=id.conversation(),
+          edit=Archive(true),
+        ),
+      ),
+    )
+  }
   guard @interop.ChannelId::from_uri_authority(id.channel()) is Some(channel) else {
     return self.unroutable("archive", "channel \{id.channel()}")
   }
@@ -232,6 +358,17 @@ fn SidebarDispatcher::conversation_restore(
   self : SidebarDispatcher,
   id : @conversation.Id,
 ) -> @cmd.Cmd {
+  if id.source() is @conversation.CloudArchived {
+    return self.emit(
+      CloudAction(
+        @cloud.Edit(
+          account=id.channel(),
+          session=id.conversation(),
+          edit=Archive(false),
+        ),
+      ),
+    )
+  }
   guard @interop.ChannelId::from_uri_authority(id.channel()) is Some(channel) else {
     return self.unroutable("restore", "channel \{id.channel()}")
   }
@@ -249,16 +386,26 @@ fn SidebarDispatcher::conversation_delete(
   self : SidebarDispatcher,
   id : @conversation.Id,
 ) -> @cmd.Cmd {
+  if id.source() is (@conversation.CloudLive | @conversation.CloudArchived) {
+    return self.emit(
+      DeleteCloudSession(account=id.channel(), session=id.conversation()),
+    )
+  }
+  let record = match id.source() {
+    @conversation.OpenSeekLive => Some(LiveRecord)
+    @conversation.OpenSeekArchived => Some(ArchivedRecord)
+    _ => None
+  }
   // The row carries the store its record lives in; a delete that could not
   // name one would address every same-id record at once.
   guard @interop.ChannelId::from_uri_authority(id.channel()) is Some(channel) &&
-    id.source() is @conversation.OpenSeekArchived &&
+    record is Some(record) &&
     id.root() is Some(root) &&
     @resource.of_path(channel, root) is Some(workspace) else {
     return self.unroutable("delete", "\{Repr(id.source())}@\{id.channel()}")
   }
   self.emit(
-    DeleteArchivedSession(channel, { session: id.conversation(), workspace, }),
+    DeleteSession(channel, { session: id.conversation(), workspace, }, record),
   )
 }
 
@@ -281,6 +428,20 @@ fn SidebarDispatcher::project_new(
     }
     source => self.unroutable("new chat", "\{source}@\{id.channel()}")
   }
+}
+
+///|
+fn SidebarDispatcher::project_import(
+  self : SidebarDispatcher,
+  id : @project.Id,
+) -> @cmd.Cmd {
+  guard @interop.ChannelId::from_uri_authority(id.channel()) is Some(channel) else {
+    return self.unroutable("import", "channel \{id.channel()}")
+  }
+  guard @resource.of_path(channel, id.root()) is Some(project) else {
+    return @cmd.none
+  }
+  self.emit(OpenSessionImport(channel, project))
 }
 
 ///|
@@ -312,26 +473,21 @@ fn SidebarDispatcher::project_detach(
 }
 
 ///|
-fn SidebarDispatcher::section_primary(
+fn SidebarDispatcher::section_action(
   self : SidebarDispatcher,
-  id : @section.Id,
+  intent : @section.Intent,
 ) -> @cmd.Cmd {
-  guard @interop.ChannelId::from_uri_authority(id.channel()) is Some(channel) else {
-    return self.unroutable("section action", "channel \{id.channel()}")
-  }
-  match id.source() {
-    "openseek.projects" => self.emit(PickProject(channel))
-    "openseek.chats" => self.emit(NewChatIn(channel, None))
-    source => self.unroutable("section action", "source \{source}")
-  }
-}
-
-///|
-fn SidebarDispatcher::placeholder_open(
-  self : SidebarDispatcher,
-  id : String,
-) -> @cmd.Cmd {
-  self.unroutable("placeholder action", id)
+  self.emit(
+    match intent {
+      @section.PickProject(channel) => PickProject(channel)
+      NewWorkConversation => NewChat
+      NewCloudConversation => CloudAction(@cloud.Create)
+      ImportCloudConversation => OpenCloudImport
+      CloudSignIn => RemoteConnectClicked
+      CancelCloudSignIn => RemoteCancelClicked
+      RefreshCloudConversations => CloudAction(@cloud.Refresh)
+    },
+  )
 }
 
 ///|
@@ -341,46 +497,156 @@ fn SidebarDispatcher::actions(self : SidebarDispatcher) -> @sidebar.Actions {
     archive: id => self.conversation_archive(id),
     restore: id => self.conversation_restore(id),
     delete: id => self.conversation_delete(id),
-    rename: (id, label) => self.emit(ConversationRenameRequested(id~, label~)),
-    rename_changed: (id, value) => {
-      self.emit(ConversationRenameChanged(id~, value~))
+    rename: (id, label, scope) => {
+      self.emit(ConversationRenameRequested(id~, label~, scope~))
     },
-    rename_submit: id => self.emit(ConversationRenameSubmitted(id)),
-    rename_cancel: id => self.emit(ConversationRenameCancelled(id)),
+    rename_edit: (id, edit) => self.emit(ConversationRenameEdited(id~, edit~)),
   }
   let project : @project.Actions = {
     new_conversation: id => self.project_new(id),
+    import_conversation: id => self.project_import(id),
     open_settings: id => self.project_settings(id),
     detach: id => self.project_detach(id),
+    host_details: id => {
+      match @interop.ChannelId::from_uri_authority(id.channel()) {
+        Some(Remote(host)) => self.emit(Ssh(Details(host)))
+        _ => @cmd.none
+      }
+    },
     conversation,
   }
   let section : @section.Actions = {
-    primary: id => self.section_primary(id),
-    placeholder: id => self.placeholder_open(id),
+    run: intent => self.section_action(intent),
     project,
     conversation,
   }
   {
     update: self.emit(UpdateClicked),
+    search: @cmd.Emit(msg => self.emit(SessionSearch(msg))),
+    open_schedules: self.emit(OpenSchedules),
     open_skills: self.emit(OpenSkills),
     open_settings: self.emit(OpenSetup),
-    refresh_account: self.emit(Console(RefreshClicked)),
-    sign_out: self.emit(Console(SignOutClicked)),
+    open_account: self.emit(OpenSettingsAt(Account)),
+    sign_in: self.emit(RemoteConnectClicked),
+    cancel_sign_in: self.emit(RemoteCancelClicked),
+    open_downloads: self.emit(OpenDownloads),
+    select_mode: mode => self.emit(SidebarModeSelected(mode)),
     section,
   }
 }
 
 ///|
 #warnings("-alert_unstable")
-pub fn boot() -> Unit {
+fn main {
+  // Every host serves the frontend's resources under /assets/, independent of
+  // the page route (index.html names the same root-absolute directory).
+  @editor_viewer.set_mermaid_module_url("/assets/mermaid/mermaid.esm.min.mjs")
+  // Proton installs the bridge synchronously when the page's JS context is
+  // created, so this is a one-time read of the page's environment, not a
+  // wait for something that may still arrive.
+  let desktop = @interop.openseek_api() is Some(_)
+  // This nonsecret marker comes from the loopback server on every document
+  // route, including /cloud after a reload that no longer carries ?device=.
+  let local_console = @dom.document()
+    .query_selector("meta[name='seekmoon-local-console']")
+    .to_option()
+    is Some(_)
+  // The shell sets its app token before loading any page, so this works for
+  // both bundled and downloaded frontends, including after a reload.
+  let navigator = @js.Value::cast_from(@dom.window().navigator())
+  let user_agent = @interop.js_prop(navigator, "userAgent")
+    .bind(value => (@js.Cast::into(value) : String?))
+    .unwrap_or("")
+  let android = user_agent.contains(" SeekMoonAndroid/")
+  let native_sidebar = user_agent.contains(" SeekMoonIOS/")
+  // The input device is independent of window width: a narrow desktop
+  // window still supports accepting a prediction with Tab.
+  let mobile = !desktop && (android || user_agent.contains("Mobi"))
   @crash_page.install()
   let app = @rabbita.new(() => {
+    // The root routes editor events; the composer created below owns its draft.
+    let login_draft = Ref(if desktop { None } else { feedback_login_draft() })
+    let composer_reply : Ref[@cmd.Emit[@composer.QuoteReply]] = Ref(
+      @cmd.Emit(_ => @cmd.none),
+    )
+    let composer_result : Ref[@cmd.Emit[@composer.CommandResult]] = Ref(
+      @cmd.Emit(_ => @cmd.none),
+    )
+    let codex_reply : Ref[@cmd.Emit[@composer.QuoteReply]] = Ref(
+      @cmd.Emit(_ => @cmd.none),
+    )
     let (state, emit) = @rabbita.create_state_with_init(
       // Init flows through `update` like any other message, as
       // `with_init(dispatch(Init))` did before the 0.13 migration.
-      init=emit => (initial_model(), emit(Init)),
+      init=emit => {
+        (
+          initial_model(desktop~, local_console~, android~, native_sidebar~),
+          emit(Init),
+        )
+      },
       update=(model, msg, emit) => {
-        let (cmd, next) = update(emit, msg, model)
+        let (cmd, next) = match msg {
+          ComposerReply(reply) => ((composer_reply.val)(reply), model)
+          ComposerCommandResult(result) => {
+            let result = match result {
+              @composer.Ready(input, id, text) =>
+                model
+                .command_result_input(input.identity.owner)
+                .map(input => @composer.Ready(input, id, text))
+              @composer.Restore(input, text) =>
+                model
+                .command_result_input(input.identity.owner)
+                .map(input => @composer.Restore(input, text))
+              other => Some(other)
+            }
+            (
+              result.map_or(@cmd.none, result => (composer_result.val)(result)),
+              model,
+            )
+          }
+          TranscriptArtifactContextRequested(slot~, snapshot) =>
+            match model.artifact_quote_target(slot) {
+              Some(target) => {
+                let (identity, deliver) = match target {
+                  ChatComposer(identity) => (identity, composer_reply.val)
+                  CodexComposer(identity) => (identity, codex_reply.val)
+                }
+                (
+                  deliver({
+                    identity,
+                    content: @composer.Annotation({
+                      ref_: @mention_context.InteractiveAnswer(snapshot),
+                      range: None,
+                    }),
+                    images: [],
+                    send: false,
+                    accepted: @cmd.none,
+                    declined: @cmd.none,
+                  }),
+                  model,
+                )
+              }
+              None => (@cmd.none, model)
+            }
+          _ => update(emit, msg, model)
+        }
+        if login_draft.val is Some((owner, draft, held)) && next.screen is Chat {
+          let input = next.composer_input()
+          if input.identity.owner.key() == owner {
+            login_draft.val = None
+            return (
+              next,
+              @cmd.batch([
+                cmd,
+                emit(
+                  ComposerCommandResult(
+                    @composer.RestoreFeedback(input, draft, held),
+                  ),
+                ),
+              ]),
+            )
+          }
+        }
         (next, cmd)
       },
       // The narrow-layout flag must track the window: rotating a phone or
@@ -390,14 +656,48 @@ pub fn boot() -> Unit {
       subscriptions=(model, emit) => {
         let subs : Array[@sub.Sub] = [
           @sub.on_resize(
-            emit.map(viewport => ViewportResized(width=viewport.width)),
+            @cmd.Emit(viewport => {
+              if document_hidden() || viewport.height <= 0 {
+                @cmd.none
+              } else {
+                emit(ViewportResized(width=viewport.width.to_int()))
+              }
+            }),
           ),
-          app_shortcut_subscription(emit),
+          @sub.on_visibility_change(
+            @cmd.Emit(hidden => {
+              let polling = if model.is_desktop {
+                @cmd.none
+              } else {
+                emit(PageVisibilityChanged(hidden~))
+              }
+              if !hidden && @interop.viewport_width() is Some(width) {
+                @cmd.batch([polling, emit(ViewportResized(width~))])
+              } else {
+                polling
+              }
+            }),
+          ),
+          app_shortcut_subscription(emit, model),
+          language_subscription(emit),
           // Host event sources follow the device roster. Removing a device
           // therefore unloads its WebSocket immediately; advancing its retry
           // identity replaces only that device's connection.
           model.bridge_subscriptions(emit),
+          model.session_search_subscriptions(emit),
+          cloud_mcp_subscriptions(model, emit),
+          @cloud.subscriptions(
+            model.cloud,
+            if model.screen is Chat {
+              model.cloud_identity().map(owner => owner.session())
+            } else {
+              None
+            },
+            model.account.map(account => account.token),
+            emit.map(message => CloudAction(message)),
+          ),
         ]
+        subs.append(back_layers(model, emit))
         // The project picker's Enter/Escape/paste surface, only while its
         // modal is open — same lifetime rule as the dismissal listeners.
         subs.push(
@@ -430,7 +730,7 @@ pub fn boot() -> Unit {
             subs.push(
               @dismiss.on_outside_click(
                 "empty-project-menu-dismiss",
-                trigger=".empty-project-control",
+                trigger=".empty-project-trigger, .empty-project-menu",
                 emit.map((_ : Unit) => CloseSelectMenu),
               ),
             )
@@ -464,30 +764,30 @@ pub fn boot() -> Unit {
           )
           subs.push(
             window_titlebar_subscription(
+              model.display.theme.is_dark(model.system_dark),
+              model.display.app_font_size,
               emit.map((_ : Unit) => AppToggleMaximizedRequested),
             ),
           )
-          // Rabbita captures its own `@html.a` nodes. The embedded Viewer owns
-          // foreign DOM below `.viewer-host`, so its anchors need the adjacent
-          // document subscription to reach the same root URL policy.
+        }
+        subs.push(
+          rendered_external_link_subscription(
+            include_viewer=model.is_desktop,
+            emit.map(url => ExternalLinkClicked(url)),
+          ),
+        )
+        if !model.is_desktop && model.navigation_initial is Some(path) {
           subs.push(
-            @sub.on_url_request(
-              emit.map(request => {
-                ExternalLinkClicked(
-                  match request {
-                    @url.Internal(url) => url.to_string()
-                    @url.External(url) => url
-                  },
-                )
-              }),
-            ),
-          )
-          subs.push(
-            viewer_external_link_subscription(
-              emit.map(url => ExternalLinkClicked(url)),
+            @navigation_browser.listen(
+              path,
+              emit.map(snapshot => Navigation(Browser(snapshot))),
+              opened=emit.map(path => NotificationLinkOpened(path)),
             ),
           )
         }
+        subs.push(
+          @sub.on_url_request(emit.map(request => Navigation(Link(request)))),
+        )
         if model.file_panel.highlighted is Some(directory) {
           subs.push(
             @dismiss.on_outside_click(
@@ -512,49 +812,86 @@ pub fn boot() -> Unit {
             emit.map(msg => FileEditor(msg)),
           ),
         )
+        if model.wants_schedule_updates() {
+          subs.push(@sub.every(2000, emit(SchedulePage(Poll))))
+        }
+        subs.push(@jobs.subscriptions(model.jobs, emit.map(msg => Jobs(msg))))
         @sub.batch(subs)
       },
     )
     let right_panel_input = state.map(model => model.right_panel_input())
-    let right_panel_html = @right_panel.component(right_panel_input, {
-      dock: emit.map(msg => Dock(msg)),
-      file_editor: emit.map(msg => FileEditor(msg)),
-      browser_tab: emit(BrowserTabRequested),
-      search: emit(ExplorerRequested(ExplorerSearch)),
-      files: emit(ExplorerRequested(ExplorerFiles)),
-      review: emit(ExplorerRequested(ExplorerChanges)),
-      workflows: emit(WorkflowsRequested),
-      open_child: child => emit(OpenSessionHere(child)),
-      browser_input: emit.map(value => BrowserAddressEdited(value)),
-      browser_submit: emit(BrowserNavigateSubmitted),
-      browser_back: emit(BrowserBack),
-      browser_forward: emit(BrowserForward),
-      browser_reload: emit(BrowserReload),
-      browser_open_external: emit(BrowserOpenExternal),
-      toggle_panel: emit(ToggleRightPanel),
-      toggle_menu: emit(ToggleRightPanelMenu),
-      toggle_expanded: emit(ToggleRightPanelExpanded),
-      close_all_tabs: emit(CloseAllTabs),
-      close_menu: emit(CloseRightPanelMenu),
-    })
+    let right_panel_html = @right_panel.component(
+      state.map(model => model.locale),
+      right_panel_input,
+      {
+        dock: emit.map(msg => Dock(msg)),
+        file_editor: emit.map(msg => FileEditor(msg)),
+        browser_tab: emit(BrowserTabRequested),
+        search: emit(ExplorerRequested(ExplorerSearch)),
+        files: emit(ExplorerRequested(ExplorerFiles)),
+        review: emit(ExplorerRequested(ExplorerChanges)),
+        workflows: emit(WorkflowsRequested),
+        jobs: emit(JobsRequested),
+        github: emit(GithubRequested),
+        github_events: emit.map(msg => Github(msg)),
+        open_link: url => emit(ExternalLinkClicked(url)),
+        job_events: emit.map(msg => Jobs(msg)),
+        open_child: child => emit(OpenSessionHere(child)),
+        browser_annotation: emit.map(msg => BrowserAnnotation(msg)),
+        browser_input: emit.map(value => BrowserAddressEdited(value)),
+        browser_submit: emit(BrowserNavigateSubmitted),
+        browser_back: emit(BrowserBack),
+        browser_forward: emit(BrowserForward),
+        browser_reload: emit(BrowserReload),
+        browser_open_external: emit(BrowserOpenExternal),
+        reveal_file: path => emit(RevealFile(path)),
+        share_file: path => emit(ShareFile(path)),
+        preview_file: path => emit(PreviewFile(path)),
+        toggle_menu: emit(ToggleRightPanelMenu),
+        toggle_expanded: emit(ToggleRightPanelExpanded),
+        close_tabs: emit.map(selection => CloseDockTabs(selection)),
+        tab_menu_changed: emit.map(open => DockTabMenuChanged(open)),
+        close_menu: emit(CloseRightPanelMenu),
+      },
+    )
     let terminal_input = state.map(model => model.terminal_input())
     let terminal_state = state.map(model => model.terminal)
     let terminal_emit = emit.map(msg => Terminal(msg))
     let terminal_html = @terminal.component(
-      terminal_input, terminal_state, terminal_emit,
+      state.map(model => model.locale),
+      terminal_input,
+      terminal_state,
+      terminal_emit,
     )
-    let transcript_actions = (slot : String) => {
+    let transcript_actions = (source : TranscriptSlot) => {
+      let slot = source.key()
       (
         {
-          open: emit.map(path => OpenFile(path)),
-          jump: emit.map(target => {
-            JumpToLocation(
-              path=target.file,
-              range=target.range,
-              annotation=target.annotation,
-            )
+          open: emit.map(path => TranscriptLinkOpened(slot~, path~)),
+          jump: emit.map(target => TranscriptLocationOpened(slot~, target)),
+          open_session: emit.map(child => {
+            match source {
+              HostTranscript(channel~, ..) => OpenSession(channel, child)
+              CloudTranscriptSlot(owner) =>
+                OpenCloudTranscriptChild(owner, child)
+            }
           }),
-          open_session: emit.map(session => OpenSessionHere(session)),
+          fork: emit.map(through => ForkRequested(slot~, through~)),
+          edit_user: emit.map(request => {
+            let (sequence, draft) = request
+            UserMessageEditRequested(slot~, sequence~, draft~)
+          }),
+          open_review_changes: emit.map(selection => {
+            TranscriptReviewChangesOpened(slot~, selection~)
+          }),
+          artifact_context: emit.map(action => {
+            match action {
+              AttachState(snapshot) =>
+                TranscriptArtifactContextRequested(slot~, snapshot)
+              RequestFollowup(prompt~, title~, snapshot~) =>
+                ArtifactFollowupRequested(slot~, prompt~, title~, snapshot~)
+            }
+          }),
           choose_project: emit.map(project => ProjectMenuProjectChosen(project)),
           new_project: emit(AddProjectRequested),
           toggle_project_menu: emit(ToggleSelectMenu(ProjectMenu)),
@@ -565,6 +902,7 @@ pub fn boot() -> Unit {
           // Bound to the slot at construction: by the time the report
           // arrives the model already shows the next conversation.
           departed: emit.map(scroll => TranscriptLeft(slot~, scroll~)),
+          load_older: emit(TranscriptLoadOlder(slot)),
         } : @transcript_component.Actions)
     }
     // One transcript component per conversation on screen. Switching
@@ -580,7 +918,7 @@ pub fn boot() -> Unit {
             Some(slot) =>
               @transcript_component.component(
                 state.map(model => model.transcript_input()),
-                transcript_actions(slot.key()),
+                transcript_actions(slot),
               )
           }
         },
@@ -591,45 +929,227 @@ pub fn boot() -> Unit {
           }
         },
       )
-    let composer_input = state.map(model => model.composer_input())
-    let composer_html = @composer.component(
+    let composer_input = state.map(model => {
+      let input = model.composer_input()
+      if mobile {
+        { ..input, prediction: None, }
+      } else {
+        input
+      }
+    })
+    let (composer_html, composer_quote, command_result) = @composer.component(
+      state.map(model => model.locale),
       composer_input,
       emit.map(action => ComposerAction(action)),
     )
+    composer_reply.val = composer_quote
+    composer_result.val = command_result
     let codex_composer_input = state.map(model => model.codex_composer_input())
-    let codex_composer_html = @composer.component(
+    let (codex_composer_html, codex_composer_quote, _) = @composer.component(
+      state.map(model => model.locale),
       codex_composer_input,
       emit.map(action => CodexComposerAction(action)),
     )
+    codex_reply.val = codex_composer_quote
     let sidebar_input = state.map(model => model.sidebar_component_input())
     let sidebar_html = @sidebar.component(
       sidebar_input,
       SidebarDispatcher::{ emit, }.actions(),
+      auto_hide_scrollbar=desktop && @common.platform_is_win32(),
     )
     let quick_open_html = @quick_open.component(
       state.map(model => model.quick_open),
       emit.map(msg => QuickOpen(msg)),
+      state.map(model => model.locale),
     )
-    let context_menu_html = @action_menu.context_component(
-      state.map(model => model.context_menu_input()),
-      {
-        open_link: url => emit(ExternalLinkClicked(url)),
-        open_external_link: url => open_external_link(emit, url),
-        open_file: path => emit(OpenFile(path)),
-        reveal_file: path => emit(RevealFile(path)),
+    // The floating reply for selected text is a shell overlay like the
+    // context menu; they share one slot. It is bound to the composer under
+    // the transcript on screen, so a reply opened over one conversation can
+    // never be delivered to another.
+    let quote_target = state
+      .map(model => model.quote_screen())
+      .map3(composer_input, codex_composer_input, (screen, chat, codex) => {
+        match screen {
+          Some(ChatQuote) =>
+            chat.quote_target().map(identity => ChatComposer(identity))
+          Some(CodexQuote) =>
+            codex.quote_target().map(identity => CodexComposer(identity))
+          None => None
+        }
+      })
+    // Mount the PDF feedback with the same direct composer delivery as text
+    // replies. The component owns the live draft, including unsent typing.
+    let pdf_feedback_input = state
+      .map(model => {
+        (
+          model.file_panel.pending_region_feedback(file_ctx(model)),
+          model.file_panel.pdf_capture_batch,
+        )
+      })
+      .map2(quote_target, (capture, target) => (capture.0, capture.1, target))
+    let pdf_feedback = pdf_feedback_input.switch_by(
+      slot => {
+        guard slot is (Some(_), _, Some(_)) else {
+          return @rabbita.Val::constant(@html.nothing)
+        }
+        let (mounted, _) = @rabbita.create_state_with_input(
+          input=pdf_feedback_input,
+          init=(_ : @cmd.Emit[(String, Bool)], _) => ((), @cmd.none),
+          // Read the current target when handling a submit. Archive events can
+          // change its identity while this screenshot and input stay mounted.
+          update=(_, slot, reply, _) => {
+            guard slot is (Some(draft), _, Some(target)) else {
+              return ((), @cmd.none)
+            }
+            let preview = draft.preview
+            let (comment, send) = reply
+            let (deliver, identity) = match target {
+              ChatComposer(identity) => (composer_quote, identity)
+              CodexComposer(identity) => (codex_composer_quote, identity)
+            }
+            (
+              (),
+              deliver({
+                identity,
+                content: @composer.OfficeSelection(
+                  preview.materialized_selection(comment),
+                ),
+                send,
+                images: [{ name: preview.image_name(), url: preview.url(), }],
+                accepted: emit(FileEditor(preview.dismissed())),
+                declined: emit(FileEditor(preview.declined())),
+              }),
+            )
+          },
+          subscriptions=(_, slot, reply_emit) => {
+            guard slot is (Some(draft), batch, Some(_)) else {
+              return @sub.none
+            }
+            @fileeditor.region_feedback_subscription(
+              emit.map(msg => FileEditor(msg)),
+              draft,
+              batch~,
+              (comment, send) => reply_emit((comment, send)),
+            )
+          },
+        )
+        mounted.map(_ => @html.nothing)
+      },
+      by=slot => {
+        match slot {
+          (Some({ preview: p, .. }), _, Some(_)) => p.key()
+          _ => "closed"
+        }
       },
     )
-    let skills_html = @skills.component(
-      state.map(model => model.skills_input()),
-      state.map(model => model.skills),
-      emit.map(msg => Skills(msg)),
+    // Cloud selections use the same Office feedback surface and the existing
+    // direct composer delivery, so pending typing keeps its single owner.
+    let cloud_office_feedback_input = state
+      .map(model => {
+        (
+          if model.screen is Chat && model.cloud_identity() is Some(_) {
+            model.file_panel.pending_office_selection(file_ctx(model))
+          } else {
+            None
+          },
+          model.file_panel.office_selection_comment.unwrap_or(""),
+        )
+      })
+      .map2(quote_target, (selection, target) => {
+        (selection.0, selection.1, target)
+      })
+    let cloud_office_feedback = cloud_office_feedback_input.switch_by(
+      slot => {
+        guard slot is (Some(_), _, Some(_)) else {
+          return @rabbita.Val::constant(@html.nothing)
+        }
+        let (mounted, _) = @rabbita.create_state_with_input(
+          input=cloud_office_feedback_input,
+          init=(_ : @cmd.Emit[(String, Bool)], _) => ((), @cmd.none),
+          update=(_, slot, reply, _) => {
+            guard slot is (Some(preview), _, Some(target)) else {
+              return ((), @cmd.none)
+            }
+            let (deliver, identity) = match target {
+              ChatComposer(identity) => (composer_quote, identity)
+              CodexComposer(identity) => (codex_composer_quote, identity)
+            }
+            let (comment, send) = reply
+            guard preview.owner == identity.owner &&
+              preview.materialized_selection(comment) is Some(materialized) else {
+              return ((), @cmd.none)
+            }
+            (
+              (),
+              deliver({
+                identity,
+                content: @composer.OfficeSelection(materialized),
+                images: [],
+                send,
+                accepted: emit(
+                  FileEditor(@fileeditor.OfficeSelectionDismissed(preview)),
+                ),
+                declined: @cmd.none,
+              }),
+            )
+          },
+          subscriptions=(_, slot, reply_emit) => {
+            guard slot is (Some(preview), comment, Some(_)) else {
+              return @sub.none
+            }
+            @fileeditor.office_feedback_subscription(
+              emit.map(message => FileEditor(message)),
+              preview,
+              comment,
+              (text, send) => reply_emit((text, send)),
+            )
+          },
+        )
+        mounted.map(_ => @html.nothing)
+      },
+      by=slot => {
+        match slot {
+          (Some(preview), _, Some(_)) =>
+            "\{preview.owner.key()}:\{preview.epoch}:\{preview.materialized}"
+          _ => "closed"
+        }
+      },
+    )
+    let file_feedback = pdf_feedback.map2(cloud_office_feedback, (_, _) => {
+      @html.nothing
+    })
+    let selection_actions_html = file_feedback.map2(
+      @action_menu.selection_component(
+        state.map(model => model.locale),
+        quote_target,
+        reply => {
+          let (quote, identity) = match reply.target {
+            ChatComposer(identity) => (composer_quote, identity)
+            CodexComposer(identity) => (codex_composer_quote, identity)
+          }
+          quote({
+            identity,
+            content: @composer.Text(
+              quote=Some(reply.quote),
+              comment=reply.comment,
+            ),
+            images: [],
+            send: reply.send,
+            accepted: reply.accepted,
+            declined: reply.declined,
+          })
+        },
+      ),
+      (_, selection_actions) => selection_actions,
     )
     let workspace_settings_input = state.map(model => {
       model.workspace_settings_input()
     })
     let workspace_settings_html = @workspace_settings.component(
+      state.map(model => model.locale),
       workspace_settings_input,
       {
+        dismiss: emit(CloseWorkspaceSettings),
         choose_default_mode: (channel, workspace, value) => {
           emit(WorkspaceDefaultModeChosen(channel, workspace, value))
         },
@@ -641,27 +1161,34 @@ pub fn boot() -> Unit {
         },
       },
     )
-    // `Val::view9` is rabbita's widest composition. Stable overlay pairs share
-    // one slot each without moving their state into the root model.
-    let skills_and_workspace_settings = @rabbita.Val::map2(
-      skills_html,
-      workspace_settings_html,
-      (skills, workspace_settings) => (skills, workspace_settings),
+    let project_source_html = @source_selector.component(
+      state.map(model => model.project_sources()),
+      id="project-source",
+      class="project-source-select",
+      @cmd.Emit(source => {
+        match source {
+          Device(channel) => emit(Ssh(Select(channel)))
+          Cloud => @cmd.none
+        }
+      }),
     )
-    let quick_open_and_context_menu = @rabbita.Val::map2(
+    let shell_overlays = @rabbita.Val::map3(
       quick_open_html,
-      context_menu_html,
-      (quick_open, context_menu) => (quick_open, context_menu),
+      selection_actions_html,
+      project_source_html,
+      (quick_open, selection_actions, project_source) => {
+        (quick_open, selection_actions, project_source)
+      },
     )
-    state.view9(
+    let shell = state.view9(
       terminal_html,
       transcript_html,
       right_panel_html,
       composer_html,
       codex_composer_html,
       sidebar_html,
-      quick_open_and_context_menu,
-      skills_and_workspace_settings,
+      shell_overlays,
+      workspace_settings_html,
       (
         model,
         terminal_html,
@@ -670,8 +1197,8 @@ pub fn boot() -> Unit {
         composer_html,
         codex_composer_html,
         sidebar_html,
-        quick_open_and_context_menu,
-        skills_and_workspace_settings,
+        shell_overlays,
+        workspace_settings_html,
       ) => {
         view(
           emit,
@@ -684,11 +1211,58 @@ pub fn boot() -> Unit {
           composer_html,
           codex_composer_html,
           sidebar_html,
-          quick_open_and_context_menu,
-          skills_and_workspace_settings,
+          shell_overlays,
+          workspace_settings_html,
+          native_sidebar~,
         )
       },
     )
+    let context_menu = @action_menu.context_component(
+      state.map(model => model.locale),
+      state.map(model => model.context_menu_input()),
+      {
+        open_link: url => emit(ExternalLinkClicked(url)),
+        open_external_link: url => open_external_link(emit, url),
+        open_file: path => emit(OpenFile(path)),
+        reveal_file: path => emit(RevealFile(path)),
+        share_file: path => emit(ShareFile(path)),
+        download_file: path => emit(DownloadFile(path)),
+        preview_file: path => emit(PreviewFile(path)),
+      },
+    )
+    let subagents = state
+      .map(model => (model.locale, model.cloud_subagents))
+      .map(input => cloud_subagents_dialog(emit, input.0, input.1))
+    let device = focused_device_value(state)
+    let api = api_settings_value(state, device)
+    let management = management_dialogs(state, device, api, emit)
+    let api_setup = state
+      .map(model => model.api_setup_open)
+      .switch_by(
+        open => {
+          if open {
+            api.map(input => Some(input))
+          } else {
+            @rabbita.Val::constant(None)
+          }
+        },
+        by=open => open.to_string(),
+      )
+      .view(input => {
+        @action_menu.content_region("api-setup", api_setup_modal(emit, input))
+      })
+    shell.view5(context_menu, subagents, management, api_setup, (
+      shell,
+      menu,
+      dialog,
+      management,
+      api_setup,
+    ) => {
+      @rui.theme(
+        style=["display:contents"],
+        @html.fragment([shell, menu, dialog, management, api_setup]),
+      )
+    })
   })
   app.mount("app")
 }

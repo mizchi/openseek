@@ -1,112 +1,40 @@
 name: Desktop
 
+# The browser packager reads Editor packages and assets, shared engine
+# protocols, and tool output views directly from this checkout.
 on:
-  push:
-    branches: [main]
-    paths:
-      - "desktop/**"
-      # The browser packager reads Editor MoonBit packages, styles, fonts, and
-      # Mermaid assets directly from this checkout.
-      - "editor/**"
-      # Desktop's browser frontend renders the shared engine event protocol
-      # and root-module tool output views.
-      - "protocol/**"
-      - "agent_tool/edit_diff/**"
-      - "agent_tool/read/**"
-      - "jsonrpc/**"
-      - "viz_export/**"
-      - "moon.mod"
-      - "moon.work"
-      - ".github/workflows/desktop.yml"
   pull_request:
     paths:
       - "desktop/**"
+      - "github_workspace/**"
+      - "connectors/**"
       - "editor/**"
+      - "indexeddb/**"
       - "protocol/**"
+      - "share/artifact/**"
       - "agent_tool/edit_diff/**"
-      - "agent_tool/read/**"
+      - "agent_tool/mbtx/html/**"
       - "jsonrpc/**"
       - "viz_export/**"
       - "moon.mod"
       - "moon.work"
       - ".github/workflows/desktop.yml"
+      - ".github/workflows/desktop-release.yml"
 
-# A newer PR head supersedes its older run. Keep main runs complete so every
-# relevant merged commit still receives Desktop E2E and packaging results.
+# Validate before merging; a newer PR head supersedes its older run.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 jobs:
-  desktop-package-windows:
-    name: desktop package (Windows ZIP)
-    runs-on: windows-latest
-    timeout-minutes: 60
-    permissions:
-      contents: read
-    defaults:
-      run:
-        shell: pwsh
-    steps:
-      - name: Checkout code
-        uses: actions/checkout@v5
+  # The Windows package job lives in desktop-windows.yml.
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Set up MSVC
-        uses: ilammy/msvc-dev-cmd@v1
-        with:
-          arch: x64
-
-      - name: Set up MoonBit
-        run: |
-          Invoke-RestMethod https://cli.moonbitlang.com/install/powershell.ps1 | Invoke-Expression
-          "$env:USERPROFILE\.moon\bin" >> $env:GITHUB_PATH
-
-      - name: Update MoonBit dependencies
-        run: moon update
-
-      - name: Cache Proton runtime
-        uses: actions/cache@v4
-        with:
-          path: |
-            ~/.proton/store
-            ~/.proton/helpers
-          key: proton-runtime-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/moon.mod') }}
-
-      - name: Cache MoonBit toolchain seed
-        uses: actions/cache@v4
-        with:
-          path: desktop/target/moonbit/cache
-          key: moonbit-seed-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('desktop/.moonbit-version') }}
-
-      - name: Assemble Proton CEF runtime
-        working-directory: desktop
-        run: |
-          $manifest = Get-Content moon.mod -Raw
-          if ($manifest -notmatch '"moonbit-community/proton@([^"]+)"') {
-            throw 'desktop/moon.mod does not pin Proton'
-          }
-          moonx "moonbit-community/proton_cli@$($Matches[1])" cef setup
-
-      - name: Build Windows ZIP
-        run: moon run ./desktop/package/windows --target native -- --target zip
-
-      - name: Upload Windows ZIP
-        uses: actions/upload-artifact@v4
-        with:
-          name: SeekMoon-windows-x64
-          path: desktop/dist/*.zip
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
-
-  desktop-e2e:
-    name: desktop e2e
-    runs-on: ubuntu-latest
+  # The window host is the only module that depends on Proton, so it builds in
+  # its own desktop/app/moon.work and is checked here rather than by the root
+  # workspace gates in ci.yml. Its other members are covered there.
+  desktop-app:
+    name: desktop app (Linux, native)
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
@@ -116,7 +44,100 @@ jobs:
 
       - name: Set up MoonBit
         run: |
-          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash
+          version="$(cat "$GITHUB_WORKSPACE/desktop/.moonbit-version")"
+          test -n "$version"
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash -s -- "$version"
+          echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
+
+      - name: Update MoonBit dependencies
+        working-directory: desktop/app
+        run: moon update
+
+      # Proton comes from the registry, so the version it is pinned to lives in
+      # desktop/app/moon.mod and nowhere else. Read it back here rather than
+      # repeating it, and reuse it for both the CEF cache key and the CLI.
+      - name: Resolve pinned Proton version
+        id: proton
+        run: |
+          version="$(sed -n 's/.*"moonbit-community\/proton@\([^"]*\)".*/\1/p' desktop/app/moon.mod)"
+          test -n "$version"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      # Restore an existing default-branch cache or this PR's merge-ref cache.
+      - name: Restore Proton runtime
+        id: cef-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.proton/store
+            ~/.proton/helpers
+          key: proton-runtime-${{ runner.os }}-${{ runner.arch }}-${{ steps.proton.outputs.version }}
+
+      # Proton's Linux prebuild queries GTK and X11 while producing its native
+      # link configuration. The shared libraries are on the runner image, but
+      # their pkg-config metadata and headers come from the development packages.
+      - name: Install Proton Linux dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes libgtk-3-dev libx11-dev
+
+      # `setup` installs the release-selected runtime and subprocess helper
+      # into Proton's user-level immutable store. Setup is idempotent after a
+      # cache hit.
+      - name: Assemble Proton CEF runtime
+        run: >-
+          moonx "moonbit-community/proton_cli@${{ steps.proton.outputs.version }}"
+          setup
+
+      # A cache miss is saved for subsequent runs of this PR. Merge-ref caches
+      # are isolated from main and other pull requests.
+      - name: Save Proton runtime
+        if: steps.cef-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.proton/store
+            ~/.proton/helpers
+          key: ${{ steps.cef-cache.outputs.cache-primary-key }}
+
+      # Moon path arguments select single packages, so list the host's own;
+      # keep this list in step with `app_packages` in desktop/justfile.
+      - name: Check, format, and test the window host
+        working-directory: desktop/app
+        run: |
+          packages=". internal/cdp internal/extension"
+          moon check $packages --target native --deny-warn
+          moon fmt --check $packages
+          moon info $packages
+          untracked_mbti="$(git ls-files --others --exclude-standard -- '*.mbti')"
+          if [ -n "$untracked_mbti" ] ||
+            ! git diff --quiet --ignore-blank-lines -- '*.mbti'; then
+            git status --short -- '*.mbti'
+            git diff --ignore-blank-lines -- '*.mbti'
+            exit 1
+          fi
+          moon test $packages --target native
+
+  # Run E2E for the workflow's full path scope, including shared packages and
+  # dependency pins, so their integration is checked before merging.
+  desktop-e2e:
+    name: desktop e2e
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    env:
+      # Keep this version in sync with desktop/e2e/package.json and its lockfile.
+      PLAYWRIGHT_IMAGE: mcr.microsoft.com/playwright:v1.60.0-noble
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v5
+
+      - name: Set up MoonBit
+        run: |
+          version="$(cat "$GITHUB_WORKSPACE/desktop/.moonbit-version")"
+          test -n "$version"
+          curl -fsSL https://cli.moonbitlang.com/install/unix.sh | bash -s -- "$version"
           echo "$HOME/.moon/bin" >> "$GITHUB_PATH"
 
       - name: Set up Node.js
@@ -130,52 +151,44 @@ jobs:
         working-directory: desktop
         run: moon update
 
-      - name: Resolve pinned Proton version
-        id: proton
-        run: |
-          version="$(sed -n 's/.*"moonbit-community\/proton@\([^"]*\)".*/\1/p' desktop/moon.mod)"
-          test -n "$version"
-          echo "version=$version" >> "$GITHUB_OUTPUT"
-
-      - name: Restore Proton runtime
-        uses: actions/cache/restore@v4
-        with:
-          path: |
-            ~/.proton/store
-            ~/.proton/helpers
-          key: proton-runtime-${{ runner.os }}-${{ runner.arch }}-${{ steps.proton.outputs.version }}
-
-      # Building the browser target still runs Proton's module prebuild, which
-      # queries Linux native link metadata before MoonBit compiles the JS code.
-      - name: Install Proton build dependencies
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes libgtk-3-dev libx11-dev
-
-      - name: Assemble Proton CEF runtime
-        working-directory: desktop
-        run: >-
-          moonx "moonbit-community/proton_cli@${{ steps.proton.outputs.version }}"
-          cef setup
-
       - name: Install E2E dependencies
         working-directory: desktop/e2e
         run: npm ci
 
-      - name: Install Chromium
-        working-directory: desktop/e2e
-        run: npx playwright install --with-deps chromium
+      - name: Pull preinstalled Playwright browsers
+        run: docker pull "$PLAYWRIGHT_IMAGE"
 
-      - name: Build Desktop browser application
+      - name: Build browser application and IndexedDB contracts
         working-directory: desktop
-        # The Moon entrypoint remains a compatibility CLI. CI can call the same
-        # build program directly because the job already prepared Proton.
-        run: node package/build.mjs browser
+        # The Moon entrypoint remains a compatibility CLI. The browser build
+        # never touches the window host, so CI calls the build program directly.
+        # Each isolated test page loads this bundle, so use the smaller
+        # production build instead of repeatedly transferring debug output.
+        run: |
+          node package/build.mjs browser --release
+          moon test ../indexeddb --target js --build-only --include-skipped
 
       - name: Run Desktop E2E tests
         working-directory: desktop/e2e
-        run: npm test
+        env:
+          OPENSEEK_DESKTOP_BROWSER_BASE_URL: http://127.0.0.1:5175
+        # Keep native compilation on the runner: the browser image has no C
+        # development toolchain. Tests reuse this server over the host network.
+        run: |
+          setsid moon run --target native --release ../../scripts/serve-static.mbtx ../dist/browser 5175 &
+          server_pid=$!
+          trap 'kill -- "-$server_pid" 2>/dev/null || true' EXIT
+          curl --fail --silent --retry 120 --retry-connrefused --retry-delay 1 \
+            --output /dev/null "$OPENSEEK_DESKTOP_BROWSER_BASE_URL/index.html"
+          docker run --rm --init --ipc=host --network host \
+            --env CI=true \
+            --env OPENSEEK_DESKTOP_BROWSER_BASE_URL \
+            --volume "$GITHUB_WORKSPACE:$GITHUB_WORKSPACE" \
+            --workdir "$GITHUB_WORKSPACE/desktop/e2e" \
+            "$PLAYWRIGHT_IMAGE" npm test
 
+      # Failed tests' screenshots and page snapshots are the only record of
+      # why they failed.
       - name: Upload Playwright report
         if: ${{ failure() }}
         uses: actions/upload-artifact@v4

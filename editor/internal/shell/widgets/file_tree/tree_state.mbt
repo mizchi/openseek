@@ -4,6 +4,7 @@
 /// has not been resolved yet; a resolve result is cached on the node and
 /// survives collapse/expand cycles. Nodes and their child vectors are immutable:
 /// every change rebuilds the path from the root, preserving prior snapshots.
+#derive(Eq)
 priv struct TreeNode {
   uri : @base_common.Uri
   name : String
@@ -11,19 +12,20 @@ priv struct TreeNode {
   children : @vec.Vector[TreeNode]?
   expanded : Bool
   resolve_failed : Bool
-} derive(Eq)
+}
 
 ///|
+#derive(Eq)
 priv struct FileTreeModel {
   root : TreeNode?
   selected : @base_common.Uri?
   pending_reveal : @base_common.Uri?
-} derive(Eq)
+}
 
 ///|
 priv struct TreeRow {
   node : TreeNode
-  depth : Int
+  depth : Int32
 }
 
 ///|
@@ -80,8 +82,8 @@ fn TreeNode::from_stats(
 fn workspace_stat_compare(
   left : @workspace.WorkspaceStat,
   right : @workspace.WorkspaceStat,
-) -> Int {
-  fn entry_rank(stat : @workspace.WorkspaceStat) -> Int {
+) -> Int32 {
+  fn entry_rank(stat : @workspace.WorkspaceStat) -> Int32 {
     guard stat.kind is File else { return 0 }
     match stat.name {
       "README" | [.. "README.", ..] => -3
@@ -90,7 +92,7 @@ fn workspace_stat_compare(
       _ => 0
     }
   }
-  fn kind_rank(kind : @workspace.WorkspaceEntryKind) -> Int {
+  fn kind_rank(kind : @workspace.WorkspaceEntryKind) -> Int32 {
     match kind {
       Directory => 0
       File => 1
@@ -191,19 +193,15 @@ fn TreeNode::ancestor_uris(
 ) -> Array[@base_common.Uri]? {
   let root_raw = self.uri.to_string()
   let target_raw = target.to_string()
-  if !target_raw.has_prefix("\{root_raw}/") {
+  guard target_raw.strip_prefix("\{root_raw}/") is Some(relative_view) else {
     return None
   }
-  let relative = target_raw[root_raw.length() + 1:].to_owned()
+  let relative = relative_view
   let ancestors : Array[@base_common.Uri] = []
   let mut prefix = root_raw
-  let segments = []
-  for segment_view in relative.split("/") {
-    let segment = segment_view.to_owned()
-    if segment != "" {
-      segments.push(segment)
-    }
-  }
+  let segments = [
+    for segment in relative.split("/") if segment != "" => segment
+  ]
   for i in 0..<(segments.length() - 1) {
     prefix = "\{prefix}/\{segments[i]}"
     // `prefix` extends the canonical form of a valid URI with path
@@ -219,7 +217,7 @@ fn TreeNode::ancestor_uris(
 fn TreeNode::reveal_ancestors(
   self : TreeNode,
   ancestors : ArrayView[@base_common.Uri],
-  index : Int,
+  index : Int32,
 ) -> (TreeNode, RevealStep) {
   if index == ancestors.length() {
     return match self.children {
@@ -278,7 +276,7 @@ fn TreeNode::visible_rows(self : TreeNode) -> Array[TreeRow] {
 fn TreeNode::push_rows(
   self : TreeNode,
   rows : Array[TreeRow],
-  depth : Int,
+  depth : Int32,
 ) -> Unit {
   rows.push({ node: self, depth, })
   if self.kind == Directory && self.expanded {

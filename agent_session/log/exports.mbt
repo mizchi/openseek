@@ -12,12 +12,13 @@
 /// individual lines that failed to decode; `partial_tail` is true when the
 /// final line looked like a half-written record from a process that exited
 /// mid-append.
+#derive(Eq, Debug)
 pub(all) struct ParsedLog {
   header : SessionFileHeader?
   events : Array[@agent_session.SessionEvent]
   errors : Array[LineError]
   partial_tail : Bool
-} derive(Eq, Debug)
+}
 
 ///|
 /// Parse a session file into a header record and typed `SessionEvent`s,
@@ -36,7 +37,7 @@ pub fn parse_events(text : String) -> ParsedLog {
   // The one policy for a line that does not decode: an unterminated final
   // line is a torn tail; anything else is a recorded per-line error.
   fn note_bad_line(
-    line_number : Int,
+    line_number : Int32,
     line : String,
     torn : Bool,
     message : String,
@@ -63,7 +64,7 @@ pub fn parse_events(text : String) -> ParsedLog {
         continue
       }
     }
-    if may_be_header && parse_header(json) is Some(parsed_header) {
+    if may_be_header && classify_header(json) is Header(parsed_header) {
       header = Some(parsed_header)
       continue
     }
@@ -77,9 +78,3 @@ pub fn parse_events(text : String) -> ParsedLog {
   }
   { header, events, errors, partial_tail, }
 }
-
-///|
-pub extend ParsedLog with Debug::{to_repr}
-
-///|
-pub extend ParsedLog with Eq::{equal, not_equal}

@@ -4,6 +4,11 @@
 /// policy remains product code in `install_markdown_dom`.
 extern "js" fn install_markdown_test_dom() -> Unit =
   #| () => {
+  #|   // rabbita reads DOM collections through `item(index)`, so the fake ones
+  #|   // are arrays carrying that method rather than bare arrays.
+  #|   const collection = (items) => Object.assign(items, {
+  #|     item: (index) => items[index] ?? null,
+  #|   });
   #|   const voidTags = new Set(["AREA", "BASE", "BR", "COL", "EMBED", "HR", "IMG", "INPUT", "LINK", "META", "PARAM", "SOURCE", "TRACK", "WBR"]);
   #|   const decode = (value) => value
   #|     .replaceAll("&quot;", "\"")
@@ -68,7 +73,7 @@ extern "js" fn install_markdown_test_dom() -> Unit =
   #|         }
   #|       };
   #|       visit(this);
-  #|       return result;
+  #|       return collection(result);
   #|     }
   #|     get textContent() { return this.childNodes.map((child) => child.textContent).join(""); }
   #|   }
@@ -126,7 +131,7 @@ extern "js" fn install_markdown_test_dom() -> Unit =
   #|     removeAttribute(name) { this.attributes.delete(name.toLowerCase()); }
   #|     remove() { this.parentNode?.removeChild(this); }
   #|     set innerHTML(value) { parseInto(this.tagName === "TEMPLATE" ? this.content : this, value, this.ownerDocument); }
-  #|     get children() { return this.childNodes.filter((child) => child.nodeType === 1); }
+  #|     get children() { return collection(this.childNodes.filter((child) => child.nodeType === 1)); }
   #|   }
   #|
   #|   class FakeDocument extends FakeTree {
@@ -150,7 +155,10 @@ extern "js" fn install_markdown_test_dom() -> Unit =
 extern "js" fn markdown_test_target() -> @rdom.Element = "() => document.createElement('div')"
 
 ///|
-extern "js" fn markdown_test_count(target : @rdom.Element, tag : String) -> Int = "(target, tag) => target.querySelectorAll(tag).length"
+extern "js" fn markdown_test_count(
+  target : @rdom.Element,
+  tag : String,
+) -> Int32 = "(target, tag) => target.querySelectorAll(tag).length"
 
 ///|
 extern "js" fn markdown_test_find_text(
@@ -164,7 +172,7 @@ extern "js" fn markdown_test_find_text(
 extern "js" fn markdown_test_at(
   target : @rdom.Element,
   tag : String,
-  index : Int,
+  index : Int32,
 ) -> @rdom.Element = "(target, tag, index) => target.querySelectorAll(tag)[index]"
 
 ///|
@@ -180,7 +188,7 @@ extern "js" fn markdown_test_text_content(element : @rdom.Element) -> String = "
 extern "js" fn markdown_test_listener_count(
   element : @rdom.Element,
   event_type : String,
-) -> Int = "(element, type) => element.listenerCount(type)"
+) -> Int32 = "(element, type) => element.listenerCount(type)"
 
 ///|
 extern "js" fn markdown_test_set_class(
@@ -198,7 +206,7 @@ extern "js" fn markdown_test_same_element(
 extern "js" fn markdown_test_dispatch_mouse(
   element : @rdom.Element,
   event_type : String,
-  button : Int,
+  button : Int32,
 ) -> Bool =
   #| (element, type, button) => {
   #|   const event = new Event(type, { cancelable: true });
@@ -225,11 +233,11 @@ extern "js" fn markdown_test_dispatch_load(element : @rdom.Element) -> Unit = "(
 ///|
 extern "js" fn markdown_test_dispatch_vertical_wheel(
   element : @rdom.Element,
-  delta_y : Int,
-  scroll_top : Int,
-  client_height : Int,
-  scroll_height : Int,
-) -> Int =
+  delta_y : Int32,
+  scroll_top : Int32,
+  client_height : Int32,
+  scroll_height : Int32,
+) -> Int32 =
   #| (element, deltaY, scrollTop, clientHeight, scrollHeight) => {
   #|   for (const [name, value] of Object.entries({
   #|     scrollLeft: 0,
@@ -366,17 +374,17 @@ extern "js" fn markdown_test_flush_mermaid_microtasks() -> Unit =
   #| }
 
 ///|
-extern "js" fn markdown_test_mermaid_load_count() -> Int = "() => globalThis.__moonbitMarkdownMermaidTestState.urls.length"
+extern "js" fn markdown_test_mermaid_load_count() -> Int32 = "() => globalThis.__moonbitMarkdownMermaidTestState.urls.length"
 
 ///|
-extern "js" fn markdown_test_mermaid_url(index : Int) -> String = "(index) => globalThis.__moonbitMarkdownMermaidTestState.urls[index] ?? ''"
+extern "js" fn markdown_test_mermaid_url(index : Int32) -> String = "(index) => globalThis.__moonbitMarkdownMermaidTestState.urls[index] ?? ''"
 
 ///|
-extern "js" fn markdown_test_mermaid_initialize_count() -> Int = "() => globalThis.__moonbitMarkdownMermaidTestState.initializations.length"
+extern "js" fn markdown_test_mermaid_initialize_count() -> Int32 = "() => globalThis.__moonbitMarkdownMermaidTestState.initializations.length"
 
 ///|
 extern "js" fn markdown_test_mermaid_config_string(
-  index : Int,
+  index : Int32,
   field : String,
 ) -> String =
   #| (index, field) => {
@@ -386,7 +394,7 @@ extern "js" fn markdown_test_mermaid_config_string(
 
 ///|
 extern "js" fn markdown_test_mermaid_config_bool(
-  index : Int,
+  index : Int32,
   field : String,
 ) -> Bool =
   #| (index, field) =>
@@ -394,7 +402,7 @@ extern "js" fn markdown_test_mermaid_config_bool(
 
 ///|
 extern "js" fn markdown_test_mermaid_config_has_secure(
-  index : Int,
+  index : Int32,
   field : String,
 ) -> Bool =
   #| (index, field) => {
@@ -403,22 +411,22 @@ extern "js" fn markdown_test_mermaid_config_has_secure(
   #| }
 
 ///|
-extern "js" fn markdown_test_mermaid_render_count() -> Int = "() => globalThis.__moonbitMarkdownMermaidTestState.renders.length"
+extern "js" fn markdown_test_mermaid_render_count() -> Int32 = "() => globalThis.__moonbitMarkdownMermaidTestState.renders.length"
 
 ///|
-extern "js" fn markdown_test_mermaid_render_id(index : Int) -> String = "(index) => globalThis.__moonbitMarkdownMermaidTestState.renders[index]?.id ?? ''"
+extern "js" fn markdown_test_mermaid_render_id(index : Int32) -> String = "(index) => globalThis.__moonbitMarkdownMermaidTestState.renders[index]?.id ?? ''"
 
 ///|
-extern "js" fn markdown_test_mermaid_render_source(index : Int) -> String = "(index) => globalThis.__moonbitMarkdownMermaidTestState.renders[index]?.source ?? ''"
+extern "js" fn markdown_test_mermaid_render_source(index : Int32) -> String = "(index) => globalThis.__moonbitMarkdownMermaidTestState.renders[index]?.source ?? ''"
 
 ///|
-extern "js" fn markdown_test_mermaid_render_theme(index : Int) -> String = "(index) => globalThis.__moonbitMarkdownMermaidTestState.renders[index]?.theme ?? ''"
+extern "js" fn markdown_test_mermaid_render_theme(index : Int32) -> String = "(index) => globalThis.__moonbitMarkdownMermaidTestState.renders[index]?.theme ?? ''"
 
 ///|
-extern "js" fn markdown_test_mermaid_bind_count() -> Int = "() => globalThis.__moonbitMarkdownMermaidTestState.binds.length"
+extern "js" fn markdown_test_mermaid_bind_count() -> Int32 = "() => globalThis.__moonbitMarkdownMermaidTestState.binds.length"
 
 ///|
-extern "js" fn markdown_test_mermaid_pending_render_count() -> Int = "() => globalThis.__moonbitMarkdownMermaidTestState.pendingRenders.length"
+extern "js" fn markdown_test_mermaid_pending_render_count() -> Int32 = "() => globalThis.__moonbitMarkdownMermaidTestState.pendingRenders.length"
 
 ///|
 extern "js" fn markdown_test_install_mermaid_id_collisions() -> Unit =
@@ -456,7 +464,7 @@ extern "js" fn markdown_test_resolve_next_mermaid_render() -> Unit =
 ///|
 extern "js" fn markdown_test_count_mermaid_wrappers(
   target : @rdom.Element,
-) -> Int =
+) -> Int32 =
   #| target => target.querySelectorAll("div").filter((element) => {
   #|   const classes = (element.getAttribute("class") || "").split(/\s+/);
   #|   return classes.includes("moonbit-viewer-markdown-diagram") &&
@@ -466,7 +474,7 @@ extern "js" fn markdown_test_count_mermaid_wrappers(
 ///|
 extern "js" fn markdown_test_mermaid_wrapper_at(
   target : @rdom.Element,
-  index : Int,
+  index : Int32,
 ) -> @rdom.Element =
   #| (target, index) => target.querySelectorAll("div").filter((element) => {
   #|   const classes = (element.getAttribute("class") || "").split(/\s+/);
@@ -477,7 +485,7 @@ extern "js" fn markdown_test_mermaid_wrapper_at(
 ///|
 extern "js" fn markdown_test_count_tokenized_fallbacks(
   target : @rdom.Element,
-) -> Int =
+) -> Int32 =
   #| target => target.querySelectorAll("div").filter((element) => {
   #|   const classes = (element.getAttribute("class") || "").split(/\s+/);
   #|   return classes.includes("monaco-tokenized-source");
@@ -894,7 +902,7 @@ test "Mermaid load and syntax failures keep fallback and retry cleanly" {
   install_markdown_test_dom()
   let load_mermaid_loader = markdown_test_mermaid_loader("reject", "resolve")
   let load_target = markdown_test_target()
-  let load_size_changes = Ref(0)
+  let mut load_size_changes = 0
   let load_failure = render_markdown_with_mermaid_loader(
     (
       #|```mermaid
@@ -905,7 +913,7 @@ test "Mermaid load and syntax failures keep fallback and retry cleanly" {
     load_mermaid_loader,
     options=MarkdownRenderOptions(
       code_block_renderer=markdown_test_render_code_block,
-      on_size_changed=() => load_size_changes.val += 1,
+      on_size_changed=() => load_size_changes += 1,
       mermaid_theme=Light,
     ),
     target=load_target,
@@ -915,7 +923,7 @@ test "Mermaid load and syntax failures keep fallback and retry cleanly" {
   assert_eq(markdown_test_mermaid_render_count(), 0)
   assert_eq(markdown_test_count(load_target, "svg"), 0)
   assert_eq(markdown_test_count_tokenized_fallbacks(load_target), 1)
-  assert_eq(load_size_changes.val, 0)
+  assert_eq(load_size_changes, 0)
 
   // A rejected module promise is evicted, so the same loader identity can
   // succeed when a later theme rerender retries it.
@@ -926,12 +934,12 @@ test "Mermaid load and syntax failures keep fallback and retry cleanly" {
   assert_eq(markdown_test_mermaid_render_count(), 1)
   assert_eq(markdown_test_mermaid_render_theme(0), "dark")
   assert_eq(markdown_test_count(load_target, "svg"), 1)
-  assert_eq(load_size_changes.val, 1)
+  assert_eq(load_size_changes, 1)
   load_failure.dispose.dispose()
 
   let syntax_mermaid_loader = markdown_test_mermaid_loader("resolve", "reject")
   let syntax_target = markdown_test_target()
-  let syntax_size_changes = Ref(0)
+  let mut syntax_size_changes = 0
   let syntax_failure = render_markdown_with_mermaid_loader(
     (
       #|```mermaid
@@ -941,7 +949,7 @@ test "Mermaid load and syntax failures keep fallback and retry cleanly" {
     syntax_mermaid_loader,
     options=MarkdownRenderOptions(
       code_block_renderer=markdown_test_render_code_block,
-      on_size_changed=() => syntax_size_changes.val += 1,
+      on_size_changed=() => syntax_size_changes += 1,
       mermaid_theme=Light,
     ),
     target=syntax_target,
@@ -951,7 +959,7 @@ test "Mermaid load and syntax failures keep fallback and retry cleanly" {
   assert_eq(markdown_test_mermaid_render_count(), 1)
   assert_eq(markdown_test_count(syntax_target, "svg"), 0)
   assert_eq(markdown_test_count_tokenized_fallbacks(syntax_target), 1)
-  assert_eq(syntax_size_changes.val, 0)
+  assert_eq(syntax_size_changes, 0)
 
   // A render rejection does not poison either the module cache or render
   // queue; the next request uses the cached module and succeeds.
@@ -963,7 +971,7 @@ test "Mermaid load and syntax failures keep fallback and retry cleanly" {
   assert_eq(markdown_test_mermaid_render_count(), 2)
   assert_eq(markdown_test_mermaid_render_theme(1), "dark")
   assert_eq(markdown_test_count(syntax_target, "svg"), 1)
-  assert_eq(syntax_size_changes.val, 1)
+  assert_eq(syntax_size_changes, 1)
   syntax_failure.dispose.dispose()
 }
 
@@ -972,7 +980,7 @@ test "target reuse and dispose reject late Mermaid render commits" {
   install_markdown_test_dom()
   let mermaid_loader = markdown_test_mermaid_loader("resolve", "defer")
   let target = markdown_test_target()
-  let first_size_changes = Ref(0)
+  let mut first_size_changes = 0
   let first = render_markdown_with_mermaid_loader(
     (
       #|```mermaid
@@ -983,7 +991,7 @@ test "target reuse and dispose reject late Mermaid render commits" {
     mermaid_loader,
     options=MarkdownRenderOptions(
       code_block_renderer=markdown_test_render_code_block,
-      on_size_changed=() => first_size_changes.val += 1,
+      on_size_changed=() => first_size_changes += 1,
       mermaid_theme=Light,
     ),
     target~,
@@ -992,7 +1000,7 @@ test "target reuse and dispose reject late Mermaid render commits" {
   assert_eq(markdown_test_mermaid_pending_render_count(), 1)
   let first_wrapper = markdown_test_mermaid_wrapper_at(target, 0)
 
-  let second_size_changes = Ref(0)
+  let mut second_size_changes = 0
   let second = render_markdown_with_mermaid_loader(
     (
       #|```mermaid
@@ -1003,7 +1011,7 @@ test "target reuse and dispose reject late Mermaid render commits" {
     mermaid_loader,
     options=MarkdownRenderOptions(
       code_block_renderer=markdown_test_render_code_block,
-      on_size_changed=() => second_size_changes.val += 1,
+      on_size_changed=() => second_size_changes += 1,
       mermaid_theme=Dark,
     ),
     target~,
@@ -1017,7 +1025,7 @@ test "target reuse and dispose reject late Mermaid render commits" {
   assert_eq(markdown_test_mermaid_pending_render_count(), 1)
   markdown_test_resolve_next_mermaid_render()
   markdown_test_flush_mermaid_microtasks()
-  assert_eq(first_size_changes.val, 0)
+  assert_eq(first_size_changes, 0)
   assert_eq(markdown_test_count(target, "svg"), 0)
   assert_eq(markdown_test_mermaid_pending_render_count(), 1)
 
@@ -1025,7 +1033,7 @@ test "target reuse and dispose reject late Mermaid render commits" {
   // drained.
   markdown_test_resolve_next_mermaid_render()
   markdown_test_flush_mermaid_microtasks()
-  assert_eq(second_size_changes.val, 1)
+  assert_eq(second_size_changes, 1)
   assert_eq(markdown_test_count(target, "svg"), 1)
   assert_eq(markdown_test_mermaid_bind_count(), 1)
   assert_eq(markdown_test_mermaid_render_count(), 2)
@@ -1033,7 +1041,7 @@ test "target reuse and dispose reject late Mermaid render commits" {
     markdown_test_mermaid_render_id(0) == markdown_test_mermaid_render_id(1),
   )
 
-  let third_size_changes = Ref(0)
+  let mut third_size_changes = 0
   let third = render_markdown_with_mermaid_loader(
     (
       #|```mermaid
@@ -1044,7 +1052,7 @@ test "target reuse and dispose reject late Mermaid render commits" {
     mermaid_loader,
     options=MarkdownRenderOptions(
       code_block_renderer=markdown_test_render_code_block,
-      on_size_changed=() => third_size_changes.val += 1,
+      on_size_changed=() => third_size_changes += 1,
       mermaid_theme=Light,
     ),
     target~,
@@ -1055,7 +1063,7 @@ test "target reuse and dispose reject late Mermaid render commits" {
   third.dispose.dispose()
   markdown_test_resolve_next_mermaid_render()
   markdown_test_flush_mermaid_microtasks()
-  assert_eq(third_size_changes.val, 0)
+  assert_eq(third_size_changes, 0)
   assert_eq(markdown_test_count(target, "svg"), 0)
   assert_eq(markdown_test_count_tokenized_fallbacks(target), 1)
   assert_eq(markdown_test_mermaid_bind_count(), 1)

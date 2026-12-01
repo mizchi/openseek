@@ -2,7 +2,7 @@
 struct DevServerConfig {
   root : String
   host : String
-  port : Int
+  port : Int32
   asset_dir : String
   moon_command : String
   /// Directory subtree the repository picker may browse and switch to.
@@ -12,7 +12,7 @@ struct DevServerConfig {
 }
 
 ///|
-async fn main {
+fn main {
   let config = parse_args(@env.args()[1:])
   @host.run_native_editor_server(
     config.root,
@@ -75,8 +75,8 @@ fn parse_args(args : ArrayView[String]) -> DevServerConfig {
 }
 
 ///|
-fn parse_port(value : String, fallback : Int) -> Int {
-  @string.parse_int(value, base=10) catch {
+fn parse_port(value : String, fallback : Int32) -> Int32 {
+  @string.parse_int(value, radix=10) catch {
     _ => fallback
   }
 }

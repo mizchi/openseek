@@ -1,8 +1,8 @@
 # OpenSeek Agent Session Store
 
-`bobzhang/openseek/agent_session/store` is the native filesystem persistence
+`moonbitlang/openseek/agent_session/store` is the native filesystem persistence
 layer for typed OpenSeek sessions. It wraps `agent_session.Session` with the
-filesystem rules needed to save, resume, list, and compact durable
+filesystem rules needed to save, resume, list, compact, and fork durable
 conversations.
 
 The package is native-only because it uses `moonbitlang/async/fs` for files,
@@ -23,6 +23,11 @@ Each session lives under:
 line is a header record (`{"version":1,"id":...,"system_prompt":...}`) and
 every following line is one typed `SessionEvent`. Events are append-only.
 Loading replays the event lines into an immutable `agent_session.Session`.
+Message `content` is written as a string for one text part, and as an ordered
+array for all other content, including images. Loading accepts both forms,
+including files mixing strings and arrays.
+Normal append leaves existing complete lines unchanged; full snapshot writes
+and torn-tail repair use the same string-or-array encoding.
 The file name carries the session id so files collected out of their
 directories — for cross-session visualization or comparison — stay
 self-naming.
@@ -40,12 +45,17 @@ let store = @store.SessionStore(".openseek")
 
 store.create(session) // create or replace a complete session
 let session = store.load(@agent_session.SessionId("demo"))
-let session = store.append(session, User(UserMessage("hello")))
+let session = store.append(session, User(UserMessage(Content([Text("hello")]))))
 let session = store.compact(
   session,
   content="summary text",
   from_sequence=1,
   to_sequence=20,
+)
+let fork = store.fork(
+  session.id(),
+  @agent_session.SessionId("another-way"),
+  system_prompt="system prompt for another-way",
 )
 ```
 
@@ -93,7 +103,7 @@ async test "create and load a complete session" {
         SessionId("demo"),
         system_prompt="system",
       )
-      .append(User(UserMessage("hello")))
+      .append(User(UserMessage(Content([Text("hello")]))))
       .append(Terminal(Finished("done")))
 
     store.create(session)
@@ -109,7 +119,7 @@ async test "create and load a complete session" {
         #|      {
         #|        sequence: 1,
         #|        ts: 0,
-        #|        item: User({ content: "hello", submission_id: None }),
+        #|        item: User({ content: Content([Text("hello")]), submission_id: None }),
         #|      },
         #|      { sequence: 2, ts: 0, item: Terminal(Finished("done")) },
         #|    ]>,
@@ -127,9 +137,13 @@ async test "create and load a complete session" {
 running. It returns the new in-memory session value, so callers should keep using
 the returned session for the next append.
 
-The store stamps appended events with the current wall clock. For documentation,
-the example snapshots the model projection rather than raw events, keeping the
-example stable while still showing the resumed conversation shape.
+The store stamps appended events with the current wall clock. To keep the
+example stable, these snapshots show projected `ChatMessage` values rather than
+stored events, while still showing the resumed conversation shape.
+`content` wraps an ordered array of parts: plain text has one `Text` element,
+while multimodal requests interleave text and images in the same array.
+Use `content.text()` when an assertion concerns all text rather than part shape.
+Single text parts serialize as strings; other content serializes as arrays.
 
 ```mbt check
 ///|
@@ -142,7 +156,10 @@ async test "append saves progress and load resumes it" {
     )
 
     store.create(session)
-    let session = store.append(session, User(UserMessage("inspect README")))
+    let session = store.append(
+      session,
+      User(UserMessage(Content([Text("inspect README")]))),
+    )
     ignore(store.append(session, Terminal(Finished("done"))))
 
     let loaded = store.load(SessionId("demo"))
@@ -152,19 +169,19 @@ async test "append saves progress and load resumes it" {
         #|[
         #|  {
         #|    role: System,
-        #|    content: "system",
+        #|    content: Content([Text("system")]),
         #|    tool_calls: [],
         #|    reasoning_content: None,
         #|  },
         #|  {
         #|    role: User,
-        #|    content: "inspect README",
+        #|    content: Content([Text("inspect README")]),
         #|    tool_calls: [],
         #|    reasoning_content: None,
         #|  },
         #|  {
         #|    role: Assistant,
-        #|    content: "done",
+        #|    content: Content([Text("done")]),
         #|    tool_calls: [],
         #|    reasoning_content: None,
         #|  },
@@ -190,8 +207,10 @@ async test "append rejects a stale in-memory session" {
     )
 
     store.create(session)
-    ignore(store.append(session, User(UserMessage("first"))))
-    let result = try store.append(session, User(UserMessage("stale"))) catch {
+    ignore(store.append(session, User(UserMessage(Content([Text("first")])))))
+    let result = try
+      store.append(session, User(UserMessage(Content([Text("stale")]))))
+    catch {
       error => "error: \{error}".contains("stale session snapshot")
     } noraise {
       _ => false
@@ -222,7 +241,7 @@ async test "compact appends a durable summary" {
         SessionId("demo"),
         system_prompt="system",
       )
-      .append(User(UserMessage("old user")))
+      .append(User(UserMessage(Content([Text("old user")]))))
       .append(Assistant(AssistantMessage("old assistant")))
 
     store.create(session)
@@ -242,19 +261,75 @@ async test "compact appends a durable summary" {
         #|[
         #|  {
         #|    role: System,
-        #|    content: "system",
+        #|    content: Content([Text("system")]),
         #|    tool_calls: [],
         #|    reasoning_content: None,
         #|  },
         #|  {
         #|    role: User,
-        #|    content: "[conversation summary]\nsource_events=1..2\nold user and assistant discussed README",
+        #|    content: Content([Text("[conversation summary]\nsource_events=1..2\nold user and assistant discussed README")]),
         #|    tool_calls: [],
         #|    reasoning_content: None,
         #|  },
         #|]
       ),
     )
+  })
+}
+```
+
+## Fork
+
+`fork` copies a session into a new session that continues on its own. The copy
+is `Session::fork` of the durable log: every turn that has ended, plus what was
+recorded between turns since, and never a turn still in flight — so forking a
+session another process is running is safe. `through` stops the copy at the
+end of an earlier turn instead. The source's display title is copied; its
+prediction, job logs, scratch files, and sub-run sessions are not.
+
+Nothing records which session a fork came from, so what the copied history
+names relative to its session is looked up under the fork. A `review` result
+names its sub-run as `sr-N`, and readers find that transcript at
+`<session>-sr-N`: in a fork the link is dead, and once the fork has run its
+own `sr-N` it leads to that run instead.
+
+The system prompt is not copied. A prompt names the session's scratch
+directory, which is a different directory for the fork, so `system_prompt` is
+required: the caller passes the prompt a new session in the fork's environment
+would get. The fork's first request therefore does not reuse the source's
+cached prefix past the point where the two prompts differ.
+
+The new id must not exist — not even as a directory without a session file,
+which could hold another session's leftover title or scratch files. The write
+happens under the new session's exclusive lock, so a fork never replaces a
+session and two forks to one new id cannot both succeed.
+
+```mbt check
+///|
+async test "fork continues from the last finished turn" {
+  @vfs.with_tmpdir(prefix="openseek-store-readme-fork-", root => {
+    let store = @store.SessionStore(root)
+    let session = @agent_session.Session(
+        SessionId("demo"),
+        system_prompt="system",
+      )
+      .append(User(UserMessage(Content([Text("fix the parser")]))))
+      .append(Terminal(Finished("fixed")))
+      .append(User(UserMessage(Content([Text("now the lexer")]))))
+    store.create(session)
+
+    let fork = store.fork(
+      SessionId("demo"),
+      SessionId("another-way"),
+      system_prompt="system for another-way",
+    )
+    debug_inspect(
+      (fork.id().value(), fork.system_prompt(), fork.last_sequence()),
+      content=(
+        #|("another-way", "system for another-way", 2)
+      ),
+    )
+    debug_inspect(store.load(SessionId("demo")).last_sequence(), content="3")
   })
 }
 ```

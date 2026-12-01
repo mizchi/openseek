@@ -94,7 +94,7 @@ fn State::committed_child_path(self : State, raw : String) -> String? {
   // DriveList proves Windows semantics. A directory shaped like `/c:/...`
   // may instead be a legal POSIX path, so its identity stays case-sensitive.
   let case_insensitive = self.location is Some(DriveList)
-  let key = fn(path : String) -> String {
+  let key : (String) -> String = path => {
     if case_insensitive {
       path.to_lower()
     } else {
@@ -132,7 +132,7 @@ fn State::selected_path_suggestion(self : State) -> String? {
 }
 
 ///|
-fn State::move_path_selection(self : State, delta : Int) -> State {
+fn State::move_path_selection(self : State, delta : Int32) -> State {
   guard !self.path_filter().is_empty() else { return self }
   let count = self.visible_entries().length()
   guard count > 0 else { return self }

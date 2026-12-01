@@ -7,62 +7,78 @@
 /// ceiling. The full reply and counts stay available; users reveal additional
 /// matching lines explicitly instead of constructing tens of thousands of
 /// nodes in one render.
-const InitialVisibleSearchLines : Int = 500
+const InitialVisibleSearchLines : Int32 = 500
 
 ///|
-const VisibleSearchLineStep : Int = 500
+const VisibleSearchLineStep : Int32 = 500
 
 ///|
+#derive(Eq)
 enum Phase {
   Idle
   Debouncing
   Loading
   Ready
-  Failed(code~ : String, message~ : String)
-} derive(Eq, Debug)
+  Failed(code~ : String, message~ : RequestFailure)
+}
 
 ///|
 /// One of the two Search engines, modeled on semgrep's search modes: plain
-/// text search runs the Host's bundled ripgrep; semantic search runs
+/// text search runs cli/rg (ripgrep ported to MoonBit) through moonx; semantic search runs
 /// moongrep's structural MoonBit code patterns.
+#derive(Eq, Debug)
 enum Mode {
   Text
   Semantic
-} derive(Eq, Debug)
+}
 
 ///|
+#derive(Eq, Debug)
 enum PatternRepairPhase {
   PatternRepairIdle
-  PatternRepairComposer
   PatternRepairRequested
-  PatternRepairPreview
+  PatternRepairInputRequired
+  PatternRepairUnavailable
+  PatternRepairTimedOut
+  PatternRepairValidationFailed
   PatternRepairFailed
-} derive(Eq, Debug)
+}
 
 ///|
+#derive(Eq)
 struct TextSearchState {
   query : String
   regex : Bool
   case_sensitive : Bool
   whole_word : Bool
   matches : Array[@protocol.TextSearchMatch]
-} derive(Eq)
+}
 
 ///|
+#derive(Eq)
 struct SemanticSearchState {
   patterns : Array[String]
   hits : Array[@protocol.SemanticSearchHit]
   partial : Bool
-} derive(Eq)
+}
 
 ///|
+#derive(Eq)
 struct SearchResultSummary {
-  match_count : Int
-  file_count : Int
+  match_count : Int32
+  file_count : Int32
   limit_hit : Bool
-} derive(Eq)
+}
 
 ///|
+#derive(Eq, Debug)
+pub(all) enum SemanticResultFilter {
+  AllSemanticResults
+  SelectedSemanticResults
+}
+
+///|
+#derive(Eq)
 struct Page {
   mode : Mode
   text : TextSearchState
@@ -70,27 +86,33 @@ struct Page {
   details_open : Bool
   include_glob : String
   exclude_glob : String
-  match_count : Int
-  file_count : Int
+  match_count : Int32
+  file_count : Int32
   limit_hit : Bool
   collapsed : Map[String, Bool]
-  visible_lines : Int
+  // Copy before changing membership so earlier state snapshots stay intact.
+  selected : Set[String]
+  semantic_selection_revision : Int32
+  semantic_filter : SemanticResultFilter
+  visible_lines : Int32
   phase : Phase
   pattern_repair_phase : PatternRepairPhase
   pattern_repair_message : String?
+  /// A rejected candidate is retained for diagnosis, but is never applied to
+  /// the active semantic pattern.
   pattern_repair_candidate : String?
-  pattern_repair_validation_status : String?
-  pattern_repair_instruction : String
-  generation : Int
-  delay_ms : Int
-} derive(Eq)
+  pattern_repair_trace : Array[String]
+  generation : Int32
+  delay_ms : Int32
+}
 
 ///|
 /// The workspace-search matches that belong on one open editor model. The
 /// ranges are the complete retained result set for the file.
+#derive(Eq, Debug)
 struct EditorHighlights {
   ranges : Array[@common.Range]
-} derive(Eq, Debug)
+}
 
 ///|
 pub fn EditorHighlights::ranges(
@@ -100,10 +122,11 @@ pub fn EditorHighlights::ranges(
 }
 
 ///|
+#derive(Eq)
 struct State {
   page : Page
-  generation : Int
-} derive(Eq)
+  generation : Int32
+}
 
 ///|
 pub fn State::empty() -> State {
@@ -111,17 +134,72 @@ pub fn State::empty() -> State {
 }
 
 ///|
+/// The semantic hits currently selected in the Search explorer as one
+/// composer mention, or `None` when nothing is selected.
+pub fn State::selected_semantic_reference(
+  self : State,
+  root : String,
+) -> @mention_context.SemanticSearchReference? {
+  let page = self.page
+  let matches = selected_semantic_hits(page.semantic.hits, page.selected)
+  guard !matches.is_empty() else { return None }
+  let patterns = page.semantic.patterns.filter(pattern => {
+    !pattern.trim().is_empty()
+  })
+  Some({
+    // The root is payload data; keeping it out of the snapshot id avoids
+    // serializing the same absolute path twice in the mention envelope.
+    id: "semantic-search-\{page.generation}-\{page.semantic_selection_revision}",
+    root,
+    patterns,
+    include_glob: page.include_glob,
+    exclude_glob: page.exclude_glob,
+    matches: matches.map(hit => {
+      rule_id: hit.rule_id,
+      description: hit.description,
+      file: hit.path,
+      start_line: hit.start_line,
+      start_column: hit.start_column,
+      end_line: hit.end_line,
+      end_column: hit.end_column,
+      matched_source: hit.matched_source,
+    }),
+  })
+}
+
+///|
+#derive(Eq)
 pub(all) struct Input {
-  owner : @interop.ConversationKey
+  model : String
+  thinking : @protocol.Thinking?
+  owner : @interop.ConversationIdentity
   root : @common.Uri?
-} derive(Eq)
+  cloud_access : @cloud_client.Access?
+}
 
 ///|
 pub fn Input::Input(
+  model~ : String,
+  thinking~ : @protocol.Thinking?,
   owner~ : @interop.ConversationKey,
   root~ : @common.Uri?,
 ) -> Input {
-  { owner, root, }
+  { owner: Host(owner), root, model, thinking, cloud_access: None, }
+}
+
+///|
+pub fn Input::cloud(
+  owner~ : @interop.ConversationIdentity,
+  access~ : @cloud_client.Access,
+  root~ : @common.Uri,
+) -> Input {
+  {
+    owner,
+    root: Some(root),
+    model: "",
+    thinking: None,
+    cloud_access: Some(access),
+  }
 }
 
 ///|
@@ -133,53 +211,44 @@ pub(all) enum Msg {
   ToggleRegex
   ToggleDetails
   FixPattern
-  OpenPatternRepair(String)
-  PatternRepairInstructionChanged(String)
-  SubmitPatternRepair
-  PatternRepairPreview(
+  PatternRepairFinished(
     root~ : String,
-    generation~ : Int,
-    candidate_pattern~ : String,
-    validation_status~ : String,
-    message~ : String
+    generation~ : Int32,
+    reply~ : @protocol.PatternRepairReply?,
   )
-  PatternRepairFailed(
-    root~ : String,
-    generation~ : Int,
-    candidate_pattern~ : String,
-    validation_status~ : String,
-    message~ : String
-  )
-  AcceptPatternRepair
-  RejectPatternRepair
   IncludeChanged(String)
   ExcludeChanged(String)
   // Semantic-mode settings, mirroring the text-mode toggles.
-  PatternChanged(Int, String)
+  PatternChanged(Int32, String)
   AddPattern
-  RemovePattern(Int)
+  RemovePattern(Int32)
   Submit
   Refresh
   ClearResults
   CollapseAll
+  ClearSelection
   ShowMore
   ToggleFile(String)
+  ToggleSemanticHit(String)
+  // A pattern group, or one file within it.
+  ToggleSemanticGroup(pattern~ : String, path~ : String?)
+  SetSemanticResultFilter(SemanticResultFilter)
   RequestStarted(
-    owner~ : @interop.ConversationKey,
+    owner~ : @interop.ConversationIdentity,
     root~ : String,
-    generation~ : Int
+    generation~ : Int32,
   )
   Loaded(
-    owner~ : @interop.ConversationKey,
+    owner~ : @interop.ConversationIdentity,
     root~ : String,
-    generation~ : Int,
-    reply~ : @protocol.SearchTextReply
+    generation~ : Int32,
+    reply~ : @protocol.SearchTextReply,
   )
   SemanticLoaded(
-    owner~ : @interop.ConversationKey,
+    owner~ : @interop.ConversationIdentity,
     root~ : String,
-    generation~ : Int,
-    reply~ : @protocol.SearchSemanticReply
+    generation~ : Int32,
+    reply~ : @protocol.SearchSemanticReply,
   )
   // One partial batch of a semantic search still in flight. The Host pushes
   // these through the notification channel so a long scan paints hits early;
@@ -188,17 +257,17 @@ pub(all) enum Msg {
   SemanticProgress(
     root~ : String,
     session_key~ : String,
-    generation~ : Int,
+    generation~ : Int32,
     matches~ : Array[@protocol.SemanticSearchHit],
-    match_count~ : Int,
-    file_count~ : Int
+    match_count~ : Int32,
+    file_count~ : Int32,
   )
   RequestFailed(
-    owner~ : @interop.ConversationKey,
+    owner~ : @interop.ConversationIdentity,
     root~ : String,
-    generation~ : Int,
+    generation~ : Int32,
     code~ : String,
-    message~ : String
+    message~ : RequestFailure,
   )
 }
 
@@ -218,23 +287,16 @@ pub extend Mode with Debug::{to_repr}
 pub extend Mode with Eq::{equal, not_equal}
 
 ///|
+pub extend SemanticResultFilter with Eq::{equal, not_equal}
+
+///|
+pub extend SemanticResultFilter with Debug::{to_repr}
+
+///|
 pub extend Page with Eq::{equal, not_equal}
 
 ///|
-pub extend Phase with Debug::{to_repr}
-
-///|
 pub extend Phase with Eq::{equal, not_equal}
-
-///|
-#deprecated("Use `==` or the `Eq` trait directly", skip_current_package=true)
-#doc(hidden)
-pub extend SearchResultSummary with Eq::{equal, not_equal}
-
-///|
-#deprecated("Use `==` or the `Eq` trait directly", skip_current_package=true)
-#doc(hidden)
-pub extend SemanticSearchState with Eq::{equal, not_equal}
 
 ///|
 pub extend PatternRepairPhase with Debug::{to_repr}
@@ -244,8 +306,3 @@ pub extend PatternRepairPhase with Eq::{equal, not_equal}
 
 ///|
 pub extend State with Eq::{equal, not_equal}
-
-///|
-#deprecated("Use `==` or the `Eq` trait directly", skip_current_package=true)
-#doc(hidden)
-pub extend TextSearchState with Eq::{equal, not_equal}

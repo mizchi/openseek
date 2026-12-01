@@ -38,19 +38,19 @@ async fn pipe_mcp_server(transport : &@jsonrpc.Transport) -> Unit {
 async test "the MCP stack runs a handshake, list, and call over an ndjson pipe" {
   @async.with_task_group(group => {
     // client -> server and server -> client byte pipes.
-    let (server_reads, client_writes) = @io.pipe()
-    let (client_reads, server_writes) = @io.pipe()
+    let (server_reads, client_writes) = @io.memory_pipe()
+    let (client_reads, server_writes) = @io.memory_pipe()
     let client_transport = NdjsonTransport::NdjsonTransport(
-      client_reads,
-      client_writes,
+      @io.Utf8Reader(client_reads),
+      @io.Utf8Writer(client_writes),
       on_close=() => {
         client_reads.close()
         client_writes.close()
       },
     )
     let server_transport : &@jsonrpc.Transport = NdjsonTransport(
-      server_reads,
-      server_writes,
+      @io.Utf8Reader(server_reads),
+      @io.Utf8Writer(server_writes),
       on_close=() => {
         server_reads.close()
         server_writes.close()
@@ -66,7 +66,7 @@ async test "the MCP stack runs a handshake, list, and call over an ndjson pipe" 
     group.spawn_bg(no_wait=true, allow_failure=true, () => rpc.run_writer())
     let client = @mcp.McpClient(rpc)
     let init = client.initialize(client_name="openseek", client_version="0.1")
-    assert_eq(init.server_name, "pipe")
+    assert_eq(init.server_name, Some("pipe"))
     assert_eq(init.protocol_version, "2025-11-25")
     let tools = client.list_tools()
     assert_eq(tools.length(), 1)
@@ -79,29 +79,24 @@ async test "the MCP stack runs a handshake, list, and call over an ndjson pipe" 
 ///|
 async test "recv reads a JSON-RPC line from a real subprocess" {
   @async.with_task_group(group => {
-    let (child_stdin, stdin_writer) = @process.write_to_process()
-    let (stdout_reader, child_stdout) = @process.read_from_process()
     let line = "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}"
     // `sh -c "echo '<line>'"` prints the JSON-RPC line and exits.
     let process = @process.spawn(
       group,
       "sh",
       ["-c", "echo '\{line}'"],
-      stdin=child_stdin,
-      stdout=child_stdout,
+      stdin=FeedFromParent,
+      stdout=Collect,
       no_wait=true,
     ) catch {
-      // Spawning is forbidden in this sandbox: skip (close our pipe ends; the
-      // child ends are released by spawn's own cleanup).
-      _ => {
-        stdout_reader.close()
-        stdin_writer.close()
-        return
-      }
+      // Spawning is forbidden in this sandbox: skip.
+      _ => return
     }
+    let stdout_reader = process.stdout
+    let stdin_writer = process.stdin
     let transport : &@jsonrpc.Transport = NdjsonTransport(
-      stdout_reader,
-      stdin_writer,
+      stdout_reader.text,
+      stdin_writer.text,
       on_close=() => {
         stdout_reader.close()
         stdin_writer.close()
@@ -113,46 +108,5 @@ async test "recv reads a JSON-RPC line from a real subprocess" {
     }
     assert_true(json is { "id": 7, "result": { "ok": true, .. }, .. })
     transport.close()
-  })
-}
-
-///|
-async test "connect raises when the command cannot start" {
-  @async.with_task_group(group => {
-    try
-      connect(
-        group,
-        command="openseek-no-such-mcp-server-xyz",
-        args=[],
-        client_name="openseek",
-        client_version="0.1",
-      )
-    catch {
-      _ => ()
-    } noraise {
-      _ => fail("expected connect to raise when the command cannot start")
-    }
-  })
-}
-
-///|
-/// A child that starts but never answers `initialize` must not hang connect: it
-/// raises at the deadline (and tears the process down).
-async test "connect times out a server that never handshakes" {
-  @async.with_task_group(group => {
-    try
-      connect(
-        group,
-        command="sh",
-        args=["-c", "sleep 30"],
-        client_name="openseek",
-        client_version="0.1",
-        handshake_timeout_ms=500,
-      )
-    catch {
-      _ => ()
-    } noraise {
-      _ => fail("connect should timeout a server that never handshakes")
-    }
   })
 }

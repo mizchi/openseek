@@ -5,21 +5,23 @@
 
 ///|
 /// One step of a recorded plan. The title is already trimmed for display.
+#derive(Eq, @debug.Debug)
 pub struct Step {
   title : String
   status : Status
-} derive(Eq, @debug.Debug)
+}
 
 ///|
 /// A step's status. `Other` keeps a status word this build does not know
 /// (a newer engine's, say) rather than folding it into `Pending`: showing a
 /// blocked step as an untouched circle would misreport it.
+#derive(Eq, @debug.Debug)
 pub enum Status {
   Pending
   InProgress
   Completed
   Other(String)
-} derive(Eq, @debug.Debug)
+}
 
 ///|
 /// Ceilings on what is worth decoding, in UTF-16 code units and in steps.
@@ -134,6 +136,8 @@ pub fn classify(call : @transcript.ToolCall) -> Call? {
     @transcript.ToolOutcome::Done(is_error=true, ..) => return Some(Rejected)
     @transcript.ToolOutcome::Done(..) => true
     @transcript.ToolOutcome::Pending(..) => false
+    @transcript.ToolOutcome::Snapshot(..) =>
+      return Some(Unreadable(applied=false))
   }
   // Absent arguments are a call whose source recorded no payload. The payload
   // is gone, but the recorded call is still evidence it ran.
@@ -181,7 +185,7 @@ pub fn latest(calls : Array[@transcript.ToolCall]) -> Array[Step]? {
 
 ///|
 /// How many of these steps are completed.
-fn completed_count(steps : Array[Step]) -> Int {
+fn completed_count(steps : Array[Step]) -> Int32 {
   steps.count_if(step => step.status is Completed)
 }
 
@@ -196,15 +200,36 @@ fn active_step(steps : Array[Step]) -> Step? {
 /// The one-line reading of a plan, in the same shape the tool's own brief
 /// uses (`plan 3/5 · fix the parser`). The progress meter carries it as a
 /// tooltip, so a collapsed run names its active step on hover.
-fn summary_line(steps : Array[Step]) -> String {
+fn summary_line(
+  locale~ : @i18n.Locale = English,
+  steps : Array[Step],
+) -> String {
   let completed = completed_count(steps)
   let total = steps.length()
   if active_step(steps) is Some(step) {
-    "plan \{completed}/\{total} · \{step.title}"
+    match locale {
+      SimplifiedChinese => "计划 \{completed}/\{total} · \{step.title}"
+      TraditionalChinese => "計劃 \{completed}/\{total} · \{step.title}"
+      Japanese => "計画 \{completed}/\{total} · \{step.title}"
+      English => "plan \{completed}/\{total} · \{step.title}"
+      Spanish => "plan \{completed}/\{total} · \{step.title}"
+    }
   } else if completed == total {
-    "plan \{completed}/\{total} · all steps done"
+    match locale {
+      SimplifiedChinese => "计划 \{completed}/\{total} · 全部完成"
+      TraditionalChinese => "計劃 \{completed}/\{total} · 全部完成"
+      Japanese => "計画 \{completed}/\{total} · すべて完了"
+      English => "plan \{completed}/\{total} · all steps done"
+      Spanish => "plan \{completed}/\{total} · todos los pasos completados"
+    }
   } else {
-    "plan \{completed}/\{total}"
+    match locale {
+      SimplifiedChinese => "计划 \{completed}/\{total}"
+      TraditionalChinese => "計劃 \{completed}/\{total}"
+      Japanese => "計画 \{completed}/\{total}"
+      English => "plan \{completed}/\{total}"
+      Spanish => "plan \{completed}/\{total}"
+    }
   }
 }
 

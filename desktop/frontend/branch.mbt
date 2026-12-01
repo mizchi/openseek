@@ -13,13 +13,14 @@
 /// repository offered none — then the count is uncommitted work alone.
 /// `partial` marks a count that stopped short of every untracked file, which
 /// the chip says out loud rather than under-reporting quietly.
+#derive(Eq, Debug)
 priv struct DiffStat {
-  added : Int
-  removed : Int
-  files : Int
+  added : Int32
+  removed : Int32
+  files : Int32
   base : String?
   partial : Bool
-} derive(Eq, Debug)
+}
 
 ///|
 /// Where a conversation's pull-request lookup stands. `branch` is what the
@@ -37,21 +38,23 @@ priv struct DiffStat {
 /// here, the counter would restart from zero every time the display state is
 /// cleared (a checkout that stops being a repository, a worktree removed) and
 /// hand a number to a new lookup that an in-flight one still holds.
+#derive(Eq, Debug)
 priv struct PullRequestProbe {
   branch : String
   probing : Bool
   stale : Bool
   pull_request : PullRequest?
   compare_url : String?
-} derive(Eq, Debug)
+}
 
 ///|
 /// One pull request as GitHub reports it. `additions`/`deletions` are
 /// GitHub's own totals against the pull request's base, which is a different
 /// question from the locally measured `DiffStat` — and the reason only one of
 /// the two is ever on screen at a time.
+#derive(Eq, Debug)
 priv struct PullRequest {
-  number : Int
+  number : Int32
   title : String
   state : PullRequestState
   draft : Bool
@@ -61,28 +64,30 @@ priv struct PullRequest {
   // branch" — and the only one that survives a stacked pull request, whose
   // base is another feature branch no local rule would ever name.
   base : String
-  additions : Int
-  deletions : Int
-  changed_files : Int
+  additions : Int32
+  deletions : Int32
+  changed_files : Int32
   checks : Checks?
-} derive(Eq, Debug)
+}
 
 ///|
 /// A draft is not a fourth state: it is an open pull request that refuses to
 /// merge, and the chip says so separately.
+#derive(Eq, Debug)
 priv enum PullRequestState {
   PullRequestOpen
   PullRequestMerged
   PullRequestClosed
-} derive(Eq, Debug)
+}
 
 ///|
 /// The head commit's checks, bucketed into what a chip can show at a glance.
+#derive(Eq, Debug)
 priv struct Checks {
-  passed : Int
-  failed : Int
-  pending : Int
-} derive(Eq, Debug)
+  passed : Int32
+  failed : Int32
+  pending : Int32
+}
 
 ///|
 fn DiffStat::from_reply(reply : @protocol.GitDiffStat) -> DiffStat {
@@ -185,6 +190,42 @@ fn Conversation::git_presentation(
 }
 
 ///|
+/// The checkout row of the overview's changes card: the branch's pull request
+/// once one is known for the branch now checked out, otherwise the branch and
+/// its local diff. A workspace that is not a repository has none.
+fn Conversation::overview_checkout(
+  self : Conversation,
+) -> @session_changes.Checkout? {
+  guard self.shows_git_chip() && self.branch is Some(branch) else {
+    return None
+  }
+  let pull_request = self
+    .settled_probe()
+    .bind(probe => probe.pull_request)
+    .map(pull_request => @session_changes.PullRequest::{
+      number: pull_request.number,
+      title: pull_request.title,
+      state: match pull_request.state {
+        PullRequestOpen if pull_request.draft => Draft
+        PullRequestOpen => Open
+        PullRequestMerged => Merged
+        PullRequestClosed => Closed
+      },
+      url: pull_request.url,
+    })
+  Some({
+    branch,
+    pull_request,
+    diff: self.diffstat.map(stat => {
+      added: stat.added,
+      removed: stat.removed,
+      files: stat.files,
+      partial: stat.partial,
+    }),
+  })
+}
+
+///|
 /// Whether the composer has a git chip for this conversation at all — it needs
 /// a branch, and `Some("")` is how the host says the workspace is not a
 /// repository. `update` fences the popover on this too: an open popover with
@@ -213,7 +254,7 @@ fn fetch_branch(
   channel : @interop.ChannelId,
   session : String,
   cwd : @common.Uri?,
-  generation~ : Int,
+  generation~ : Int32,
   base_hint? : String,
 ) -> @cmd.Cmd {
   match cwd {
@@ -223,7 +264,7 @@ fn fetch_branch(
   }
   let dispatch = dispatch.map((msg : DeviceMsg) => FromDevice(channel, msg))
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let reply = @interop.bridge_request(channel, @commands.git_branch, {
         session,
         cwd: cwd.map(resource => resource.path),
@@ -256,6 +297,7 @@ fn fetch_branch(
         ),
       )
     })
+    |> ignore
   })
 }
 
@@ -294,7 +336,7 @@ fn probe_branch(
 /// makes it good for both jobs: stamping a probe whose reply will be matched
 /// against it, and — spent without a probe — fencing off the replies of
 /// probes whose answers are no longer wanted.
-fn Model::mint_git_request(self : Model) -> (Int, Model) {
+fn Model::mint_git_request(self : Model) -> (Int32, Model) {
   let generation = self.git_request_generation + 1
   (generation, { ..self, git_request_generation: generation, })
 }
@@ -457,7 +499,7 @@ fn probe_pull_request(
 /// in flight or yet to be issued can carry it.
 fn Conversation::forget_pull_request(
   self : Conversation,
-  fence~ : Int,
+  fence~ : Int32,
 ) -> Conversation {
   { ..self, pull_request: None, pull_request_generation: fence, }
 }
@@ -468,7 +510,10 @@ fn Conversation::forget_pull_request(
 /// checkout that has gone away, where anything still arriving describes a
 /// directory that no longer exists. One `fence` retires both probes: it is
 /// spent on neither.
-fn Conversation::forget_git(self : Conversation, fence~ : Int) -> Conversation {
+fn Conversation::forget_git(
+  self : Conversation,
+  fence~ : Int32,
+) -> Conversation {
   {
     ..self.forget_pull_request(fence~),
     branch: None,
@@ -488,7 +533,7 @@ fn fetch_pull_request(
   session : String,
   branch : String,
   cwd : @common.Uri?,
-  generation~ : Int,
+  generation~ : Int32,
 ) -> @cmd.Cmd {
   match cwd {
     Some(resource) if !@resource.belongs_to(resource, channel) =>
@@ -497,7 +542,7 @@ fn fetch_pull_request(
   }
   let dispatch = dispatch.map((msg : DeviceMsg) => FromDevice(channel, msg))
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let empty = PullRequestLoaded(
         session~,
         branch~,
@@ -529,5 +574,97 @@ fn fetch_pull_request(
         ),
       )
     })
+    |> ignore
   })
+}
+
+///|
+fn refresh_cloud_git(
+  dispatch : @cmd.Emit[Msg],
+  model : Model,
+  previous : Model,
+  scope : @github.CheckoutScope?,
+) -> (@cmd.Cmd, Model) {
+  let switched = model.cloud_identity() != previous.cloud_identity() ||
+    previous.cloud.epoch != model.cloud.epoch ||
+    previous.github.scope.map(s => s.host) != scope.map(s => s.host)
+  guard model.screen is Chat &&
+    scope is Some(checkout) &&
+    checkout.host is Cloud(session~, ..) &&
+    model.cloud_identity() is Some(@interop.Cloud(session=id, ..)) &&
+    session == id else {
+    return (
+      @cmd.none,
+      if model.cloud_git is Some(_) || switched {
+        {
+          ..model,
+          cloud_git: None,
+          cloud_git_generation: model.cloud_git_generation + 1,
+        }
+      } else {
+        model
+      },
+    )
+  }
+  let changed = previous.github.scope != scope ||
+    previous.screen != model.screen ||
+    previous.cloud_conversation().map(c => (c.task, c.generating)) !=
+    model.cloud_conversation().map(c => (c.task, c.generating))
+  guard switched ||
+    changed ||
+    (model.git_details_open && !previous.git_details_open) else {
+    return (@cmd.none, model)
+  }
+  let generation = model.cloud_git_generation + 1
+  let cmd = @cmd.perform(
+    result => dispatch(CloudGitLoaded(generation, result)),
+    () => {
+      try {
+        let pr = checkout.host.request(@commands.git_pull_request, {
+          session,
+          cwd: None,
+          branch_hint: checkout.branch,
+        })
+        let details = checkout.host.request(@commands.git_branch, {
+          session,
+          cwd: None,
+          base_hint: pr.pull_request.map(p => p.base),
+        })
+        guard details.branch is Some(branch) && !branch.is_empty() else {
+          return None
+        }
+        let same = Some(branch) == pr.branch
+        Some(
+          @composer.GitPresentation(
+            branch~,
+            changes?=details.diffstat.map(d => {
+              DiffStat::from_reply(d).composer_changes()
+            }),
+            pull_request?=if same {
+              pr.pull_request
+              .bind(PullRequest::from_reply)
+              .map(p => p.composer_pull_request())
+            } else {
+              None
+            },
+            compare_url?=if same { pr.compare_url } else { None },
+          ),
+        )
+      } catch {
+        _ => None
+      }
+    },
+  )
+  (
+    cmd,
+    {
+      ..model,
+      cloud_git_generation: generation,
+      cloud_git: if switched {
+        None
+      } else {
+        model.cloud_git
+      },
+    },
+  )
 }

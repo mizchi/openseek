@@ -20,6 +20,7 @@
 ///|
 /// One resolved call, as the host read it from the journal. Mirrors the
 /// `workflow.entry` payload field for field; the bridge converts.
+#derive(Eq, @debug.Debug)
 pub(all) struct Entry {
   workflow : String
   session : String
@@ -28,14 +29,15 @@ pub(all) struct Entry {
   label : String
   phase : String?
   status : String
-  steps : Int
-  prompt_tokens : Int
-  completion_tokens : Int
+  steps : Int32
+  prompt_tokens : Int32
+  completion_tokens : Int32
   cost_usd : Double?
+  unaccounted : String?
   /// Milliseconds since the epoch.
   started_at : Double?
   finished_at : Double?
-} derive(Eq, @debug.Debug)
+}
 
 ///|
 pub extend Entry with Eq::{equal, not_equal}
@@ -45,22 +47,26 @@ pub extend Entry with @debug.Debug::{to_repr}
 
 ///|
 /// One subagent of a run. `status` is `None` while the child is running.
-pub(all) struct Row {
+#derive(Eq, @debug.Debug)
+pub struct Row {
   /// The child's session id, `<parent>-sr-N`: what the sidebar folds under
   /// the parent and what a click opens.
   child : String
-  ordinal : Int
+  ordinal : Int32
   kind : String
   label : String
   phase : String?
   status : String?
-  steps : Int
-  tokens : Int
+  steps : Int32
+  tokens : Int32
   cost_usd : Double?
+  /// Why `steps` and `tokens` may fall short of what the child spent;
+  /// `None` when they are its own account. Unknown spend is not zero spend.
+  unaccounted : String?
   /// Milliseconds since the epoch.
   started_at : Double?
   finished_at : Double?
-} derive(Eq, @debug.Debug)
+}
 
 ///|
 pub extend Row with Eq::{equal, not_equal}
@@ -71,14 +77,15 @@ pub extend Row with @debug.Debug::{to_repr}
 ///|
 /// One run. `closed` flips at `workflow_finished`; rows are kept, because a
 /// finished run is exactly what a reader wants to look back over.
-pub(all) struct Run {
+#derive(Eq, @debug.Debug)
+pub struct Run {
   id : String
   session : String
-  first_child : Int
-  child_count : Int
+  first_child : Int32
+  child_count : Int32
   closed : Bool
   rows : Array[Row]
-} derive(Eq, @debug.Debug)
+}
 
 ///|
 pub extend Run with Eq::{equal, not_equal}
@@ -88,15 +95,15 @@ pub extend Run with @debug.Debug::{to_repr}
 
 ///|
 /// The ordinal in a sub-run id (`sr-7` → 7), or `None` for any other shape.
-fn ordinal_of(id : String) -> Int? {
+fn ordinal_of(id : String) -> Int32? {
   guard id.has_prefix("sr-") else { return None }
-  let digits = id.view(start_offset=3)
+  let digits = id.exact_view(start=3)
   // Bounded as `@protocol.split_child_session_id` bounds it: nine digits,
   // so a pathological id cannot overflow, and beyond that it is simply not
   // a sub-run id.
   guard !digits.is_empty() &&
     digits.length() <= 9 &&
-    digits.iter().all(c => c.is_ascii_digit()) else {
+    digits.all(c => c.is_ascii_digit()) else {
     return None
   }
   let ordinal = for c in digits; ordinal = 0 {
@@ -117,7 +124,7 @@ fn ordinal_of(id : String) -> Int? {
 /// announced block (so nothing outside a run ever wears its ordinals). The
 /// synthesized bracket carries `sr-N` and no run id; carrying one would let
 /// this be explicit, and is the natural next protocol change.
-fn Run::owns(self : Run, ordinal : Int) -> Bool {
+fn Run::owns(self : Run, ordinal : Int32) -> Bool {
   ordinal >= self.first_child && ordinal < self.first_child + self.child_count
 }
 
@@ -129,8 +136,8 @@ pub fn opened(
   runs : Array[Run],
   id~ : String,
   session~ : String,
-  first_child~ : Int,
-  child_count~ : Int,
+  first_child~ : Int32,
+  child_count~ : Int32,
 ) -> Array[Run] {
   match runs.search_by(run => run.id == id) {
     Some(index) => {
@@ -198,6 +205,7 @@ pub fn child_opened(
               steps: 0,
               tokens: 0,
               cost_usd: None,
+              unaccounted: None,
               started_at: None,
               finished_at: None,
             },
@@ -214,8 +222,9 @@ pub fn child_closed(
   runs : Array[Run],
   id~ : String,
   status~ : String,
-  steps~ : Int,
-  tokens~ : Int,
+  steps~ : Int32,
+  tokens~ : Int32,
+  unaccounted? : String,
 ) -> Array[Run] {
   guard ordinal_of(id) is Some(ordinal) else { return runs }
   runs.map(run => {
@@ -224,7 +233,13 @@ pub fn child_closed(
     match run.rows.search_by(row => row.child == child) {
       Some(index) => {
         let rows = run.rows.copy()
-        rows[index] = { ..rows[index], status: Some(status), steps, tokens, }
+        rows[index] = {
+          ..rows[index],
+          status: Some(status),
+          steps,
+          tokens,
+          unaccounted,
+        }
         { ..run, rows, }
       }
       // A finish for a child whose start this client never saw: still a
@@ -244,6 +259,7 @@ pub fn child_closed(
               steps,
               tokens,
               cost_usd: None,
+              unaccounted,
               started_at: None,
               finished_at: None,
             },
@@ -263,27 +279,26 @@ pub fn entry(runs : Array[Run], entry : Entry) -> Array[Run] {
     guard run.id == entry.workflow && run.session == entry.session else {
       return run
     }
-    let refined = fn(row : Row) -> Row {
-      {
-        ..row,
-        kind: if row.kind.is_empty() {
-          entry.kind
-        } else {
-          row.kind
-        },
-        label: if row.label.is_empty() {
-          entry.label
-        } else {
-          row.label
-        },
-        phase: entry.phase,
-        status: Some(entry.status),
-        steps: entry.steps,
-        tokens: entry.prompt_tokens + entry.completion_tokens,
-        cost_usd: entry.cost_usd,
-        started_at: entry.started_at,
-        finished_at: entry.finished_at,
-      }
+    let refined : (Row) -> Row = row => {
+      ..row,
+      kind: if row.kind.is_empty() {
+        entry.kind
+      } else {
+        row.kind
+      },
+      label: if row.label.is_empty() {
+        entry.label
+      } else {
+        row.label
+      },
+      phase: entry.phase,
+      status: Some(entry.status),
+      steps: entry.steps,
+      tokens: entry.prompt_tokens + entry.completion_tokens,
+      cost_usd: entry.cost_usd,
+      unaccounted: entry.unaccounted,
+      started_at: entry.started_at,
+      finished_at: entry.finished_at,
     }
     match run.rows.search_by(row => row.child == entry.child) {
       Some(index) => {
@@ -294,7 +309,7 @@ pub fn entry(runs : Array[Run], entry : Entry) -> Array[Run] {
       None => {
         let ordinal = match entry.child.rev_find("-sr-") {
           Some(at) =>
-            ordinal_of(entry.child.view(start_offset=at + 1).to_owned()).unwrap_or(
+            ordinal_of(entry.child.exact_view(start=at + 1).to_owned()).unwrap_or(
               0,
             )
           None => 0
@@ -313,6 +328,7 @@ pub fn entry(runs : Array[Run], entry : Entry) -> Array[Run] {
               steps: 0,
               tokens: 0,
               cost_usd: None,
+              unaccounted: None,
               started_at: None,
               finished_at: None,
             }),
@@ -328,31 +344,22 @@ pub fn entry(runs : Array[Run], entry : Entry) -> Array[Run] {
 /// which is the order a reader follows.
 pub fn Run::ordered_rows(self : Run) -> Array[Row] {
   let rows = self.rows.copy()
-  rows.sort_by(fn(a, b) { a.ordinal - b.ordinal })
+  rows.sort_by((a, b) => a.ordinal - b.ordinal)
   rows
 }
 
 ///|
-/// How many of a run's children are still running.
-pub fn Run::running(self : Run) -> Int {
-  self.rows.filter(row => row.status is None).length()
-}
-
-///|
-/// Total tokens across the run's resolved children.
-pub fn Run::tokens(self : Run) -> Int {
+/// Total tokens across the run's resolved children. A floor, not the run's
+/// spend, when `unaccounted` counts any child.
+fn Run::tokens(self : Run) -> Int32 {
   self.rows.fold(init=0, (sum, row) => sum + row.tokens)
 }
 
 ///|
-/// Total cost across children that reported one; `None` when none did.
-pub fn Run::cost_usd(self : Run) -> Double? {
-  self.rows.fold(init=None, (total : Double?, row) => {
-    match row.cost_usd {
-      Some(cost) => Some(total.unwrap_or(0.0) + cost)
-      None => total
-    }
-  })
+/// How many of the run's children spent an amount nobody could account for,
+/// so the totals leave them out.
+fn Run::unaccounted(self : Run) -> Int32 {
+  self.rows.count_if(row => row.unaccounted is Some(_))
 }
 
 ///|
@@ -360,15 +367,85 @@ pub fn Run::cost_usd(self : Run) -> Double? {
 /// running after its run CLOSED never got its finish — the snippet died, or
 /// the finish was lost — and is shown as unresolved rather than pulsing
 /// forever; a run's close is the last word its brackets will say.
-pub fn row_status(row : Row, closed~ : Bool) -> (String, String) {
+fn row_status(
+  locale~ : @i18n.Locale,
+  row : Row,
+  closed~ : Bool,
+) -> (String, String) {
   match row.status {
     None =>
       if closed {
-        ("unresolved", "failed")
+        (
+          match locale {
+            SimplifiedChinese => "状态未确定"
+            TraditionalChinese => "狀態未確定"
+            Japanese => "状態未確定"
+            English => "unresolved"
+            Spanish => "sin resolver"
+          },
+          "failed",
+        )
       } else {
-        ("running", "running")
+        (
+          match locale {
+            SimplifiedChinese => "运行中"
+            TraditionalChinese => "執行中"
+            Japanese => "実行中"
+            English => "running"
+            Spanish => "en ejecución"
+          },
+          "running",
+        )
       }
-    Some("captured") => ("done", "done")
-    Some(other) => (other.replace_all(old="_", new=" "), "failed")
+    Some("captured") =>
+      (
+        match locale {
+          SimplifiedChinese => "已完成"
+          TraditionalChinese => "已完成"
+          Japanese => "完了"
+          English => "done"
+          Spanish => "completado"
+        },
+        "done",
+      )
+    Some(other) =>
+      (
+        match locale {
+          SimplifiedChinese =>
+            match other {
+              "failed" => "失败"
+              "timed_out" => "已超时"
+              "cancelled" | "canceled" => "已取消"
+              "interrupted" => "已中断"
+              _ => other.replace_all(old="_", new=" ")
+            }
+          TraditionalChinese =>
+            match other {
+              "failed" => "失敗"
+              "timed_out" => "已逾時"
+              "cancelled" | "canceled" => "已取消"
+              "interrupted" => "已中斷"
+              _ => other.replace_all(old="_", new=" ")
+            }
+          Japanese =>
+            match other {
+              "failed" => "失敗"
+              "timed_out" => "タイムアウト"
+              "cancelled" | "canceled" => "キャンセル済み"
+              "interrupted" => "中断済み"
+              _ => other.replace_all(old="_", new=" ")
+            }
+          English => other.replace_all(old="_", new=" ")
+          Spanish =>
+            match other {
+              "failed" => "falló"
+              "timed_out" => "tiempo de espera agotado"
+              "cancelled" | "canceled" => "cancelado"
+              "interrupted" => "interrumpido"
+              _ => other.replace_all(old="_", new=" ")
+            }
+        },
+        "failed",
+      )
   }
 }

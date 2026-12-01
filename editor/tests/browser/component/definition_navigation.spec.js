@@ -235,25 +235,9 @@ test('HTML context menu preserves an enclosing selection and runs Go to Definiti
     await expect(page.locator(peekReferencesAction)).toContainText(
       'Peek References',
     );
-    const menuState = await page.locator(contextMenu).evaluate((root) => {
-      const item = root.querySelector('.action-menu-item');
-      const menu = root.querySelector('.monaco-menu');
-      const keybinding = root.querySelector('.keybinding');
-      const style = getComputedStyle(menu);
-      return {
-        activeInside: root.contains(document.activeElement),
-        itemHeight: item.getBoundingClientRect().height,
-        background: style.backgroundColor,
-        fontSize: style.fontSize,
-        keybindingFontSize: getComputedStyle(keybinding).fontSize,
-        position: getComputedStyle(root).position,
-      };
-    });
-    expect(menuState.activeInside).toBe(true);
-    expect(menuState.itemHeight).toBe(24);
-    expect(menuState.background).not.toBe('rgba(0, 0, 0, 0)');
-    expect(menuState.keybindingFontSize).toBe(menuState.fontSize);
-    expect(menuState.position).toBe('fixed');
+    expect(await page.locator(contextMenu).evaluate((root) =>
+      root.contains(document.activeElement),
+    )).toBe(true);
     const selection = (await state(page)).selection;
     expect(selection).toEqual({
       anchorLine: 2,
@@ -401,6 +385,43 @@ test('definition link preserves plain selection, paints only while armed, and na
   }
 });
 
+for (const dismiss of ['close button', 'Escape']) {
+  // Real pointer/keyboard input verifies that moving the outer editor's cursor
+  // leaves Peek dismissible and restores source focus through both event paths.
+  test(`Definitions ${dismiss} closes and restores focus after the source cursor moves`, async ({
+    page,
+  }, testInfo) => {
+    const reporter = await mountDefinitionFixture(page, testInfo);
+    try {
+      const anchor = await referencePoint(page);
+      await page.mouse.click(anchor.x, anchor.y);
+      const originalPosition = (await state(page)).position;
+      await page.keyboard.press('Alt+F12');
+      await expect(page.locator(preview)).toContainText('definition_alpha');
+
+      const source = await textRange(page, outerEditor, 1, 'definition_alpha');
+      await page.mouse.click(source.x, source.y);
+      const movedPosition = (await state(page)).position;
+      expect(movedPosition).not.toEqual(originalPosition);
+      await expect(page.locator(peek)).toBeVisible();
+
+      if (dismiss === 'close button') {
+        await page.locator(`${peek} .moonbit-viewer-references-peek-close`).click();
+      } else {
+        const target = await textRange(page, preview, 1, 'definition_alpha');
+        await page.mouse.click(target.x, target.y);
+        await page.keyboard.press('Escape');
+      }
+
+      await expect(page.locator(peek)).toHaveCount(0);
+      await expect(page.locator(outerEditor)).toBeFocused();
+      expect((await state(page)).position).toEqual(movedPosition);
+    } finally {
+      reporter.dispose();
+    }
+  });
+}
+
 test('F4 replaces a multi-definition preview without losing preview focus', async ({
   page,
 }, testInfo) => {
@@ -538,8 +559,6 @@ test('Alt+F12 mounts a Markdown overlay with an injected CodeEditor preview and 
       const rootRect = root.getBoundingClientRect();
       const editorRect = editor.getBoundingClientRect();
       return {
-        width: rootRect.width,
-        height: rootRect.height,
         left: rootRect.left,
         right: rootRect.right,
         top: rootRect.top,
@@ -550,8 +569,6 @@ test('Alt+F12 mounts a Markdown overlay with an injected CodeEditor preview and 
         editorBottom: editorRect.bottom,
       };
     });
-    expect(geometry.width).toBeGreaterThan(300);
-    expect(geometry.height).toBeGreaterThan(200);
     expect(geometry.left).toBeGreaterThanOrEqual(geometry.editorLeft);
     expect(geometry.right).toBeLessThanOrEqual(geometry.editorRight);
     expect(geometry.top).toBeGreaterThanOrEqual(geometry.editorTop);

@@ -5,8 +5,9 @@ test "an mbtx call decodes to its program and its arguments" {
   guard decode_mbtx_call(arguments) is Some(call) else {
     fail("expected a readable mbtx call")
   }
+  guard call.program is Source(source) else { fail("expected inline source") }
   assert_eq(
-    call.source,
+    source,
     (
       #|fn main {
       #|  println("hi")
@@ -14,6 +15,58 @@ test "an mbtx call decodes to its program and its arguments" {
     ),
   )
   assert_eq(call.chips, ["target: js", "cwd: sub/dir"])
+}
+
+///|
+test "a saved mbtx call displays a Filename variant" {
+  guard decode_mbtx_call(
+      (
+        #|{"filename":"scripts/check.mbtx","cwd":"subdir"}
+      ),
+    )
+    is Some(call) else {
+    fail("expected a saved script call")
+  }
+  assert_true(call.program is Filename("scripts/check.mbtx"))
+  assert_eq(call.chips, ["cwd: subdir"])
+  assert_true(decode_mbtx_call("{\"filename\":\"  \"}") is None)
+}
+
+///|
+test "named read workflows preserve all file selectors for display" {
+  guard decode_mbtx_call(
+      "{\"filename\":\"@builtin/read.mbtx\",\"args\":[\"x.mbt:120:200\",\"path with spaces\"]}",
+    )
+    is Some(call) else {
+    fail("expected named workflow")
+  }
+  assert_eq(call.args, Some(Json(["x.mbt:120:200", "path with spaces"])))
+  assert_true(call.chips.is_empty())
+}
+
+///|
+test "mbtx tabs identify Source, Filename, and Save and run" {
+  guard custom_card("mbtx", "{\"source\":\"fn main {}\"}")
+    is Some((source_label, _)) else {
+    fail("expected Source card")
+  }
+  assert_eq(source_label, "Source")
+  guard custom_card("mbtx", "{\"filename\":\"scripts/check.mbtx\"}")
+    is Some((file_label, _)) else {
+    fail("expected Filename card")
+  }
+  assert_eq(file_label, "Filename")
+  assert_true(
+    decode_mbtx_call("{\"source\":\"fn main {}\",\"filename\":\"check.mbtx\"}")
+    is Some({ program: Save("fn main {}", "check.mbtx"), .. }),
+  )
+  guard custom_card(
+      "mbtx", "{\"source\":\"fn main {}\",\"filename\":\"check.mbtx\"}",
+    )
+    is Some((save_label, _)) else {
+    fail("expected Save & run card")
+  }
+  assert_eq(save_label, "Save & run")
 }
 
 ///|

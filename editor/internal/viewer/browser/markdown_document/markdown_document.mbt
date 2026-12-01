@@ -4,11 +4,20 @@
 /// `code_line` retains the exact UTF-16 boundary map back into the original
 /// model snapshot.
 pub struct MarkdownSemanticCodeLineDom {
-  block_index : Int
+  block_index : Int32
   block_source_range : @base_common.OffsetRange
-  line_index : Int
+  line_index : Int32
   priv code_line : @markdown_core.MarkdownCodeLine
   element : @rdom.Element
+}
+
+///|
+/// One source owner read from the installed article. Equal or overlapping
+/// ranges remain separate elements; only article children are folding roots.
+priv struct MarkdownSourceElementDom {
+  source_range : @base_common.OffsetRange
+  element : @rdom.Element
+  is_root_element : Bool
 }
 
 ///|
@@ -17,13 +26,14 @@ pub struct MarkdownSemanticCodeLineDom {
 /// line nodes and a caller can never retain a registry from two parses.
 priv struct MarkdownSemanticDomLifetime {
   lines : Array[MarkdownSemanticCodeLineDom]
+  source_elements : Array[MarkdownSourceElementDom]
   listeners : Array[@base_common.Disposable]
   mut disposed : Bool
 }
 
 ///|
 fn MarkdownSemanticDomLifetime::empty() -> MarkdownSemanticDomLifetime {
-  { lines: [], listeners: [], disposed: false, }
+  { lines: [], source_elements: [], listeners: [], disposed: false, }
 }
 
 ///|
@@ -38,6 +48,7 @@ fn MarkdownSemanticDomLifetime::dispose(
     self.listeners.remove(self.listeners.length() - 1).dispose()
   }
   self.lines.clear()
+  self.source_elements.clear()
 }
 
 ///|
@@ -45,6 +56,7 @@ fn MarkdownSemanticDomLifetime::dispose(
 /// root Viewer; this value owns only presentation DOM, the retained same-parse
 /// projection, and listeners whose lifetime is one model attachment.
 struct MarkdownDocumentView {
+  localization : @localization.Localization
   root : @rdom.Element
   viewport : @rdom.Element
   article : @rdom.Element
@@ -54,18 +66,18 @@ struct MarkdownDocumentView {
   base_uri : @base_common.Uri
   on_size_changed : () -> Unit
   mut source : String
-  mut source_model_version : Int
+  mut source_model_version : Int32
   mut theme : String
-  mut projection_generation : Int
+  mut projection_generation : Int32
   mut rendered : @browser_markdown.RenderedMarkdown
   mut diagram_viewports : @diagram_viewport.DiagramViewports
   mut semantic_dom : MarkdownSemanticDomLifetime
   listeners : Array[@base_common.Disposable]
-  mut on_section_fold_toggle : (Int) -> Unit
+  mut on_section_fold_toggle : (Int32) -> Unit
   toc_nav : @rdom.Element
   toc_list : @rdom.Element
   toc_toggle : @rdom.Element
-  mut on_toc_navigate : (Int) -> Unit
+  mut on_toc_navigate : (Int32) -> Unit
   mut disposed : Bool
 }
 
@@ -76,8 +88,9 @@ fn markdown_document_root_class(show_unused : Bool) -> String {
 
 ///|
 pub fn MarkdownDocumentView::MarkdownDocumentView(
+  localization~ : @localization.Localization = Localization(),
   source : String,
-  source_model_version : Int,
+  source_model_version : Int32,
   language_id : String,
   base_uri : @base_common.Uri,
   resource_kind : @markdown_core.MarkdownResourceKind,
@@ -85,7 +98,7 @@ pub fn MarkdownDocumentView::MarkdownDocumentView(
   on_scroll : () -> Unit,
   on_focus_changed : (Bool) -> Unit,
   on_size_changed : () -> Unit,
-  show_unused? : Bool = true,
+  show_unused~ : Bool = true,
 ) -> MarkdownDocumentView {
   let document = @rdom.document()
   let root = document.create_element("section")
@@ -98,15 +111,16 @@ pub fn MarkdownDocumentView::MarkdownDocumentView(
   let viewport = document.create_element("div")
   viewport.set_attribute("class", "moonbit-viewer-markdown-document-viewport")
   let article = document.create_element("article")
-  article.set_attribute("class", "moonbit-viewer-markdown-document-article")
+  article.set_attribute(
+    "class", "moonbit-viewer-markdown-document-article moonbit-viewer-markdown-content",
+  )
   let overlay_mount = document.create_element("div")
   overlay_mount.set_attribute(
     "class", "moonbit-viewer-markdown-document-overlays",
   )
   viewport.append_child(article.as_node())
   // The TOC bar is pinned in the root, above the viewport: a sibling of the
-  // article, never a child, because every article child index is a projection
-  // ordinal the folding and source-anchor machinery depends on.
+  // article, never a child, so navigation stays outside the source content.
   let toc_nav = document.create_element("nav")
   toc_nav.set_attribute("class", "moonbit-viewer-markdown-toc")
   toc_nav.set_attribute("aria-label", "Table of contents")
@@ -124,8 +138,10 @@ pub fn MarkdownDocumentView::MarkdownDocumentView(
   root.append_child(overlay_mount.as_node())
   let (rendered, diagram_viewports) = render_markdown_document_presentation(
     source, language_id, base_uri, resource_kind, theme, article, on_size_changed,
+    localization,
   )
   let view : MarkdownDocumentView = {
+    localization,
     root,
     viewport,
     article,
@@ -149,6 +165,7 @@ pub fn MarkdownDocumentView::MarkdownDocumentView(
     on_toc_navigate: _ => (),
     disposed: false,
   }
+  view.listeners.push(localization.bind(_ => view.refresh_localized_labels()))
   view.post_render()
   // One delegated listener owns every fold-toggle click for the view's whole
   // lifetime: the article element survives projection replacements even
@@ -174,7 +191,7 @@ pub fn MarkdownDocumentView::MarkdownDocumentView(
     }
     if target.closest("[data-toc-offset]") is Some(row) &&
       row.get_attribute("data-toc-offset") is Some(raw) &&
-      markdown_parse_section_index(raw) is Some(offset) {
+      markdown_parse_dom_index(raw) is Some(offset) {
       // Row activation is a completed navigation, so return the
       // TOC to its compact state before reveal math runs. Otherwise
       // the expanded overlay can cover the heading aligned to the
@@ -213,12 +230,11 @@ fn render_markdown_document_presentation(
   theme : String,
   article : @rdom.Element,
   on_size_changed : () -> Unit,
+  localization : @localization.Localization,
 ) -> (@browser_markdown.RenderedMarkdown, @diagram_viewport.DiagramViewports) {
-  let diagram_viewports_slot : Ref[@diagram_viewport.DiagramViewports?] = Ref(
-    None,
-  )
+  let mut diagram_viewports_slot : @diagram_viewport.DiagramViewports? = None
   let on_rendered_size_changed = () => {
-    match diagram_viewports_slot.val {
+    match diagram_viewports_slot {
       Some(diagram_viewports) => diagram_viewports.refresh()
       None => ()
     }
@@ -228,9 +244,11 @@ fn render_markdown_document_presentation(
     source, language_id, base_uri, resource_kind, theme, article, on_rendered_size_changed,
   )
   let diagram_viewports = @diagram_viewport.DiagramViewports(
-    article, on_size_changed,
+    article,
+    on_size_changed,
+    localization~,
   )
-  diagram_viewports_slot.val = Some(diagram_viewports)
+  diagram_viewports_slot = Some(diagram_viewports)
   (rendered, diagram_viewports)
 }
 
@@ -258,6 +276,8 @@ fn render_markdown_document(
         )
       },
       on_size_changed~,
+      code_block_renderer_owns_source_root=true,
+      source_mapping=true,
       allow_remote_images=true,
       mermaid_theme=markdown_document_mermaid_theme(theme),
     ),
@@ -271,13 +291,21 @@ fn render_markdown_document_code_block(
   active_language_id : String?,
   resource_kind : @markdown_core.MarkdownResourceKind,
 ) -> String {
-  let fallback = @markdown_core.render_tokenized_code_block(
-    code_block, active_language_id,
-  )
   let tokenized = if code_block.is_moonbit_check_fence(resource_kind) {
-    render_semantic_tokenized_code_lines(code_block, fallback)
+    @markdown_core.render_tokenized_code_lines(code_block, active_language_id, (
+      line_index,
+      code_line,
+      html,
+    ) => {
+      render_semantic_tokenized_code_line(
+        code_block.block_index,
+        line_index,
+        code_line,
+        html,
+      )
+    })
   } else {
-    fallback
+    @markdown_core.render_tokenized_code_block(code_block, active_language_id)
   }
   let body = match code_block.language_id {
     Some("mermaid") =>
@@ -289,62 +317,40 @@ fn render_markdown_document_code_block(
       )
     _ => tokenized
   }
+  let source_attribute = match code_block.node_id {
+    Some(_) =>
+      @markdown_core.markdown_source_attributes(code_block.block_source_range)
+    None => ""
+  }
   let semantic_attribute = if code_block.is_moonbit_check_fence(resource_kind) {
     " data-markdown-semantic=\"moonbit-check\""
   } else {
     ""
   }
   (
-    $|<div class="moonbit-viewer-markdown-code-block" data-markdown-code-block="\{code_block.block_index}"\{semantic_attribute}>
+    $|<div class="moonbit-viewer-markdown-code-block" data-markdown-code-block="\{code_block.block_index}"\{semantic_attribute}\{source_attribute}>
     $|\{body}</div>
     $|
   )
 }
 
 ///|
-/// Wraps exactly the source-bearing projected lines after the whole block has
-/// already been tokenized. This preserves the tokenizer's cross-line state
-/// while dropping only `_tokenizeToString`'s synthetic final empty segment
-/// caused by the code block's mandatory trailing newline.
-fn render_semantic_tokenized_code_lines(
-  code_block : @markdown_core.MarkdownCodeBlock,
+fn render_semantic_tokenized_code_line(
+  block_index : Int32,
+  line_index : Int32,
+  code_line : @markdown_core.MarkdownCodeLine,
   tokenized : String,
 ) -> String {
-  let prefix = "<div class=\"monaco-tokenized-source\">"
-  let suffix = "</div>"
-  guard tokenized.has_prefix(prefix) &&
-    tokenized.has_suffix(suffix) &&
-    tokenized.length() >= prefix.length() + suffix.length() else {
-    return tokenized
+  let phrase_divider_attributes = if markdown_semantic_line_is_phrase_divider(
+      code_line,
+    ) {
+    " data-markdown-phrase-divider=\"true\" role=\"separator\" aria-label=\"MoonBit item separator\""
+  } else {
+    ""
   }
-  let inner = tokenized[prefix.length():tokenized.length() - suffix.length()].to_owned()
-  let rendered_lines = split_tokenized_code_lines(inner)
-  // `MarkdownCodeBlock::code` ends in one source newline. The shared
-  // tokenizer must therefore produce exactly the projected lines plus one
-  // final empty segment. Any future renderer-shape drift disables semantic
-  // line markup rather than guessing at source coordinates.
-  guard rendered_lines.length() == code_block.code_lines.length() + 1 &&
-    tokenized_line_segment_is_empty(rendered_lines[rendered_lines.length() - 1]) else {
-    return tokenized
-  }
-  let result = StringBuilder()
-  result.write_string(prefix)
-  for line_index, code_line in code_block.code_lines {
-    if line_index > 0 {
-      result.write_string("<br/>")
-    }
-    let phrase_divider_attributes = if markdown_semantic_line_is_phrase_divider(
-        code_line,
-      ) {
-      " data-markdown-phrase-divider=\"true\" role=\"separator\" aria-label=\"MoonBit item separator\""
-    } else {
-      ""
-    }
-    result <+
-      $|<span class="moonbit-viewer-markdown-code-line" data-markdown-block-index="\{code_block.block_index}" data-markdown-code-line="\{line_index}" data-markdown-source-line="\{code_line.source_line_number}" data-markdown-source-start="\{code_line.source_range.start}" data-markdown-source-end="\{code_line.source_range.end_exclusive}"\{phrase_divider_attributes}>\{rendered_lines[line_index]}</span>
-  }
-  result.write_string(suffix)
-  result.to_string()
+  (
+    $|<span class="moonbit-viewer-markdown-code-line" data-markdown-block-index="\{block_index}" data-markdown-code-line="\{line_index}" data-markdown-source-line="\{code_line.source_line_number}" data-markdown-source-start="\{code_line.source_range.start}" data-markdown-source-end="\{code_line.source_range.end_exclusive}"\{phrase_divider_attributes}>\{tokenized}</span>
+  )
 }
 
 ///|
@@ -372,42 +378,6 @@ fn markdown_semantic_line_is_phrase_divider(
     }
   }
   true
-}
-
-///|
-/// The shared tokenizer represents an empty line as one empty token span, not
-/// an empty string. Recognize only that reviewed shape; arbitrary markup is
-/// not accepted as the synthetic trailing line.
-fn tokenized_line_segment_is_empty(segment : String) -> Bool {
-  guard segment.has_prefix("<span class=\"") &&
-    segment.find("\">") is Some(content_start) else {
-    return false
-  }
-  segment[content_start + 2:] == "</span>"
-}
-
-///|
-/// Deterministic split that retains leading, adjacent, and trailing empty
-/// lines. Core `String::split` intentionally drops the final empty item, but
-/// here that item is the reviewed tokenizer-shape sentinel.
-fn split_tokenized_code_lines(inner : String) -> Array[String] {
-  let separator = "<br/>"
-  let result : Array[String] = []
-  let mut start = 0
-  while start <= inner.length() {
-    let remainder = inner[start:]
-    match remainder.find(separator) {
-      Some(relative) => {
-        result.push(inner[start:start + relative].to_owned())
-        start = start + relative + separator.length()
-      }
-      None => {
-        result.push(inner[start:].to_owned())
-        break
-      }
-    }
-  }
-  result
 }
 
 ///|
@@ -441,29 +411,27 @@ fn MarkdownDocumentView::listen(
 /// every article replacement; later semantic listeners and registries attach
 /// here without creating a second parse or a parallel replacement path.
 fn MarkdownDocumentView::post_render(self : MarkdownDocumentView) -> Unit {
+  self.refresh_localized_labels()
   self.semantic_dom.dispose()
   let semantic_dom = MarkdownSemanticDomLifetime::empty()
-  let children = self.article.get_children()
-  for anchor in self.rendered.projection.block_anchors {
-    guard anchor.rendered_element_index is Some(element_index) &&
-      element_index >= 0 &&
-      element_index < children.length() else {
-      continue
+  for
+    element in self.article.query_selector_all(
+      "[\{@markdown_core.MarkdownSourceOwnerAttribute}=\"true\"]",
+    ) {
+    if markdown_element_source_range(element, self.source.length())
+      is Some(source_range) {
+      semantic_dom.source_elements.push({
+        source_range,
+        element,
+        is_root_element: element
+        .get_parent_element()
+        .map_or(false, parent => {
+          parent.as_node().is_same_node(self.article.as_node())
+        }),
+      })
     }
-    let element = children[element_index]
-    element.set_attribute(
-      "data-markdown-block-anchor",
-      anchor.index.to_string(),
-    )
-    element.set_attribute(
-      "data-markdown-source-start",
-      anchor.source_range.start.to_string(),
-    )
-    element.set_attribute(
-      "data-markdown-source-end",
-      anchor.source_range.end_exclusive.to_string(),
-    )
   }
+  self.semantic_dom = semantic_dom
   self.root.set_attribute(
     "data-markdown-projection-generation",
     self.projection_generation.to_string(),
@@ -518,7 +486,6 @@ fn MarkdownDocumentView::post_render(self : MarkdownDocumentView) -> Unit {
       }
     }
   }
-  self.semantic_dom = semantic_dom
 }
 
 ///|
@@ -545,7 +512,7 @@ extern "js" fn markdown_semantic_line_text(element : @rdom.Element) -> String =
 pub fn MarkdownDocumentView::replace_source(
   self : MarkdownDocumentView,
   source : String,
-  source_model_version : Int,
+  source_model_version : Int32,
 ) -> Unit {
   guard !self.disposed else { return }
   self.semantic_dom.dispose()
@@ -562,6 +529,7 @@ pub fn MarkdownDocumentView::replace_source(
     self.theme,
     self.article,
     self.on_size_changed,
+    self.localization,
   )
   self.rendered = rendered
   self.diagram_viewports = diagram_viewports
@@ -616,14 +584,14 @@ pub fn MarkdownDocumentView::projection(
 ///|
 pub fn MarkdownDocumentView::projection_generation(
   self : MarkdownDocumentView,
-) -> Int {
+) -> Int32 {
   self.projection_generation
 }
 
 ///|
 pub fn MarkdownDocumentView::source_model_version(
   self : MarkdownDocumentView,
-) -> Int {
+) -> Int32 {
   self.source_model_version
 }
 
@@ -644,7 +612,7 @@ pub fn MarkdownDocumentView::apply_marker_unused_visibility(
 }
 
 ///|
-/// Hides exactly the root elements at `hidden_element_indexes` and shows every
+/// Hides the root elements covered by `hidden_source_ranges` and shows every
 /// other rendered root element.
 ///
 /// This is a pure visibility operation over already-rendered nodes: it never
@@ -663,25 +631,28 @@ pub fn MarkdownDocumentView::apply_marker_unused_visibility(
 /// The view owns no fold policy. Which sections are collapsed, and how that
 /// survives a source or theme replacement, belongs to the root Viewer; a
 /// replacement resets every element to visible and the root re-applies.
-/// Out-of-range indexes are ignored so a stale caller cannot abort a render.
+/// Ranges absent from the current render are ignored; nested elements with an
+/// equal or overlapping range are never hidden independently of their roots.
 pub fn MarkdownDocumentView::set_hidden_root_elements(
   self : MarkdownDocumentView,
-  hidden_element_indexes : Array[Int],
+  hidden_source_ranges : Array[@base_common.OffsetRange],
 ) -> Unit {
   guard !self.disposed else { return }
   let children = self.article.get_children()
-  let hidden : Set[Int] = Set([])
-  for index in hidden_element_indexes {
-    if index >= 0 && index < children.length() {
-      hidden.add(index)
-    }
+  let hidden : Set[(Int32, Int32)] = Set([])
+  for range in hidden_source_ranges {
+    hidden.insert((range.start, range.end_exclusive))
   }
   // Visibility rides on a dedicated attribute the stylesheet maps to
   // `display:none`, so the view never owns or clobbers an element's `style`
   // attribute, and no `aria-hidden` bookkeeping is needed: `display:none`
   // already removes the subtree from the accessibility tree.
-  for index, child in children {
-    if hidden.contains(index) {
+  for index in 0..<children.length() {
+    let child = children.item(index.to_double()).unwrap()
+    if markdown_element_source_range(child, self.source.length()).map_or(
+        false,
+        range => hidden.contains((range.start, range.end_exclusive)),
+      ) {
       child.set_attribute(markdown_hidden_element_attribute, "true")
     } else if child.has_attribute(markdown_hidden_element_attribute) {
       child.remove_attribute(markdown_hidden_element_attribute)
@@ -698,11 +669,12 @@ let markdown_hidden_element_attribute : String = "data-markdown-section-hidden"
 ///|
 /// One heading's fold affordance: which article root element carries the
 /// control, which section it toggles, and the state the control displays.
+#derive(Eq, Debug)
 pub(all) struct MarkdownSectionFoldControl {
-  heading_element_index : Int
-  section_index : Int
+  heading_source_range : @base_common.OffsetRange
+  section_index : Int32
   collapsed : Bool
-} derive(Eq, Debug)
+}
 
 ///|
 /// Installs the reader-facing fold toggle on each listed heading and removes
@@ -724,16 +696,18 @@ pub fn MarkdownDocumentView::install_section_fold_controls(
 ) -> Unit {
   guard !self.disposed else { return }
   let children = self.article.get_children()
-  let wanted : Map[Int, MarkdownSectionFoldControl] = Map([])
+  let wanted : Map[(Int32, Int32), MarkdownSectionFoldControl] = Map([])
   for control in controls {
-    if control.heading_element_index >= 0 &&
-      control.heading_element_index < children.length() {
-      wanted[control.heading_element_index] = control
-    }
+    let range = control.heading_source_range
+    wanted[(range.start, range.end_exclusive)] = control
   }
-  for index, child in children {
+  for index in 0..<children.length() {
+    let child = children.item(index.to_double()).unwrap()
     let existing = child.query_selector(markdown_fold_toggle_selector)
-    match wanted.get(index) {
+    match
+      markdown_element_source_range(child, self.source.length()).bind(range => {
+        wanted.get((range.start, range.end_exclusive))
+      }) {
       Some(control) => {
         let button = match existing {
           Some(button) => button
@@ -751,9 +725,9 @@ pub fn MarkdownDocumentView::install_section_fold_controls(
           }
         }
         let (collapsed, expanded, label) = if control.collapsed {
-          ("true", "false", "Expand section")
+          ("true", "false", self.localization.text(ExpandSection))
         } else {
-          ("false", "true", "Collapse section")
+          ("false", "true", self.localization.text(CollapseSection))
         }
         button.set_attribute(
           "data-markdown-fold-section",
@@ -777,7 +751,7 @@ pub fn MarkdownDocumentView::install_section_fold_controls(
 /// projection replacements without per-button listener bookkeeping.
 pub fn MarkdownDocumentView::set_section_fold_toggle_handler(
   self : MarkdownDocumentView,
-  handler : (Int) -> Unit,
+  handler : (Int32) -> Unit,
 ) -> Unit {
   self.on_section_fold_toggle = handler
 }
@@ -790,7 +764,7 @@ let markdown_fold_toggle_selector : String = ".moonbit-viewer-markdown-fold-togg
 
 ///|
 fn markdown_first_child(element : @rdom.Element) -> @rdom.Node? {
-  element.get_children().get(0).map(first => first.as_node())
+  element.get_children().item(0).to_option().map(first => first.as_node())
 }
 
 ///|
@@ -798,7 +772,7 @@ fn markdown_first_child(element : @rdom.Element) -> @rdom.Node? {
 /// `None` for every other click. Buttons live inside headings, so `closest`
 /// from the real event target is exact; text selection and link activation in
 /// the same heading never reach here.
-fn markdown_fold_toggle_section(event : @rdom.Event) -> Int? {
+fn markdown_fold_toggle_section(event : @rdom.Event) -> Int32? {
   guard event.target().to_element() is Some(target) else { return None }
   guard target.closest("[data-markdown-fold-section]") is Some(button) else {
     return None
@@ -806,14 +780,13 @@ fn markdown_fold_toggle_section(event : @rdom.Event) -> Int? {
   guard button.get_attribute("data-markdown-fold-section") is Some(raw) else {
     return None
   }
-  markdown_parse_section_index(raw)
+  markdown_parse_dom_index(raw)
 }
 
 ///|
-/// Digit-only index parser for the toggle data attribute. Anything else --
-/// including an empty string -- is a malformed control and is ignored rather
-/// than routed to section 0.
-fn markdown_parse_section_index(raw : String) -> Int? {
+/// Digit-only parser for source offsets and control
+/// indices. Malformed attributes are ignored instead of selecting index 0.
+fn markdown_parse_dom_index(raw : String) -> Int32? {
   guard raw.length() > 0 && raw.length() <= 9 else { return None }
   let value = for unit in raw; value = 0 {
     guard unit >= '0' && unit <= '9' else { return None }
@@ -925,7 +898,7 @@ pub fn MarkdownDocumentView::scroll_height(
 ///|
 fn MarkdownDocumentView::element_for_source_offset(
   self : MarkdownDocumentView,
-  source_offset : Int,
+  source_offset : Int32,
 ) -> @rdom.Element? {
   for block in self.rendered.projection.code_blocks {
     if block.block_source_range.contains(source_offset) ||
@@ -938,32 +911,21 @@ fn MarkdownDocumentView::element_for_source_offset(
       }
     }
   }
-  let children = self.article.get_children()
-  for anchor in self.rendered.projection.block_anchors {
-    if !(anchor.source_range.contains(source_offset) ||
-      source_offset == anchor.source_range.end_exclusive) {
-      continue
-    }
-    match anchor.rendered_element_index {
-      Some(index) if index >= 0 && index < children.length() =>
-        return Some(children[index])
-      _ => ()
+  for owner in self.semantic_dom.source_elements {
+    if owner.source_range.contains(source_offset) ||
+      source_offset == owner.source_range.end_exclusive {
+      return Some(owner.element)
     }
   }
   let mut nearest_before : @rdom.Element? = None
   let mut first_mapped : @rdom.Element? = None
-  for anchor in self.rendered.projection.block_anchors {
-    guard anchor.rendered_element_index is Some(index) &&
-      index >= 0 &&
-      index < children.length() else {
-      continue
-    }
-    let element = children[index]
+  for owner in self.semantic_dom.source_elements {
+    guard owner.is_root_element else { continue }
     if first_mapped is None {
-      first_mapped = Some(element)
+      first_mapped = Some(owner.element)
     }
-    if anchor.source_range.start <= source_offset {
-      nearest_before = Some(element)
+    if owner.source_range.start <= source_offset {
+      nearest_before = Some(owner.element)
     } else {
       break
     }
@@ -981,7 +943,7 @@ fn MarkdownDocumentView::element_for_source_offset(
 /// ancestors are expanded before the target rectangle is measured.
 fn MarkdownDocumentView::scroll_toc_entry_into_view(
   self : MarkdownDocumentView,
-  source_offset : Int,
+  source_offset : Int32,
 ) -> Unit {
   guard !self.disposed &&
     self.element_for_source_offset(source_offset) is Some(element) else {
@@ -1004,7 +966,7 @@ fn MarkdownDocumentView::scroll_toc_entry_into_view(
 /// `start`/`nearest` landing, mirroring the viewport's `scroll-padding-top`.
 pub fn MarkdownDocumentView::reveal_source_offset(
   self : MarkdownDocumentView,
-  source_offset : Int,
+  source_offset : Int32,
   vertical_alignment : String,
 ) -> Unit {
   guard !self.disposed &&
@@ -1051,17 +1013,12 @@ pub fn MarkdownDocumentView::visible_source_ranges(
   let viewport_rect = self.viewport.get_bounding_client_rect()
   let viewport_top = viewport_rect.get_top()
   let viewport_bottom = viewport_rect.get_bottom()
-  let children = self.article.get_children()
   let result : Array[@base_common.OffsetRange] = []
-  for anchor in self.rendered.projection.block_anchors {
-    guard anchor.rendered_element_index is Some(index) &&
-      index >= 0 &&
-      index < children.length() else {
-      continue
-    }
-    let rect = children[index].get_bounding_client_rect()
+  for owner in self.semantic_dom.source_elements {
+    guard owner.is_root_element else { continue }
+    let rect = owner.element.get_bounding_client_rect()
     if rect.get_bottom() > viewport_top && rect.get_top() < viewport_bottom {
-      result.push(anchor.source_range)
+      result.push(owner.source_range)
     }
   }
   result
@@ -1071,13 +1028,7 @@ pub fn MarkdownDocumentView::visible_source_ranges(
 pub fn MarkdownDocumentView::has_rendered_source_anchors(
   self : MarkdownDocumentView,
 ) -> Bool {
-  let child_count = self.article.get_children().length()
-  self.rendered.projection.block_anchors.any(anchor => {
-    match anchor.rendered_element_index {
-      Some(index) => index >= 0 && index < child_count
-      None => false
-    }
-  })
+  !self.semantic_dom.source_elements.is_empty()
 }
 
 ///|
@@ -1098,11 +1049,12 @@ pub fn MarkdownDocumentView::dispose(self : MarkdownDocumentView) -> Unit {
 
 ///|
 /// One row of the pinned table-of-contents bar.
+#derive(Eq, Debug)
 pub(all) struct MarkdownTocBarEntry {
-  depth : Int
+  depth : Int32
   text : String
-  source_offset : Int
-} derive(Eq, Debug)
+  source_offset : Int32
+}
 
 ///|
 /// Replaces the TOC bar's rows and the navigation handler.
@@ -1115,7 +1067,7 @@ pub(all) struct MarkdownTocBarEntry {
 pub fn MarkdownDocumentView::set_toc_entries(
   self : MarkdownDocumentView,
   entries : Array[MarkdownTocBarEntry],
-  on_navigate : (Int) -> Unit,
+  on_navigate : (Int32) -> Unit,
 ) -> Unit {
   guard !self.disposed else { return }
   self.on_toc_navigate = on_navigate
@@ -1123,7 +1075,7 @@ pub fn MarkdownDocumentView::set_toc_entries(
   // Re-read the first child every pass: the underlying collection is live in
   // a real browser, so removing while iterating a snapshot hands the DOM an
   // undefined mid-loop.
-  while self.toc_list.get_children() is [stale, ..] {
+  while self.toc_list.get_children().item(0).to_option() is Some(stale) {
     self.toc_list.as_node().remove_child(stale.as_node())
   }
   for entry in entries {
@@ -1143,17 +1095,60 @@ pub fn MarkdownDocumentView::set_toc_entries(
   }
   if entries.length() >= 3 {
     self.toc_nav.set_attribute("data-toc-visible", "true")
-    self.toc_toggle.set_attribute(
-      "aria-label",
-      "Contents, \{entries.length()} sections",
-    )
-    // textContent assignment already replaces every child.
-    self.toc_toggle.set_property(
-      "textContent",
-      @js.Value::cast_from("Contents \u{00b7} \{entries.length()}"),
-    )
+    self.refresh_localized_labels()
   } else {
     self.toc_nav.set_attribute("data-toc-visible", "false")
+  }
+}
+
+///|
+fn MarkdownDocumentView::refresh_localized_labels(
+  self : MarkdownDocumentView,
+) -> Unit {
+  self.root.set_attribute(
+    "aria-label",
+    self.localization.text(ReadonlyMarkdown),
+  )
+  self.toc_nav.set_attribute(
+    "aria-label",
+    self.localization.text(TableOfContents),
+  )
+  let count = self.toc_list.get_children().length()
+  let (label, title) = match self.localization.language() {
+    English => ("Contents, \{count} sections", "Contents · \{count}")
+    Spanish =>
+      (
+        if count == 1 {
+          "Contenido, 1 sección"
+        } else {
+          "Contenido, \{count} secciones"
+        },
+        "Contenido · \{count}",
+      )
+    SimplifiedChinese => ("目录，共 \{count} 节", "目录 · \{count}")
+    TraditionalChinese => ("目錄，共 \{count} 節", "目錄 · \{count}")
+    Japanese => ("目次、\{count} セクション", "目次 · \{count}")
+  }
+  self.toc_toggle.set_attribute("aria-label", label)
+  self.toc_toggle.set_property("textContent", @js.Value::cast_from(title))
+  let children = self.article.get_children()
+  for index in 0..<children.length() {
+    let child = children.item(index.to_double()).unwrap()
+    if child.query_selector(markdown_fold_toggle_selector) is Some(button) {
+      button.set_attribute(
+        "aria-label",
+        self.localization.text(
+          if button.get_attribute("data-collapsed") == Some("true") {
+            ExpandSection
+          } else {
+            CollapseSection
+          },
+        ),
+      )
+    }
+    if child.get_attribute("data-markdown-phrase-divider") is Some(_) {
+      child.set_attribute("aria-label", self.localization.text(ItemSeparator))
+    }
   }
 }
 

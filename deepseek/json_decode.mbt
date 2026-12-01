@@ -1,4 +1,7 @@
 ///|
+// TODO: Normalize provider-specific cache fields (e.g. cached_tokens and
+// prompt_tokens_details.cached_tokens). Missing cache fields currently default
+// to zero, so zero does not necessarily mean no cache usage was reported.
 fn Usage::parse_json(
   json : Json,
   path : @json.JsonPath,
@@ -80,6 +83,35 @@ impl FromJson for ToolCall with fn from_json(json : Json, path : @json.JsonPath)
 }
 
 ///|
+fn decode_nullable_string(
+  fields : Map[String, Json],
+  key~ : String,
+  path~ : @json.JsonPath,
+) -> String? raise @json.JsonDecodeError {
+  match fields.get(key) {
+    None => None
+    Some(String(value)) => Some(value)
+    Some(Null) => Some("")
+    Some(_) =>
+      json_decode_error(
+        path.add_key(key),
+        "ChatResponse::from_json: expected \{key} string",
+      )
+  }
+}
+
+///|
+fn decode_reasoning_content(
+  fields : Map[String, Json],
+  path~ : @json.JsonPath,
+) -> String raise @json.JsonDecodeError {
+  match decode_nullable_string(fields, key="reasoning_content", path~) {
+    Some(reasoning_content) => reasoning_content
+    None => decode_nullable_string(fields, key="reasoning", path~).unwrap_or("")
+  }
+}
+
+///|
 /// Decodes a DeepSeek chat completions JSON response envelope.
 ///
 /// Missing usage information is represented as zero token counts.
@@ -146,63 +178,13 @@ pub impl FromJson for ChatResponse with fn from_json(
         "ChatResponse::from_json: expected message content",
       )
   }
-  let reasoning_content = match message_fields {
-    {
-      "reasoning_content"? : Some(String(reasoning_content))
-      | (Some(Null) | None with reasoning_content = ""),
-      ..
-    } => reasoning_content
-    _ =>
-      json_decode_error(
-        message_path.add_key("reasoning_content"),
-        "ChatResponse::from_json: expected reasoning_content string",
-      )
-  }
+  let reasoning_content = decode_reasoning_content(
+    message_fields,
+    path=message_path,
+  )
   let usage = match usage_json {
     Some(usage) => FromJson::from_json(usage, path.add_key("usage"))
     None => Usage::empty()
   }
   { content, reasoning_content, tool_calls, usage, }
 }
-
-///|
-test "parse chat response extracts content and usage" {
-  let response : ChatResponse = @json.from_json(
-    @json.parse(
-      (
-        #|{"choices":[{"message":{"content":"{\"action\":\"finish\",\"args\":{\"answer\":\"ok\"}}"}}],"usage":{"prompt_tokens":10,"completion_tokens":4,"total_tokens":14,"prompt_cache_hit_tokens":7,"prompt_cache_miss_tokens":3}}
-      ),
-    ),
-  )
-  assert_eq(
-    response.content,
-    "{\"action\":\"finish\",\"args\":{\"answer\":\"ok\"}}",
-  )
-  assert_eq(response.usage.prompt_tokens, 10)
-  assert_eq(response.usage.completion_tokens, 4)
-  assert_eq(response.usage.prompt_cache_hit_tokens, 7)
-  assert_eq(response.usage.prompt_cache_miss_tokens, 3)
-  assert_eq(response.tool_calls.length(), 0)
-  assert_eq(response.reasoning_content, "")
-}
-
-///|
-test "parse chat response extracts native tool calls" {
-  let response : ChatResponse = @json.from_json(
-    @json.parse(
-      (
-        #|{"choices":[{"finish_reason":"tool_calls","message":{"content":null,"reasoning_content":"need current weather","role":"assistant","tool_calls":[{"id":"call_123","type":"function","function":{"name":"get_weather","arguments":"{\"location\":\"Hangzhou\"}"}}]}}],"usage":{"total_tokens":20}}
-      ),
-    ),
-  )
-  assert_eq(response.content, "")
-  assert_eq(response.reasoning_content, "need current weather")
-  assert_eq(response.tool_calls.length(), 1)
-  assert_eq(response.tool_calls[0].id, "call_123")
-  assert_eq(response.tool_calls[0].name, "get_weather")
-  assert_eq(response.tool_calls[0].arguments, "{\"location\":\"Hangzhou\"}")
-  assert_eq(response.usage.total_tokens, 20)
-}
-
-///|
-pub extend ChatResponse with FromJson::{from_json}

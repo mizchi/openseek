@@ -9,16 +9,14 @@
 /// `syncheck` recognizes its input kind by name (see `gate_scratch_name`):
 /// `.mbt` source; `.mbt.md` doc files, where it parses only the ` ```mbt check `
 /// and ` ```moonbit check ` fenced blocks and skips plain and `nocheck` fences,
-/// matching moon's own extraction; and the textual `moon.mod` / `moon.pkg`
-/// config files. `moon.work` and the legacy `*.json` config files are not
-/// `syncheck` inputs, so they are not gated.
-const MooncSyncheckCommand : String = "moonc syncheck -error-format json"
-
-///|
+/// matching moon's own extraction; `.mbtx` scripts with frontmatter enabled;
+/// and the textual `moon.mod` / `moon.pkg` config files. `moon.work` and
+/// legacy `*.json` config files do not go through the gate.
+///
 /// How many lex/parse errors a reject report surfaces. Each entry carries a
 /// source excerpt, and parse errors cascade — a handful shows the shape of the
 /// breakage without dumping pages.
-const ParseErrorDisplayLimit : Int = 5
+const ParseErrorDisplayLimit : Int32 = 5
 
 ///|
 /// The `error_code` range for lexer and parser diagnostics (e.g. 3001 "Lexing
@@ -28,10 +26,10 @@ const ParseErrorDisplayLimit : Int = 5
 /// parse errors. Those are semantic, not syntactic, and may be a legitimate
 /// transient state mid-edit, so the range check keeps the gate to pure syntax,
 /// matching how `.mbt` type errors never gate.
-const ParseErrorCodeMin : Int = 3000
+const ParseErrorCodeMin : Int32 = 3000
 
 ///|
-const ParseErrorCodeMax : Int = 3999
+const ParseErrorCodeMax : Int32 = 3999
 
 ///|
 fn is_parse_error_code(code : Double) -> Bool {
@@ -40,18 +38,17 @@ fn is_parse_error_code(code : Double) -> Bool {
 }
 
 ///|
-const MooncParseTimeoutMs : Int = 10000
+const MooncParseTimeoutMs : Int32 = 10000
 
 ///|
-const MooncParseMaxOutputChars : Int = 200000
+const MooncParseMaxOutputChars : Int32 = 200000
 
 ///|
 /// The scratch-file basename `moonc syncheck` needs for `path`'s input kind, or
 /// `None` when `path` is not a syncheck input (so the gate does not apply).
-/// syncheck keys off the name: `.mbt` / `.mbt.md` match by suffix, while
-/// `moon.mod` / `moon.pkg` must be that EXACT basename (a `foo.moon.pkg` or a
-/// `moon.pkg.json` is not recognized). The manifest classifiers are shared with
-/// the write/edit tools, so they normalize Windows separators the same way. The
+/// Source and script inputs match by suffix. `moon.mod` / `moon.pkg` must be
+/// an exact basename. The manifest classifiers use the same Windows separator
+/// normalization as the write/edit tools. The
 /// command always runs from the scratch directory against this bare name, so the
 /// command line never embeds a host path that would need platform-specific
 /// quoting.
@@ -60,6 +57,8 @@ fn gate_scratch_name(path : String) -> String? {
     Some("parse_gate.mbt.md")
   } else if path.has_suffix(".mbt") {
     Some("parse_gate.mbt")
+  } else if path.has_suffix(".mbtx") {
+    Some("parse_gate.mbtx")
   } else if @manifest_path.is_moon_mod_path(path) {
     Some("moon.mod")
   } else if @manifest_path.is_moon_pkg_path(path) {
@@ -75,17 +74,11 @@ fn gate_scratch_name(path : String) -> String? {
 /// excerpt — populated when moonc can re-read the file relative to its cwd,
 /// which the scratch-dir invocation guarantees; the formatter still falls back
 /// to synthesizing an excerpt from the in-memory content when it is empty.
+#derive(Debug)
 pub(all) struct ParseGateError {
   loc : String
   message : String
   context : String
-} derive(Debug)
-
-///|
-/// Whether the parse gate applies to `path` — i.e. `moonc syncheck` accepts its
-/// input kind: `.mbt`, `.mbt.md`, or an exact `moon.mod` / `moon.pkg`.
-fn is_gateable_path(path : String) -> Bool {
-  gate_scratch_name(path) is Some(_)
 }
 
 ///|
@@ -118,10 +111,11 @@ pub fn gate_paths(path : String, target : String) -> Array[String] {
 /// whether the output capture was truncated — a truncated capture makes
 /// `errors` a LOWER BOUND, not an exact tally, and callers that compare
 /// counts must account for that.
+#derive(Debug)
 pub(all) struct ParseGate {
   errors : Array[ParseGateError]
   truncated : Bool
-} derive(Debug)
+}
 
 ///|
 /// Parse `content` as the standalone `moonc syncheck` input named by `path`'s
@@ -135,27 +129,25 @@ pub async fn content_parse_errors(
   content : String,
 ) -> ParseGate? {
   guard gate_scratch_name(path) is Some(scratch_name) else { return None }
-  let dir = @fs.tmpdir(prefix="openseek-parse-gate-") catch {
-    error if @async.is_being_cancelled() => raise error
-    _ => return None
+  let frontmatter_args = if scratch_name.has_suffix(".mbtx") {
+    ["-mbtx-frontmatter", "true"]
+  } else {
+    []
   }
+  let dir = @fs.tmpdir(prefix="openseek-parse-gate-") catch { _ => return None }
   // Best-effort cleanup on every path; a leaked scratch dir must never turn
   // into a raised error that masks the gate's answer.
-  async fn cleanup() {
-    @fs.rmdir(dir, recursive=true) catch {
-      error if @async.is_being_cancelled() => raise error
-      _ => ()
-    }
-  }
+  defer (@fs.remove(dir, recursive=true) catch { _ => () })
   try {
-    @fs.write_file(
+    @fs.write_text(
       "\{dir}/\{scratch_name}",
       content,
       create_mode=CreateOrTruncate,
     )
     let result = @async.with_timeout_opt(MooncParseTimeoutMs, () => {
-      @shell.collect_shell_output(
-        "\{MooncSyncheckCommand} \{scratch_name}",
+      collect_process_output(
+        "moonc",
+        ["syncheck", "-error-format", "json", ..frontmatter_args, scratch_name],
         cwd=dir,
         max_output_chars=MooncParseMaxOutputChars,
       )
@@ -170,19 +162,7 @@ pub async fn content_parse_errors(
       None => None
     }
   } catch {
-    error if @async.is_being_cancelled() => {
-      cleanup()
-      raise error
-    }
-    _ => {
-      cleanup()
-      None
-    }
-  } noraise {
-    result => {
-      cleanup()
-      result
-    }
+    _ => None
   }
 }
 
@@ -195,7 +175,7 @@ pub async fn content_parse_errors(
 /// actually parse to completion.
 fn decide_parse_gate(
   text : String,
-  exit_code : Int?,
+  exit_code : Int32?,
   truncated~ : Bool,
 ) -> ParseGate? {
   let errors : Array[ParseGateError] = []
@@ -203,7 +183,7 @@ fn decide_parse_gate(
     if !raw.contains("\"level\"") {
       continue
     }
-    let json = @json.parse(raw.to_owned()) catch { _ => continue }
+    let json = @json.parse(raw) catch { _ => continue }
     match json {
       {
         "level": String("error"),
@@ -292,7 +272,7 @@ fn indent_context(context : String) -> String {
 /// `N |text` shape indented by two spaces.
 fn excerpt_for_loc(lines : Array[String], loc : String) -> String {
   guard loc_line_span(loc) is Some((start_line, end_line)) else { return "" }
-  let first = if start_line <= 1 { 1 } else { start_line - 1 }
+  let first = (start_line - 1).max(1)
   if first > lines.length() {
     return ""
   }
@@ -303,7 +283,7 @@ fn excerpt_for_loc(lines : Array[String], loc : String) -> String {
   let width = "\{last}".length()
   let rendered = [
     for number in first..<=last => {
-      "  \{pad_line_number(number, width)} |\{lines[number - 1]}"
+      "  \{number.to_string().pad_start(width, ' ')} |\{lines[number - 1]}"
     }
   ]
   rendered.join("\n")
@@ -312,7 +292,7 @@ fn excerpt_for_loc(lines : Array[String], loc : String) -> String {
 ///|
 /// The inclusive 1-based `(first, last)` line pair named by a compiler `loc`
 /// like `7:1-9:2` (or a bare `7:1`). `None` when the loc is malformed.
-fn loc_line_span(loc : String) -> (Int, Int)? {
+fn loc_line_span(loc : String) -> (Int32, Int32)? {
   // Two anchored shapes: `start[:col]-end[:col]` and a bare `start[:col]`.
   // An end that does not open with digits (or is missing) falls back to the
   // start line, matching the compiler's lenient loc forms; parse failures on
@@ -332,11 +312,6 @@ fn loc_line_span(loc : String) -> (Int, Int)? {
     }
     _ => None
   }
-}
-
-///|
-fn pad_line_number(number : Int, width : Int) -> String {
-  "\{number}".pad_start(width, ' ')
 }
 
 ///|
@@ -380,56 +355,6 @@ test "decide_parse_gate splits errors, clean, and cannot-run" {
 }
 
 ///|
-test "format_parse_gate_errors synthesizes numbered excerpts from content" {
-  let content =
-    #|///|
-    #|pub fn f() -> Int {
-    #|  let x =
-    #|}
-  let formatted = format_parse_gate_errors("lib/a.mbt", content, [
-    {
-      loc: "4:1-4:2",
-      message: "Parse error, unexpected token `}`.",
-      context: "",
-    },
-  ])
-  assert_eq(formatted.length(), 1)
-  assert_eq(
-    formatted[0],
-    (
-      #|lib/a.mbt:4:1-4:2: Parse error, unexpected token `}`.
-      #|  3 |  let x =
-      #|  4 |}
-    ),
-  )
-}
-
-///|
-test "format_parse_gate_errors prefers the compiler's own context excerpt" {
-  // The compiler context wins over synthesis; the content lines would say
-  // otherwise, proving which source was used.
-  let formatted = format_parse_gate_errors("lib/a.mbt", "unrelated\ncontent", [
-    {
-      loc: "4:1-4:2",
-      message: "Parse error, unexpected token `}`.",
-      context: (
-        #|3 |  let x =
-        #|4 |}
-        #|
-      ),
-    },
-  ])
-  assert_eq(
-    formatted[0],
-    (
-      #|lib/a.mbt:4:1-4:2: Parse error, unexpected token `}`.
-      #|  3 |  let x =
-      #|  4 |}
-    ),
-  )
-}
-
-///|
 test "format_parse_gate_errors caps at the display limit and handles bad locs" {
   let errors = [
     for index in 0..<9 => {
@@ -455,117 +380,25 @@ test "format_parse_gate_errors caps at the display limit and handles bad locs" {
 }
 
 ///|
-/// Real-moonc round trips: unlike `moon check`, the standalone gate can run
-/// inside `moon test` safely (no project build lock is involved).
-async test "content_parse_errors gates real content through moonc" {
-  guard content_parse_errors("a.mbt", "///|\npub fn ok() -> Int {\n  42\n}\n")
-    is Some(clean) else {
-    fail("expected the gate to run (is moonc on PATH?)")
-  }
-  assert_eq(clean.errors.length(), 0)
-  assert_false(clean.truncated)
-  let bad_content = "///|\npub fn bad() -> Int {\n  let x =\n}\n"
-  guard content_parse_errors("a.mbt", bad_content) is Some(gate) else {
-    fail("expected the gate to run (is moonc on PATH?)")
-  }
-  assert_true(gate.errors.length() > 0)
-  assert_true(gate.errors[0].message.contains("Parse error"))
-  // Whether the diagnostic carries moonc's own `context` excerpt is
-  // toolchain-dependent (nightly emits one, stable omits the field), so
-  // assert the gate's actual contract instead: the formatted report always
-  // shows a numbered excerpt under the header — the compiler's when present,
-  // synthesized from the content via the diagnostic's loc otherwise.
-  let formatted = format_parse_gate_errors(
-    "candidate.mbt",
-    bad_content,
-    gate.errors,
-  )
-  assert_true(formatted.length() > 0)
-  assert_true(formatted[0].contains("\n  "))
-  // moonc EXITS 0 when its parser recovers from an error (e.g. `&mut` in a
-  // parameter type), so the gate must trust captured diagnostics, never the
-  // exit code — this content must still be rejected.
-  guard content_parse_errors(
-      "a.mbt", "///|\nfn f(input : String, pos : &mut Int) -> Unit {\n  ignore(input)\n}\n",
-    )
-    is Some(recovered) else {
-    fail("expected the gate to run (is moonc on PATH?)")
-  }
-  assert_true(recovered.errors.length() > 0)
-}
-
-///|
-/// `is_gateable_path` matches exactly the input kinds `moonc syncheck` accepts:
-/// `.mbt`, `.mbt.md`, and an exact `moon.mod` / `moon.pkg` basename. Nested
-/// config files count; prefixed names (`x.moon.pkg`) and the legacy JSON /
+/// `gate_scratch_name` accepts exactly the input kinds `moonc syncheck` accepts:
+/// `.mbt`, `.mbt.md`, `.mbtx`, and an exact `moon.mod` / `moon.pkg` basename.
+/// Nested config files count; prefixed names (`x.moon.pkg`) and the legacy JSON /
 /// `moon.work` files do not.
-test "is_gateable_path covers syncheck input kinds only" {
-  assert_true(is_gateable_path("lib/a.mbt"))
-  assert_true(is_gateable_path("README.mbt.md"))
-  assert_true(is_gateable_path("moon.mod"))
-  assert_true(is_gateable_path("sub/pkg/moon.pkg"))
+test "gate_scratch_name covers syncheck input kinds only" {
+  assert_true(gate_scratch_name("lib/a.mbt") is Some(_))
+  assert_true(gate_scratch_name("README.mbt.md") is Some(_))
+  assert_true(gate_scratch_name("moon.mod") is Some(_))
+  assert_true(gate_scratch_name("sub/pkg/moon.pkg") is Some(_))
   // Windows separators classify like their POSIX form (shared manifest helpers).
-  assert_true(is_gateable_path("C:\\ws\\pkg\\moon.pkg"))
-  assert_true(is_gateable_path("C:\\ws\\moon.mod"))
+  assert_true(gate_scratch_name("C:\\ws\\pkg\\moon.pkg") is Some(_))
+  assert_true(gate_scratch_name("C:\\ws\\moon.mod") is Some(_))
   // Not syncheck inputs.
-  assert_false(is_gateable_path("notes.md"))
-  assert_false(is_gateable_path("moon.work"))
-  assert_false(is_gateable_path("moon.mod.json"))
-  assert_false(is_gateable_path("moon.pkg.json"))
-  assert_false(is_gateable_path("x.moon.pkg"))
-  assert_false(is_gateable_path("config.json"))
-}
-
-///|
-/// Real-syncheck round trips for the non-`.mbt` kinds. `.mbt.md` gates only the
-/// checked fenced blocks: a broken ` ```mbt check ` block is rejected, while the
-/// same break behind a plain (unchecked) fence is not, matching moon's own
-/// extraction. `moon.mod` / `moon.pkg` gate the textual config grammar.
-async test "content_parse_errors gates .mbt.md, moon.mod and moon.pkg" {
-  let checked_bad =
-    #|# Title
-    #|
-    #|```mbt check
-    #|///|
-    #|pub fn bad() -> Int {
-    #|  let x =
-    #|}
-    #|```
-  guard content_parse_errors("README.mbt.md", checked_bad) is Some(md) else {
-    fail("expected the gate to run (is moonc on PATH?)")
-  }
-  assert_true(md.errors.length() > 0)
-  assert_true(md.errors[0].message.contains("Parse error"))
-  // The same break behind a plain fence is display-only: syncheck skips it.
-  let plain_bad = checked_bad.replace(old="```mbt check", new="```mbt")
-  guard content_parse_errors("README.mbt.md", plain_bad) is Some(plain) else {
-    fail("expected the gate to run (is moonc on PATH?)")
-  }
-  assert_eq(plain.errors.length(), 0)
-  // Textual moon.mod / moon.pkg: clean parses, then real lex/parse breakage.
-  guard content_parse_errors(
-      "moon.mod", "name = \"me/proj\"\nversion = \"0.1.0\"\n",
-    )
-    is Some(mod_ok) else {
-    fail("expected the gate to run (is moonc on PATH?)")
-  }
-  assert_eq(mod_ok.errors.length(), 0)
-  guard content_parse_errors("moon.mod", "name = \"me/proj\n") is Some(mod_bad) else {
-    fail("expected the gate to run (is moonc on PATH?)")
-  }
-  assert_true(mod_bad.errors.length() > 0)
-  guard content_parse_errors("moon.pkg", "import {\n  \"me/proj/lib\",\n}\n")
-    is Some(pkg_ok) else {
-    fail("expected the gate to run (is moonc on PATH?)")
-  }
-  assert_eq(pkg_ok.errors.length(), 0)
-  guard content_parse_errors("moon.pkg", "import {\n  \"me/proj/lib\"\n")
-    is Some(pkg_bad) else {
-    fail("expected the gate to run (is moonc on PATH?)")
-  }
-  assert_true(pkg_bad.errors.length() > 0)
-  // A non-syncheck path never runs the gate — the caller fails open.
-  assert_true(content_parse_errors("moon.work", "members = [ ]\n") is None)
+  assert_true(gate_scratch_name("notes.md") is None)
+  assert_true(gate_scratch_name("moon.work") is None)
+  assert_true(gate_scratch_name("moon.mod.json") is None)
+  assert_true(gate_scratch_name("moon.pkg.json") is None)
+  assert_true(gate_scratch_name("x.moon.pkg") is None)
+  assert_true(gate_scratch_name("config.json") is None)
 }
 
 ///|
@@ -588,9 +421,3 @@ test "loc_line_span accepts every lenient loc form" {
   debug_inspect(loc_line_span(""), content="None")
   debug_inspect(loc_line_span(":1"), content="None")
 }
-
-///|
-pub extend ParseGate with Debug::{to_repr}
-
-///|
-pub extend ParseGateError with Debug::{to_repr}

@@ -5,87 +5,168 @@ import {
   "moonbit-community/rabbita",
   "moonbit-community/rabbita/cmd",
   "moonbit-community/rabbita/html",
+  "moonbitlang/core/debug",
+  "openseek_desktop/frontend/cloud_client",
+  "openseek_desktop/frontend/i18n",
   "openseek_desktop/frontend/interop",
-  "openseek_desktop/internal/protocol",
+  "openseek_desktop/protocol",
 }
 
 // Values
-pub fn catalog_from_reply(@protocol.SkillsCatalogReply) -> Array[MarketItem]
+pub fn component(@rabbita.Val[Input], @rabbita.Val[State], @rabbita.Val[@i18n.Locale], @rabbita.Val[Bool], @cmd.Emit[Msg]) -> @rabbita.Val[(@html.Html, @html.Html)]
 
-pub fn component(@rabbita.Val[Input], @rabbita.Val[State], @cmd.Emit[Msg]) -> @rabbita.Val[@html.Html]
+pub fn detail_title(@i18n.Locale) -> String
 
-pub fn installed_from_reply(@protocol.InstalledSkillsReply) -> Array[InstalledItem]
+pub fn installed_from_reply(@protocol.InstalledSkillsReply) -> Array[InstalledItem] raise SkillReplyError
 
-pub fn source_label(MarketItem) -> String
+pub async fn installed_reply(Library) -> @protocol.InstalledSkillsReply
 
 // Errors
+pub suberror SkillReplyError {
+  SkillReplyError(String)
+}
 
 // Types and methods
+#derive(Eq)
+pub enum BrowseSection {
+  Discover
+  InstalledSkills
+}
+
+#derive(Eq)
 pub(all) struct Input {
-  channel : @interop.ChannelId
+  library : Library
   installed : Array[InstalledItem]
-} derive(Eq)
+  choices : Array[LibraryChoice]
+  locale : @i18n.Locale
+}
+pub fn Input::available(Self) -> Bool
 pub fn Input::equal(Self, Self) -> Bool
 pub fn Input::not_equal(Self, Self) -> Bool
 
+#derive(Eq, @debug.Debug)
 pub(all) struct InstalledItem {
   id : String
   name : String
   description : String
   source : String
-} derive(Eq)
+  registry : @protocol.RegistrySkillIdentity?
+  enabled : Bool
+  builtin : Bool
+}
 pub fn InstalledItem::equal(Self, Self) -> Bool
 pub fn InstalledItem::not_equal(Self, Self) -> Bool
+pub fn InstalledItem::to_repr(Self) -> @debug.Repr
 
+#derive(Eq)
+pub(all) enum Library {
+  Host(@interop.ChannelId)
+  Cloud(@cloud_client.Access)
+}
+pub fn Library::equal(Self, Self) -> Bool
+pub fn Library::not_equal(Self, Self) -> Bool
+
+#derive(Eq)
+pub(all) struct LibraryChoice {
+  library : Library
+  name : String?
+  available : Bool
+}
+pub fn LibraryChoice::equal(Self, Self) -> Bool
+pub fn LibraryChoice::not_equal(Self, Self) -> Bool
+
+#derive(Eq)
+pub struct LibrarySelection {
+  library : Library
+  installed : Array[InstalledItem]
+}
+pub fn LibrarySelection::equal(Self, Self) -> Bool
+pub fn LibrarySelection::not_equal(Self, Self) -> Bool
+
+#derive(Eq, @debug.Debug)
 pub(all) struct MarketItem {
   name : String
   module_name : String
-  package_path : String
   version : String
   description : String
   author : String
   repository : String
-} derive(Eq)
+}
 pub fn MarketItem::equal(Self, Self) -> Bool
 pub fn MarketItem::not_equal(Self, Self) -> Bool
+pub fn MarketItem::to_repr(Self) -> @debug.Repr
 
 pub(all) enum Msg {
   QueryChanged(String)
   RefreshCatalog
-  CatalogLoaded(channel~ : @interop.ChannelId, items~ : Array[MarketItem])
-  CatalogFailed(channel~ : @interop.ChannelId, message~ : String)
+  CatalogLoaded(library~ : Library, items~ : Array[MarketItem])
+  CatalogFailed(library~ : Library, message~ : String)
   Install(MarketItem)
-  Uninstall(String)
-  ActionDone(channel~ : @interop.ChannelId, key~ : String, error~ : String)
+  Uninstall(InstalledItem)
+  Update(MarketItem)
+  ToggleEnabled(String)
+  ActionDone(library~ : Library, action~ : PendingSkillAction, error~ : String?)
   PreviewMarket(MarketItem)
   PreviewInstalled(InstalledItem)
-  PreviewLoaded(request~ : Int, target~ : PreviewTarget, content~ : String)
-  PreviewFailed(request~ : Int, target~ : PreviewTarget, message~ : String)
+  PreviewLoaded(library~ : Library, request~ : Int32, target~ : PreviewTarget, content~ : String)
+  PreviewFailed(library~ : Library, request~ : Int32, target~ : PreviewTarget, message~ : String)
   BackToList
-  SkillsScrolled(Double)
+  Browse(BrowseSection)
+  SetFilterOpen(Bool)
+  FilterBy(StatusFilter)
+  ClearFilters
+  SelectLibrary(Library)
 }
 
+#derive(Eq)
 pub enum Outcome {
-  LibraryChanged(channel~ : @interop.ChannelId)
-} derive(Eq)
+  LibraryChanged(library~ : Library)
+  LibrarySelected(Library)
+}
 pub fn Outcome::equal(Self, Self) -> Bool
 pub fn Outcome::not_equal(Self, Self) -> Bool
 
-type Preview derive(Eq)
+#derive(Eq)
+pub(all) enum PendingSkillAction {
+  Installing(source~ : String)
+  Uninstalling(source~ : String, id~ : String)
+  Updating(source~ : String)
+  SettingEnabled(source~ : String, id~ : String, enabled~ : Bool)
+}
+pub fn PendingSkillAction::equal(Self, Self) -> Bool
+pub fn PendingSkillAction::not_equal(Self, Self) -> Bool
+
+#derive(Eq)
+type Preview
 pub fn Preview::equal(Self, Self) -> Bool
 pub fn Preview::not_equal(Self, Self) -> Bool
 
-type PreviewTarget derive(Eq)
+#derive(Eq)
+type PreviewTarget
 pub fn PreviewTarget::equal(Self, Self) -> Bool
 pub fn PreviewTarget::not_equal(Self, Self) -> Bool
 
-type State derive(Eq)
+#derive(Eq)
+type State
+pub fn State::detail_open(Self, Library) -> Bool
 pub fn State::empty() -> Self
 pub fn State::equal(Self, Self) -> Bool
 pub fn State::handle(Self, @cmd.Emit[Msg], Msg, Input) -> (@cmd.Cmd, Self, Outcome?)
 pub fn State::not_equal(Self, Self) -> Bool
 pub fn State::opening(Self, @cmd.Emit[Msg], Input) -> (@cmd.Cmd, Self)
-pub fn State::with_notice(Self, String) -> Self
+pub fn State::selection(Self) -> LibrarySelection?
+pub fn State::sync_library(Self, @cmd.Emit[Msg], Input) -> (@cmd.Cmd, Self)
+pub fn State::with_builtin_errors(Self, Library, Array[@protocol.BuiltinSkillError]) -> Self
+pub fn State::with_installed(Self, Library, Array[InstalledItem]) -> Self
+pub fn State::with_library_error(Self, String) -> Self
+
+#derive(Eq)
+pub enum StatusFilter {
+  AllSkills
+  EnabledSkills
+  DisabledSkills
+  WithUpdates
+}
 
 // Type aliases
 

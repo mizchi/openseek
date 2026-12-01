@@ -6,10 +6,16 @@ import {
   "moonbit-community/rabbita/cmd",
   "moonbit-community/rabbita/html",
   "moonbitlang/core/debug",
+  "openseek_desktop/frontend/action_menu",
+  "openseek_desktop/frontend/i18n",
 }
 
 // Values
-pub fn component(@rabbita.Val[Input], Actions) -> @rabbita.Val[Array[(String, @html.Html)]]
+pub const RenameFieldId : String = "conversation-rename-input"
+
+pub fn component(@rabbita.Val[@i18n.Locale], @rabbita.Val[Input], Actions, @rabbita.Val[Search], scope? : String) -> @rabbita.Val[(String, @html.Html)]
+
+pub fn open_id(Id, scope? : String) -> String
 
 // Errors
 
@@ -19,49 +25,163 @@ pub(all) struct Actions {
   archive : (Id) -> @cmd.Cmd
   restore : (Id) -> @cmd.Cmd
   delete : (Id) -> @cmd.Cmd
+  rename : (Id, String, String?) -> @cmd.Cmd
+  rename_edit : (Id, RenameEdit) -> @cmd.Cmd
 }
 
+#derive(Eq, Hash, @debug.Debug)
+pub(all) enum ConversationSource {
+  OpenSeekLive
+  CloudLive
+  CloudArchived
+  OpenSeekArchived
+  CodexLive
+  CodexArchived
+  CodexDraft
+}
+pub fn ConversationSource::equal(Self, Self) -> Bool
+pub fn ConversationSource::hash(Self) -> Int32
+pub fn ConversationSource::hash_combine(Self, Hasher) -> Unit
+pub fn ConversationSource::not_equal(Self, Self) -> Bool
+pub fn ConversationSource::to_repr(Self) -> @debug.Repr
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ExcerptRole {
+  User
+  Assistant
+}
+
+#derive(Eq, Hash, @debug.Debug)
 pub(all) struct Id {
-  source : String
+  source : ConversationSource
   channel : String
   conversation : String
   root : String?
-} derive(Eq, Hash, @debug.Debug)
-pub fn Id::Id(source~ : String, channel~ : String, conversation~ : String, root? : String) -> Self
+}
+pub fn Id::Id(source~ : ConversationSource, channel~ : String, conversation~ : String, root? : String) -> Self
 pub fn Id::channel(Self) -> String
 pub fn Id::conversation(Self) -> String
+pub fn Id::equal(Self, Self) -> Bool
+pub fn Id::hash(Self) -> Int32
+pub fn Id::hash_combine(Self, Hasher) -> Unit
 pub fn Id::key(Self) -> String
+pub fn Id::not_equal(Self, Self) -> Bool
 pub fn Id::root(Self) -> String?
-pub fn Id::source(Self) -> String
+pub fn Id::source(Self) -> ConversationSource
+pub fn Id::to_repr(Self) -> @debug.Repr
 
+#derive(Eq, @debug.Debug)
 pub(all) struct Input {
   id : Id
   title : String
   label : String
   nested : Bool
-  subrun : Bool
   active : Bool
+  loading : Bool
+  load_failed : Bool
   running : Bool
   openable : Bool
-  worktree : String?
+  rename : Rename?
   run_mark : RunMark
+  pull_request : PullRequestBadge?
   trailing : Array[TrailingAction]
-  children : Array[Input]
-} derive(Eq, @debug.Debug)
+}
+pub fn Input::equal(Self, Self) -> Bool
 pub fn Input::id(Self) -> Id
+pub fn Input::menu_entries(locale? : @i18n.Locale, Self, Actions, scope? : String) -> Array[@action_menu.Entry]?
+pub fn Input::not_equal(Self, Self) -> Bool
+pub fn Input::to_repr(Self) -> @debug.Repr
 
+#derive(Eq, @debug.Debug)
+pub(all) struct PullRequestBadge {
+  tone : PullRequestTone
+  count : Int32
+  title : String
+}
+pub fn PullRequestBadge::equal(Self, Self) -> Bool
+pub fn PullRequestBadge::not_equal(Self, Self) -> Bool
+pub fn PullRequestBadge::to_repr(Self) -> @debug.Repr
+
+#derive(Eq, @debug.Debug)
+pub(all) enum PullRequestTone {
+  Open
+  Draft
+  Merged
+  Closed
+  Unknown
+}
+pub fn PullRequestTone::equal(Self, Self) -> Bool
+pub fn PullRequestTone::not_equal(Self, Self) -> Bool
+pub fn PullRequestTone::to_repr(Self) -> @debug.Repr
+
+#derive(Eq, @debug.Debug)
+pub(all) struct Rename {
+  draft : String
+  saving : Bool
+  scope : String?
+}
+pub fn Rename::equal(Self, Self) -> Bool
+pub fn Rename::not_equal(Self, Self) -> Bool
+pub fn Rename::to_repr(Self) -> @debug.Repr
+
+pub(all) enum RenameEdit {
+  Typed(String)
+  Submitted
+  Cancelled
+  Left
+}
+
+#derive(Eq, @debug.Debug)
 pub(all) enum RunMark {
   NoRunMark
   RunningMark
+  NeedsInputMark
   CompletedMark
   FailedMark
-} derive(Eq, @debug.Debug)
+  StoppedMark
+  EndedMark
+}
+pub fn RunMark::equal(Self, Self) -> Bool
+pub fn RunMark::for_task(running~ : Bool, needs_input~ : Bool, unseen_outcome~ : RunOutcome?) -> Self
+pub fn RunMark::not_equal(Self, Self) -> Bool
+pub fn RunMark::to_repr(Self) -> @debug.Repr
 
+#derive(Eq)
+pub(all) enum RunOutcome {
+  Completed
+  Failed
+  Stopped
+  Ended
+}
+pub fn RunOutcome::equal(Self, Self) -> Bool
+pub fn RunOutcome::not_equal(Self, Self) -> Bool
+
+#derive(Eq)
+pub(all) struct Search {
+  query : String
+  selected : Id?
+  excerpts : Map[Id, SearchExcerpt]
+}
+pub fn Search::equal(Self, Self) -> Bool
+pub fn Search::not_equal(Self, Self) -> Bool
+
+#derive(Eq, @debug.Debug)
+pub(all) struct SearchExcerpt {
+  text : String
+  role : ExcerptRole
+  match_start : Int32
+  match_end : Int32
+}
+
+#derive(Eq, @debug.Debug)
 pub(all) enum TrailingAction {
   Archive(title~ : String)
   Restore(title~ : String)
   Delete(title~ : String)
-} derive(Eq, @debug.Debug)
+}
+pub fn TrailingAction::equal(Self, Self) -> Bool
+pub fn TrailingAction::not_equal(Self, Self) -> Bool
+pub fn TrailingAction::to_repr(Self) -> @debug.Repr
 
 // Type aliases
 

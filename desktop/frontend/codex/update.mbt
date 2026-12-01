@@ -4,6 +4,73 @@
 
 ///|
 pub fn update(
+  locale~ : @i18n.Locale = English,
+  dispatch : @cmd.Emit[Msg],
+  msg : Msg,
+  state : State,
+  channel : @interop.ChannelId,
+  open_external : (String) -> @cmd.Cmd,
+) -> (@cmd.Cmd, State) {
+  let state = if msg is (StartDraft(..) | OpenThread(_)) {
+    state.retain_navigation_draft()
+  } else {
+    state
+  }
+  let (command, next) = update_message(
+    locale, dispatch, msg, state, channel, open_external,
+  )
+  let next = if next.active_draft() is Some(task) &&
+    state.active_id() == Some(task.id) &&
+    (
+      next.draft != state.draft ||
+      next.mentions != state.mentions ||
+      next.images != state.images
+    ) &&
+    (
+      !next.draft.is_empty() ||
+      !next.mentions.is_empty() ||
+      !next.images.is_empty() ||
+      !state.draft.is_empty() ||
+      !state.mentions.is_empty() ||
+      !state.images.is_empty()
+    ) {
+    { ..next, draft_addressed: true, }
+  } else {
+    next
+  }
+  let next = if state.active_draft() is Some(draft) &&
+    (
+      msg is AbandonDraft ||
+      (next.selection is CodexStoredTask(_) && !(msg is OpenThread(_)))
+    ) {
+    {
+      ..next,
+      saved_drafts: next.saved_drafts.filter(entry => entry.task.id != draft.id),
+    }
+  } else {
+    next
+  }
+  (command, next)
+}
+
+///|
+pub fn State::leave_confirmations(self : State) -> (@cmd.Cmd, State) {
+  (
+    @cmd.batch([
+      @dialog.close("codex-permission-dialog"),
+      @dialog.close("worktree-archive-dialog"),
+    ]),
+    {
+      ..self,
+      permission_picker: self.permission_picker.cancel_full_access(),
+      archive_confirm: None,
+    },
+  )
+}
+
+///|
+fn update_message(
+  locale : @i18n.Locale,
   dispatch : @cmd.Emit[Msg],
   msg : Msg,
   state : State,
@@ -21,33 +88,16 @@ pub fn update(
     SkillsFailed(cwd~) => (@cmd.none, state.with_skill_failure(cwd))
     ModelChanged(value) => (@cmd.none, state.with_selected_model(value))
     EffortChanged(value) => (@cmd.none, state.with_selected_effort(value))
-    TogglePermissionMenu =>
-      if state.can_choose_permission() {
-        (
-          @cmd.none,
-          {
-            ..state,
-            permission_picker: state.permission_picker.toggle(),
-            git_details_open: false,
-          },
-        )
-      } else {
-        (@cmd.none, state)
-      }
-    DismissPermissionMenu =>
-      (
-        @cmd.none,
-        { ..state, permission_picker: state.permission_picker.close(), },
-      )
     ChoosePermission(mode) =>
       if state.can_choose_permission() {
+        let permission_picker = state.permission_picker.choose(mode)
         (
-          @cmd.none,
-          {
-            ..state,
-            permission_picker: state.permission_picker.choose(mode),
-            git_details_open: false,
+          if permission_picker is CodexPermissionConfirmingFullAccess(_) {
+            @dialog.show("codex-permission-dialog")
+          } else {
+            @cmd.none
           },
+          { ..state, permission_picker, git_details_open: false, },
         )
       } else {
         (@cmd.none, state)
@@ -55,7 +105,7 @@ pub fn update(
     ConfirmFullAccess =>
       if state.can_choose_permission() {
         (
-          @cmd.none,
+          @dialog.close("codex-permission-dialog"),
           {
             ..state,
             permission_picker: state.permission_picker.confirm_full_access(),
@@ -63,7 +113,7 @@ pub fn update(
         )
       } else {
         (
-          @cmd.none,
+          @dialog.close("codex-permission-dialog"),
           { ..state, permission_picker: state.permission_picker.close(), },
         )
       }
@@ -103,7 +153,11 @@ pub fn update(
     }
     ToggleGitDetails =>
       (
-        @cmd.none,
+        if state.permission_picker is CodexPermissionConfirmingFullAccess(_) {
+          @dialog.close("codex-permission-dialog")
+        } else {
+          @cmd.none
+        },
         {
           ..state,
           git_details_open: !state.git_details_open,
@@ -117,18 +171,49 @@ pub fn update(
       } else {
         (@cmd.none, state)
       }
-    StartDraft(id~, cwd~) => {
-      let previous = state.active_draft().map(draft => draft.id)
+    StartDraft(id~, cwd~, draft~, worktree~) => {
       let mut next = state.select_draft(id, cwd)
+      next = {
+        ..next,
+        draft: draft.task,
+        mentions: draft.mentions,
+        images: draft.images,
+        placement: if worktree {
+          @composer.FreshWorktree
+        } else {
+          @composer.LocalCheckout
+        },
+      }
       let commands : Array[@cmd.Cmd] = []
       if !cwd.trim().is_empty() {
         commands.push(next.open_draft(dispatch, channel, id, cwd))
-        next = next.begin_foreground(CodexDraftOpenReply(id))
-      }
-      if previous is Some(previous) && previous != id {
-        commands.push(state.close_draft(channel, previous))
+        next = next.begin_foreground(CodexDraftOpenReply(id, cwd~))
       }
       (@cmd.batch(commands), next)
+    }
+    ChangeDraftProject(cwd~) => {
+      guard state.active_draft() is Some(draft) &&
+        !draft.thread_start_attempted &&
+        state.submitted_first_prompt is None &&
+        !state.loading &&
+        !cwd.trim().is_empty() &&
+        (draft.cwd != cwd || draft.project_root is None) else {
+        return (@cmd.none, state)
+      }
+      // Keep both the root draft seed and the component-local edits. Only the
+      // workspace context changes; no old composer is closed or retired.
+      let next = {
+        ..state,
+        selection: CodexDraftTask({ ..draft, cwd, project_root: None, }),
+        git_status: None,
+        git_details_open: false,
+        skills: CodexSkillsEmpty,
+        notice: "",
+      }
+      (
+        next.open_draft(dispatch, channel, draft.id, cwd),
+        next.begin_foreground(CodexDraftOpenReply(draft.id, cwd~)),
+      )
     }
     AbandonDraft => {
       guard state.active_draft() is Some(draft) else {
@@ -147,8 +232,13 @@ pub fn update(
         {
           ..state,
           selection: CodexNoTask,
+          composer_retirements: [
+            ..state.composer_retirements,
+            { channel, session: draft.id, },
+          ],
           draft: "",
           mentions: [],
+          images: [],
           submitted_first_prompt: None,
           pending_steers: [],
           placement: @composer.LocalCheckout,
@@ -163,7 +253,7 @@ pub fn update(
         active.id == thread_id &&
         (
           state.requested_thread is None ||
-          state.requested_thread == Some(thread_id)
+          (state.requested_thread is Some(requested) && requested == thread_id)
         ) {
         // Clicking the selected sidebar row is navigation at the root shell,
         // not a request to reacquire history. Preserve its local composer and
@@ -174,9 +264,6 @@ pub fn update(
           dispatch, channel, thread_id,
         )
         let commands : Array[@cmd.Cmd] = [read]
-        if state.active_draft() is Some(draft) {
-          commands.push(state.close_draft(channel, draft.id))
-        }
         (
           @cmd.batch(commands),
           {
@@ -188,6 +275,7 @@ pub fn update(
             // its own identity, exactly as it does for OpenSeek conversations.
             draft: "",
             mentions: [],
+            images: [],
             submitted_first_prompt: None,
             pending_steers: [],
             notice: "",
@@ -196,7 +284,10 @@ pub fn update(
       }
     ArchiveThread(thread_id) =>
       (
-        state.archive(dispatch, channel, thread_id, false),
+        @cmd.batch([
+          @dialog.close("worktree-archive-dialog"),
+          state.archive(dispatch, channel, thread_id, false),
+        ]),
         { ..state, archive_confirm: None, }.begin_foreground(
           CodexArchiveReply(thread_id),
         ),
@@ -221,7 +312,10 @@ pub fn update(
       match state.archive_confirm {
         Some(confirm) =>
           (
-            state.archive(dispatch, channel, confirm.thread_id, true),
+            @cmd.batch([
+              @dialog.close("worktree-archive-dialog"),
+              state.archive(dispatch, channel, confirm.thread_id, true),
+            ]),
             { ..state, archive_confirm: None, }.begin_foreground(
               CodexArchiveReply(confirm.thread_id),
             ),
@@ -282,7 +376,7 @@ pub fn update(
             context.archived,
             context.activity_frontier,
           )
-        CodexDraftOpenReply(draft_id) => {
+        CodexDraftOpenReply(draft_id, ..) => {
           next = next.with_open_draft(draft_id, value).loading_context(false)
           cmd = @cmd.batch([
             next.load_skills(dispatch, channel, force_reload=false),
@@ -362,12 +456,13 @@ pub fn update(
               _ => {
                 next = {
                   ..next,
-                  notice: "Codex archive: malformed dirty-worktree reply",
+                  notice: notice_text(locale, ArchiveMalformed),
                 }
                 return (@cmd.none, next)
               }
             }
             next = { ..next, archive_confirm: Some({ thread_id, refusal, }), }
+            cmd = @dialog.show("worktree-archive-dialog")
           } else {
             // App-server has archived the task. A last-second dirty checkout
             // can be retained, but the task still leaves the active catalog.
@@ -376,10 +471,7 @@ pub fn update(
               is Some("archived_worktree_retained")
             next = next.without_thread(thread_id)
             if retained {
-              next = {
-                ..next,
-                notice: "Codex task archived, but its worktree was retained because new local changes appeared during archiving.",
-              }
+              next = { ..next, notice: notice_text(locale, ArchiveRetained), }
             }
             let (refresh, refreshed) = next.refresh_catalog(dispatch, channel)
             cmd = refresh
@@ -400,43 +492,48 @@ pub fn update(
           cmd = refresh
           next = refreshed
         }
-        CodexApprovalReply =>
+        CodexApprovalReply | CodexQuestionReply(_) =>
           // `serverRequest/resolved` authoritatively removes the request.
           ()
       }
       (cmd, next)
     }
     Failed(kind~, message~) => {
+      if kind is CodexQuestionReply(request_key) {
+        return (@cmd.none, state.with_question_error(request_key, message))
+      }
       if !state.accepts_reply(kind) {
         return (@cmd.none, state)
       }
       let subject = match kind {
-        CodexStatusReply => "Codex status"
-        CodexRequestsReply => "Codex requests"
-        CodexAccountReply => "Codex account"
-        CodexModelsReply => "Codex models"
+        CodexStatusReply => notice_text(locale, StatusNotice)
+        CodexRequestsReply => notice_text(locale, RequestsNotice)
+        CodexAccountReply => notice_text(locale, AccountNotice)
+        CodexModelsReply => notice_text(locale, ModelsNotice)
         CodexThreadsReply(context) =>
           if context.archived {
-            "Archived Codex threads"
+            notice_text(locale, ArchivedNotice)
           } else {
-            "Codex threads"
+            notice_text(locale, ThreadsNotice)
           }
-        CodexDraftOpenReply(_) => "Codex draft"
-        CodexThreadReply(_, _) | CodexDraftThreadReply(_) => "Codex thread"
+        CodexDraftOpenReply(_, ..) => notice_text(locale, DraftNotice)
+        CodexThreadReply(_, _) | CodexDraftThreadReply(_) =>
+          notice_text(locale, ThreadNotice)
         CodexTurnStartReply(_)
         | CodexTurnSteerReply(_)
-        | CodexWorktreeTurnReply(_, _) => "Codex turn"
-        CodexWorktreeRepairReply(_, _) => "Codex worktree rebuild"
-        CodexLoginReply => "Codex sign-in"
-        CodexArchiveReply(_) => "Codex archive"
-        CodexUnarchiveReply(_) => "Codex restore"
-        CodexCompactReply(_, _) => "Codex compact"
-        CodexReviewReply(_, _) => "Codex review"
-        CodexResumeReply(_) => "Codex resume"
-        CodexInterruptReply => "Codex interrupt"
-        CodexCancelLoginReply(_) => "Codex sign-in cancellation"
-        CodexLogoutReply => "Codex sign-out"
-        CodexApprovalReply => "Codex response"
+        | CodexWorktreeTurnReply(_, _) => notice_text(locale, TurnNotice)
+        CodexWorktreeRepairReply(_, _) => notice_text(locale, RepairNotice)
+        CodexLoginReply => notice_text(locale, LoginNotice)
+        CodexArchiveReply(_) => notice_text(locale, ArchiveNotice)
+        CodexUnarchiveReply(_) => notice_text(locale, RestoreNotice)
+        CodexCompactReply(_, _) => notice_text(locale, CompactNotice)
+        CodexReviewReply(_, _) => notice_text(locale, ReviewNotice)
+        CodexResumeReply(_) => notice_text(locale, ResumeNotice)
+        CodexInterruptReply => notice_text(locale, InterruptNotice)
+        CodexCancelLoginReply(_) => notice_text(locale, CancelLoginNotice)
+        CodexLogoutReply => notice_text(locale, LogoutNotice)
+        CodexApprovalReply | CodexQuestionReply(_) =>
+          notice_text(locale, ApprovalNotice)
       }
       let owns_foreground = state.owns_foreground(kind)
       let settled = if owns_foreground {
@@ -463,11 +560,8 @@ pub fn update(
       } else {
         settled
       }
-      let next = if owns_foreground {
-        { ..settled, notice: subject + ": " + message, }
-      } else {
-        { ..state, notice: subject + ": " + message, }
-      }
+      let base = if owns_foreground { settled } else { state }
+      let next = { ..base, notice: "\{subject}: \{message}", }
       (@cmd.none, next)
     }
     StatusChanged(value) => {
@@ -512,13 +606,25 @@ pub fn update(
       let mut next = state
         .with_observed_steer_item(method_, params)
         .with_notification(method_, params, generation)
-      if !next.can_choose_permission() {
+      let close = if !next.can_choose_permission() {
+        let was_confirming = state.permission_picker
+          is CodexPermissionConfirmingFullAccess(_)
         next = { ..next, permission_picker: next.permission_picker.close(), }
+        if was_confirming {
+          @dialog.close("codex-permission-dialog")
+        } else {
+          @cmd.none
+        }
+      } else {
+        @cmd.none
       }
       if method_ == "skills/changed" {
         let invalidated = next.loading_context(true)
         return (
-          invalidated.load_skills(dispatch, channel, force_reload=false),
+          @cmd.batch([
+            close,
+            invalidated.load_skills(dispatch, channel, force_reload=false),
+          ]),
           invalidated,
         )
       }
@@ -546,12 +652,14 @@ pub fn update(
       } else {
         @cmd.none
       }
-      (cmd, next)
+      (@cmd.batch([close, cmd]), next)
     }
-    ServerRequest(request_id~, method_~, params~, generation~) =>
+    ServerRequest(response_token~, request_id~, method_~, params~, generation~) =>
       (
         @cmd.none,
-        state.with_pending_request(request_id, method_, params, generation),
+        state.with_pending_request(
+          response_token, request_id, method_, params, generation,
+        ),
       )
   }
 }
@@ -569,11 +677,16 @@ fn State::with_turn_start_reply(self : State, value : Json) -> State {
     { ..self, draft: "", }
   }
   let next = match next.active_thread() {
-    Some(active) if active.turns.iter().any(turn => turn.is_running()) =>
+    Some(active) if active.turns.any(turn => turn.is_running()) =>
       { ..next, activity: next.activity.started(active.id), }
     _ => next
   }
-  { ..next, mentions: [], submission_sequence: next.submission_sequence + 1, }.with_observed_first_prompt()
+  {
+    ..next,
+    mentions: [],
+    images: [],
+    submission_sequence: next.submission_sequence + 1,
+  }.with_observed_first_prompt()
 }
 
 ///|
@@ -595,7 +708,12 @@ fn State::with_turn_steer_reply(self : State, value : Json) -> State {
   } else {
     { ..accepted, draft: "", }
   }
-  { ..next, mentions: [], submission_sequence: next.submission_sequence + 1, }.with_observed_first_prompt()
+  {
+    ..next,
+    mentions: [],
+    images: [],
+    submission_sequence: next.submission_sequence + 1,
+  }.with_observed_first_prompt()
 }
 
 ///|
@@ -604,7 +722,7 @@ test "Codex project add stays local until the first prompt" {
   let open_external = (_ : String) => @cmd.none
   let (_, draft) = update(
     dispatch,
-    StartDraft(id="desktop-draft-1", cwd="/work/project"),
+    Msg::start_draft("desktop-draft-1", "/work/project"),
     State(),
     @interop.ChannelId::Local,
     open_external,
@@ -617,7 +735,7 @@ test "Codex project add stays local until the first prompt" {
 
   let (_, opened) = update(
     dispatch,
-    Reply(kind=CodexDraftOpenReply("desktop-draft-1"), value={
+    Reply(kind=CodexDraftOpenReply("desktop-draft-1", cwd="/work/project"), value={
       "draftId": "desktop-draft-1",
       "cwd": "/work/project",
       "projectRoot": "/work/project",
@@ -643,7 +761,7 @@ test "Codex project add stays local until the first prompt" {
   let submit = ComposerAction(
     @composer.DraftSubmitted(
       identity=wants_worktree.composer_identity(@interop.ChannelId::Local),
-      draft={ task: "inspect this", mentions: [], },
+      draft={ images: [], task: "inspect this", mentions: [], },
     ),
   )
   let (_, submitting) = update(
@@ -666,7 +784,7 @@ test "Codex project add stays local until the first prompt" {
   assert_true(submitting.waiting_for_first_user_item())
   let starting_items = submitting.transcript_items()
   assert_eq(starting_items.length(), 1)
-  assert_true(starting_items[0].kind is @transcript.User(_))
+  assert_true(starting_items[0].kind is @transcript.User(..))
   assert_eq(starting_items[0].text(), Some("inspect this"))
   let (_, adopted) = update(
     dispatch,
@@ -724,7 +842,7 @@ test "Codex project add stays local until the first prompt" {
     ComposerAction(
       @composer.DraftSubmitted(
         identity=acknowledged.composer_identity(@interop.ChannelId::Local),
-        draft={ task: "steer early", mentions: [], },
+        draft={ images: [], task: "steer early", mentions: [], },
       ),
     ),
     acknowledged,
@@ -756,9 +874,9 @@ test "Codex project add stays local until the first prompt" {
   let observed_items = observed.transcript_items()
   assert_eq(observed.pending_steers.length(), 1)
   assert_eq(observed_items.length(), 2)
-  assert_true(observed_items[0].kind is @transcript.User(_))
+  assert_true(observed_items[0].kind is @transcript.User(..))
   assert_eq(observed_items[0].text(), Some("inspect this"))
-  assert_true(observed_items[1].kind is @transcript.User(_))
+  assert_true(observed_items[1].kind is @transcript.User(..))
   assert_eq(observed_items[1].text(), Some("steer early"))
 
   let (_, steered) = update(
@@ -814,7 +932,7 @@ test "Codex full steer replies replace their local receipt" {
     ComposerAction(
       @composer.DraftSubmitted(
         identity=state.composer_identity(@interop.ChannelId::Local),
-        draft={ task: "steer once", mentions: [], },
+        draft={ images: [], task: "steer once", mentions: [], },
       ),
     ),
     state,
@@ -875,14 +993,14 @@ test "Codex steer failure preserves an older first-prompt receipt" {
       },
     }),
     connection: CodexReady,
-    submitted_first_prompt: Some({ task: "initial", mentions: [], }),
+    submitted_first_prompt: Some({ images: [], task: "initial", mentions: [], }),
   }
   let (_, sending_first) = update(
     dispatch,
     ComposerAction(
       @composer.DraftSubmitted(
         identity=state.composer_identity(@interop.ChannelId::Local),
-        draft={ task: "accepted steer", mentions: [], },
+        draft={ images: [], task: "accepted steer", mentions: [], },
       ),
     ),
     state,
@@ -901,7 +1019,7 @@ test "Codex steer failure preserves an older first-prompt receipt" {
     ComposerAction(
       @composer.DraftSubmitted(
         identity=accepted_first.composer_identity(@interop.ChannelId::Local),
-        draft={ task: "rejected steer", mentions: [], },
+        draft={ images: [], task: "rejected steer", mentions: [], },
       ),
     ),
     accepted_first,
@@ -1004,7 +1122,7 @@ test "Codex steer receipts reconcile duplicate text by item id and FIFO" {
   let submit = ComposerAction(
     @composer.DraftSubmitted(
       identity=state.composer_identity(@interop.ChannelId::Local),
-      draft={ task: "same text", mentions: [], },
+      draft={ images: [], task: "same text", mentions: [], },
     ),
   )
   let (_, sending_first) = update(
@@ -1032,7 +1150,7 @@ test "Codex steer receipts reconcile duplicate text by item id and FIFO" {
     ComposerAction(
       @composer.DraftSubmitted(
         identity=accepted_first.composer_identity(@interop.ChannelId::Local),
-        draft={ task: "same text", mentions: [], },
+        draft={ images: [], task: "same text", mentions: [], },
       ),
     ),
     accepted_first,
@@ -1133,8 +1251,8 @@ test "Codex steer receipts reconcile duplicate text by item id and FIFO" {
   assert_true(observed_second.pending_steers.is_empty())
   let items = observed_second.transcript_items()
   assert_eq(items.length(), 3)
-  assert_true(items.iter().all(item => item.kind is @transcript.User(_)))
-  assert_true(items.iter().all(item => item.text() == Some("same text")))
+  assert_true(items.all(item => item.kind is @transcript.User(..)))
+  assert_true(items.all(item => item.text() == Some("same text")))
 }
 
 ///|
@@ -1143,7 +1261,7 @@ test "abandoning a draft deselects it and clears its composer state" {
   let open_external = (_ : String) => @cmd.none
   let (_, drafting) = update(
     dispatch,
-    StartDraft(id="desktop-draft-1", cwd="/work/project"),
+    Msg::start_draft("desktop-draft-1", "/work/project"),
     State(),
     @interop.ChannelId::Local,
     open_external,
@@ -1187,18 +1305,10 @@ test "Codex permission picker confirms full access and freezes while running" {
     "thread": { "id": "thread-1", "turns": [] },
   })
   assert_eq(idle.permission_mode(), @protocol.AutoReview)
-  let (_, opened) = update(
-    dispatch,
-    TogglePermissionMenu,
-    idle,
-    @interop.ChannelId::Local,
-    open_external,
-  )
-  assert_true(opened.permission_picker is CodexPermissionOpen(_))
   let (_, requested) = update(
     dispatch,
     ChoosePermission(@protocol.RequestApproval),
-    opened,
+    idle,
     @interop.ChannelId::Local,
     open_external,
   )
@@ -1210,9 +1320,12 @@ test "Codex permission picker confirms full access and freezes while running" {
     @interop.ChannelId::Local,
     open_external,
   )
+  assert_true(requested.can_open_permission_menu())
   assert_true(
     warning.permission_picker is CodexPermissionConfirmingFullAccess(_),
   )
+  // The dialog owns the choice until it is answered.
+  assert_true(!warning.can_open_permission_menu())
   assert_eq(warning.permission_mode(), @protocol.RequestApproval)
   let (_, cancelled) = update(
     dispatch,
@@ -1237,6 +1350,17 @@ test "Codex permission picker confirms full access and freezes while running" {
     open_external,
   )
   assert_eq(confirmed.permission_mode(), @protocol.FullAccess)
+  // Native form submission closes after the confirm click; close cleanup
+  // must not roll back the selected permission.
+  let (_, closed) = update(
+    dispatch,
+    CancelFullAccess,
+    confirmed,
+    @interop.ChannelId::Local,
+    open_external,
+  )
+  assert_eq(closed.permission_mode(), @protocol.FullAccess)
+  assert_true(closed.can_open_permission_menu())
 
   let running = State::from_thread_snapshot({
     "thread": {
@@ -1283,13 +1407,17 @@ test "Codex turn connection errors settle immediately without a history read" {
       "thread": { "id": "thread-1", "turns": [] },
     }),
     draft: "new prompt",
-    submitted_first_prompt: Some({ task: "new prompt", mentions: [], }),
+    submitted_first_prompt: Some({
+      images: [],
+      task: "new prompt",
+      mentions: [],
+    }),
   }.begin_foreground(CodexTurnStartReply("thread-1"))
   let (_, failed) = update(
     dispatch,
     Failed(
       kind=CodexTurnStartReply("thread-1"),
-      message="SeekMoon connection lost",
+      message="MoonBit 365 connection lost",
     ),
     original,
     @interop.ChannelId::Local,
@@ -1299,7 +1427,7 @@ test "Codex turn connection errors settle immediately without a history read" {
   assert_false(failed.loading)
   assert_true(failed.foreground is None)
   assert_true(failed.can_prompt())
-  assert_eq(failed.notice, "Codex turn: SeekMoon connection lost")
+  assert_eq(failed.notice, "Codex turn: MoonBit 365 connection lost")
   assert_false(failed.waiting_for_first_user_item())
   assert_eq(failed.transcript_items().length(), 1)
 
@@ -1312,7 +1440,7 @@ test "Codex turn connection errors settle immediately without a history read" {
     dispatch,
     Failed(
       kind=CodexWorktreeTurnReply("thread-1", worktree),
-      message="SeekMoon connection lost",
+      message="MoonBit 365 connection lost",
     ),
     original,
     @interop.ChannelId::Local,
@@ -1320,7 +1448,7 @@ test "Codex turn connection errors settle immediately without a history read" {
   )
   assert_true(worktree_failed.placement is @composer.BoundWorktree("wt-1"))
   assert_eq(worktree_failed.draft_text(), "new prompt")
-  assert_eq(worktree_failed.notice, "Codex turn: SeekMoon connection lost")
+  assert_eq(worktree_failed.notice, "Codex turn: MoonBit 365 connection lost")
 }
 
 ///|
@@ -1339,11 +1467,14 @@ test "Codex update handlers are pure and idempotent" {
     login_id: Some("login-1"),
     pending_requests: [
       {
+        response_token: "\"request-1\"",
         request_id: Json("request-1"),
         thread_id: "thread-1",
         method_: "item/commandExecution/requestApproval",
         params: { "threadId": "thread-1", "reason": "test" },
         answers: Map([]),
+        expanded: false,
+        question_draft: @question_card.Model(),
       },
     ],
   }
@@ -1355,8 +1486,6 @@ test "Codex update handlers are pure and idempotent" {
     ),
     ModelChanged("gpt-test"),
     EffortChanged("high"),
-    TogglePermissionMenu,
-    DismissPermissionMenu,
     ChoosePermission(@protocol.RequestApproval),
     ChoosePermission(@protocol.AutoReview),
     ChoosePermission(@protocol.FullAccess),
@@ -1372,7 +1501,7 @@ test "Codex update handlers are pure and idempotent" {
     ToggleGitDetails,
     CloseGitDetails,
     ToggleWorktreeMode,
-    StartDraft(id="desktop-test", cwd="/work/project"),
+    Msg::start_draft("desktop-test", "/work/project"),
     OpenThread("thread-1"),
     ArchiveThread("thread-1"),
     UnarchiveThread("thread-archived"),
@@ -1393,7 +1522,7 @@ test "Codex update handlers are pure and idempotent" {
     Reply(kind=CodexRequestsReply, value={ "data": [], "generation": 0 }),
     Reply(kind=CodexAccountReply, value={
       "requiresOpenaiAuth": true,
-      "account": Json::null(),
+      "account": null,
     }),
     Reply(kind=CodexModelsReply, value={ "data": [] }),
     Reply(
@@ -1461,6 +1590,7 @@ test "Codex update handlers are pure and idempotent" {
       generation=0,
     ),
     ServerRequest(
+      response_token="\"request-2\"",
       request_id=Json("request-2"),
       method_="item/commandExecution/requestApproval",
       params={ "threadId": "thread-1", "reason": "test" },
@@ -1578,6 +1708,22 @@ test "Codex missing worktree waits for rebuild or archive confirmation" {
     _ => @cmd.none,
   )
   assert_true(cancelled.archive_confirm is None)
+  let (_, confirmed) = update(
+    dispatch,
+    ConfirmArchiveDiscard,
+    confirming,
+    @interop.ChannelId::Local,
+    _ => @cmd.none,
+  )
+  let (_, closed) = update(
+    dispatch,
+    CancelArchiveDiscard,
+    confirmed,
+    @interop.ChannelId::Local,
+    _ => @cmd.none,
+  )
+  assert_true(closed.archive_confirm is None)
+  assert_true(closed.foreground is Some(CodexArchiveForeground("thread-1")))
   let rebuilt : CodexWorktree = {
     name: "wt-1",
     path: "/work/project/.worktrees/wt-1",
@@ -2077,11 +2223,14 @@ test "archiving the selected Codex task settles its owned foreground work" {
     draft: "pending prompt",
     pending_requests: [
       {
+        response_token: "\"approval-a\"",
         request_id: Json("approval-a"),
         thread_id: "thread-a",
         method_: "item/commandExecution/requestApproval",
         params: { "threadId": "thread-a" },
         answers: Map([]),
+        expanded: false,
+        question_draft: @question_card.Model(),
       },
     ],
   }.begin_foreground(CodexTurnStartReply("thread-a"))
@@ -2111,7 +2260,7 @@ test "background Codex metadata does not settle a foreground action" {
     dispatch,
     Reply(kind=CodexAccountReply, value={
       "requiresOpenaiAuth": true,
-      "account": Json::null(),
+      "account": null,
     }),
     state,
     @interop.ChannelId::Local,
@@ -2159,6 +2308,7 @@ test "Codex request generations reject stale snapshots" {
   let (_, notified) = update(
     dispatch,
     ServerRequest(
+      response_token="\"request-new\"",
       request_id=Json("request-new"),
       method_="item/commandExecution/requestApproval",
       params={ "threadId": "thread-1" },
@@ -2188,20 +2338,22 @@ test "Codex approvals cannot be edited from another thread" {
     }),
     pending_requests: [
       {
+        response_token: "\"request-2\"",
         request_id: Json("request-2"),
         thread_id: "thread-2",
         method_: "item/tool/requestUserInput",
         params: { "threadId": "thread-2", "questions": [{ "id": "scope" }] },
         answers: Map([]),
+        expanded: false,
+        question_draft: @question_card.Model(),
       },
     ],
   }
-  let unchanged = state.with_request_answer(
+  let unchanged = state.with_question_action(
     Json("request-2").stringify(),
-    "scope",
-    "all",
+    Edit(question="scope", text="all"),
   )
-  assert_true(unchanged.pending_requests[0].answers.is_empty())
+  assert_true(unchanged.pending_requests[0].question_draft.answers().is_empty())
 }
 
 ///|
@@ -2213,11 +2365,14 @@ test "Codex composer reverse-request actions keep their task identity" {
     }),
     pending_requests: [
       {
+        response_token: "\"request-1\"",
         request_id: Json("request-1"),
         thread_id: "thread-1",
         method_: "item/tool/requestUserInput",
         params: { "threadId": "thread-1", "questions": [{ "id": "scope" }] },
         answers: Map([]),
+        expanded: false,
+        question_draft: @question_card.Model(),
       },
     ],
   }
@@ -2225,36 +2380,97 @@ test "Codex composer reverse-request actions keep their task identity" {
   let (_, answered) = update(
     dispatch,
     ComposerAction(
-      @composer.CodexRequestAnswerChanged(
+      @composer.CodexQuestionChanged(
         identity~,
         request_key=Json("request-1").stringify(),
-        question_id="scope",
-        answer="all",
+        action=Edit(question="scope", text="all"),
       ),
     ),
     state,
     @interop.ChannelId::Local,
     _ => @cmd.none,
   )
-  assert_eq(answered.pending_requests[0].answers.get("scope"), Some("all"))
+  assert_eq(
+    answered.pending_requests[0].question_draft.answers().get("scope"),
+    Some("all"),
+  )
   let (_, unchanged) = update(
     dispatch,
     ComposerAction(
-      @composer.CodexRequestAnswerChanged(
+      @composer.CodexQuestionChanged(
         identity={
-          owner: { channel: @interop.ChannelId::Local, session: "thread-2", },
+          owner: @interop.Host({
+            channel: @interop.ChannelId::Local,
+            session: "thread-2",
+          }),
           archive_generation: 0,
         },
         request_key=Json("request-1").stringify(),
-        question_id="scope",
-        answer="other",
+        action=Edit(question="scope", text="other"),
       ),
     ),
     answered,
     @interop.ChannelId::Local,
     _ => @cmd.none,
   )
-  assert_eq(unchanged.pending_requests[0].answers.get("scope"), Some("all"))
+  assert_eq(
+    unchanged.pending_requests[0].question_draft.answers().get("scope"),
+    Some("all"),
+  )
+  let toggle : Msg = ComposerAction(
+    @composer.CodexRequestToggled(
+      identity~,
+      request_key=Json("request-1").stringify(),
+    ),
+  )
+  let (_, opened) = update(
+    dispatch,
+    toggle,
+    answered,
+    @interop.ChannelId::Local,
+    _ => @cmd.none,
+  )
+  let (_, repeated) = update(
+    dispatch,
+    toggle,
+    answered,
+    @interop.ChannelId::Local,
+    _ => @cmd.none,
+  )
+  assert_true(opened == repeated)
+  assert_true(opened.pending_requests[0].expanded)
+  assert_false(answered.pending_requests[0].expanded)
+  assert_eq(
+    opened.pending_requests[0].question_draft.answers().get("scope"),
+    Some("all"),
+  )
+  let (_, closed) = update(
+    dispatch,
+    toggle,
+    opened,
+    @interop.ChannelId::Local,
+    _ => @cmd.none,
+  )
+  assert_false(closed.pending_requests[0].expanded)
+  let (_, foreign_toggle) = update(
+    dispatch,
+    ComposerAction(
+      @composer.CodexRequestToggled(
+        identity={
+          owner: @interop.Host({
+            channel: @interop.ChannelId::Local,
+            session: "thread-2",
+          }),
+          archive_generation: 0,
+        },
+        request_key=Json("request-1").stringify(),
+      ),
+    ),
+    opened,
+    @interop.ChannelId::Local,
+    _ => @cmd.none,
+  )
+  assert_true(foreign_toggle == opened)
 }
 
 ///|
@@ -2524,4 +2740,193 @@ test "Codex Git pill opens and closes its details" {
     _ => @cmd.none,
   )
   assert_false(closed.git_details_open())
+}
+
+///|
+test "changing a draft project retains its input and rejects the old workspace reply" {
+  let dispatch : @cmd.Emit[Msg] = _ => @cmd.none
+  let open_external = (_ : String) => @cmd.none
+  let before = {
+    ..State().select_draft("desktop-project-switch", "/first"),
+    draft: "Keep this input",
+    images: [{ name: "image.png", url: "data:image/png;base64,cGlj", }],
+    placement: @composer.FreshWorktree,
+  }
+  let (_, changed) = update(
+    dispatch,
+    Msg::change_draft_project("/second"),
+    before,
+    @interop.Local,
+    open_external,
+  )
+  let (_, repeated) = update(
+    dispatch,
+    Msg::change_draft_project("/second"),
+    before,
+    @interop.Local,
+    open_external,
+  )
+  assert_true(changed == repeated)
+  assert_eq(changed.active_id(), before.active_id())
+  assert_eq(changed.draft, before.draft)
+  assert_true(changed.images == before.images)
+  assert_true(changed.placement == before.placement)
+  assert_eq(before.new_thread_cwd(), "/first")
+  assert_eq(changed.new_thread_cwd(), "/second")
+  let (_, stale) = update(
+    dispatch,
+    Reply(kind=CodexDraftOpenReply("desktop-project-switch", cwd="/first"), value={
+      "draftId": "desktop-project-switch",
+      "cwd": "/first",
+      "projectRoot": "/first",
+    }),
+    changed,
+    @interop.Local,
+    open_external,
+  )
+  assert_true(stale == changed)
+  let (_, opened) = update(
+    dispatch,
+    Reply(kind=CodexDraftOpenReply("desktop-project-switch", cwd="/second"), value={
+      "draftId": "desktop-project-switch",
+      "cwd": "/second",
+      "projectRoot": "/second",
+    }),
+    changed,
+    @interop.Local,
+    open_external,
+  )
+  assert_true(opened.can_prompt())
+  assert_eq(opened.draft, before.draft)
+}
+
+///|
+test "shared Codex question card scopes drafts, submission and retry by response token" {
+  let initial = State::from_thread_snapshot({
+    "thread": { "id": "thread-1", "turns": [] },
+  }).with_pending_request(
+    "question-token",
+    Json(7),
+    "item/tool/requestUserInput",
+    {
+      "threadId": "thread-1",
+      "questions": [
+        {
+          "id": "scope",
+          "question": "Which scope?",
+          "options": [{ "label": "Small", "description": "One package" }],
+        },
+        { "id": "details", "question": "Any details?" },
+      ],
+    },
+    1,
+  )
+  let dispatch : @cmd.Emit[Msg] = Emit(_ => @cmd.none)
+  let identity = initial.composer_identity(Local)
+  let apply = (state : State, action : @question_card.Action) => {
+    let message = ComposerAction(
+      @composer.CodexQuestionChanged(
+        identity~,
+        request_key="question-token",
+        action~,
+      ),
+    )
+    let (_, next) = update(dispatch, message, state, Local, _ => @cmd.none)
+    let (_, repeated) = update(dispatch, message, state, Local, _ => @cmd.none)
+    assert_true(next.pending_requests == repeated.pending_requests)
+    next
+  }
+  let chosen = apply(initial, Select(question="scope", option="Small"))
+  assert_true(
+    apply(chosen, Navigate(index=1)).pending_requests == chosen.pending_requests,
+  )
+  assert_true(initial.pending_requests[0].question_draft.answers().is_empty())
+  assert_eq(
+    chosen.pending_requests[0].question_draft.answers().get("scope"),
+    Some("Small"),
+  )
+  let incomplete = apply(chosen, Submit(skip=false))
+  assert_false(incomplete.pending_requests[0].question_draft.is_sending())
+  let complete = apply(chosen, Edit(question="details", text="Keep tests"))
+  let submitted = apply(complete, Submit(skip=false))
+  assert_true(submitted.pending_requests[0].question_draft.is_sending())
+  assert_true(
+    apply(submitted, Edit(question="details", text="Too late")).pending_requests ==
+    submitted.pending_requests,
+  )
+  assert_true(
+    apply(submitted, Submit(skip=false)).pending_requests ==
+    submitted.pending_requests,
+  )
+  let (_, failed) = update(
+    dispatch,
+    Failed(kind=CodexQuestionReply("question-token"), message="Offline"),
+    submitted,
+    Local,
+    _ => @cmd.none,
+  )
+  assert_false(failed.pending_requests[0].question_draft.is_sending())
+  assert_eq(
+    failed.pending_requests[0].question_draft.answers().get("details"),
+    Some("Keep tests"),
+  )
+  assert_true(
+    apply(failed, Submit(skip=false)).pending_requests[0].question_draft.is_sending(),
+  )
+  let (_, stale) = update(
+    dispatch,
+    Failed(kind=CodexQuestionReply("old-token"), message="Old error"),
+    complete,
+    Local,
+    _ => @cmd.none,
+  )
+  assert_true(stale.pending_requests == complete.pending_requests)
+  let other_thread = {
+    ..State::from_thread_snapshot({
+      "thread": { "id": "thread-2", "turns": [] },
+    }),
+    pending_requests: complete.pending_requests,
+  }
+  assert_true(
+    apply(other_thread, Edit(question="details", text="Wrong thread")).pending_requests ==
+    complete.pending_requests,
+  )
+  assert_true(
+    apply(initial, Submit(skip=true)).pending_requests[0].question_draft.is_sending(),
+  )
+}
+
+///|
+/// The notice a failed restore leaves. The Codex transcript renders it; a
+/// shell showing another screen — Settings' archived page, where Restore
+/// runs — reports it on its own.
+pub fn Msg::restore_failure(
+  self : Msg,
+  locale~ : @i18n.Locale = English,
+) -> String? {
+  guard self is Failed(kind=CodexUnarchiveReply(_), message~) else {
+    return None
+  }
+  Some("\{notice_text(locale, RestoreNotice)}: \{message}")
+}
+
+///|
+test "only a failed restore reports a restore failure" {
+  let failed = Failed(kind=CodexUnarchiveReply("thread-1"), message="denied")
+  let (_, state) = update(
+    @cmd.Emit(_ => @cmd.none),
+    failed,
+    State(),
+    @interop.ChannelId::Local,
+    _ => @cmd.none,
+  )
+  assert_eq(failed.restore_failure(), Some(state.notice))
+  assert_eq(
+    Failed(kind=CodexArchiveReply("thread-1"), message="denied").restore_failure(),
+    None,
+  )
+  assert_eq(
+    Reply(kind=CodexUnarchiveReply("thread-1"), value={}).restore_failure(),
+    None,
+  )
 }

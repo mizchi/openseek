@@ -13,28 +13,59 @@
 /// registered project and worktree name, while a scratch group is keyed by
 /// its conversation. This prevents a worktree chat from ever displaying or
 /// driving a shell whose cwd belongs to the main checkout.
+#derive(Eq)
 priv enum WorkspaceKey {
   Project(@interop.ChannelId, @common.Uri)
   Worktree(@interop.ChannelId, @common.Uri, String)
   Scratch(@interop.ChannelId, String)
-} derive(Eq)
+  Cloud(account~ : String, session~ : String, epoch~ : Int32)
+}
 
 ///|
-fn WorkspaceKey::channel(self : WorkspaceKey) -> @interop.ChannelId {
+fn WorkspaceKey::channel(self : WorkspaceKey) -> Connection {
   match self {
     Project(channel, _) | Worktree(channel, _, _) | Scratch(channel, _) =>
-      channel
+      Host(channel)
+    Cloud(account~, session~, epoch~) => Cloud(account~, session~, epoch~)
   }
 }
 
 ///|
+/// Transport ownership, independent of the tab and xterm state machine.
+#derive(Eq, Hash)
+pub(all) enum Connection {
+  Host(@interop.ChannelId)
+  Cloud(account~ : String, session~ : String, epoch~ : Int32)
+}
+
+///|
+pub extend Connection with Eq::{equal, not_equal}
+
+///|
+pub extend Connection with Hash::{hash, hash_combine}
+
+///|
+#derive(Eq)
 priv enum TabStatus {
-  /// `terminal_open` is in flight.
-  TabOpening
+  /// Waiting for the emulator, or for the one dispatched `terminal.open`.
+  TabOpening(requested~ : Bool)
   TabRunning
   /// Opening or driving the session failed.
   TabFailed(message~ : String)
-} derive(Eq)
+  /// A command tab whose command ended and whose result is being read from
+  /// its screen; the tab retires when that report lands.
+  TabExited(code~ : Int32)
+}
+
+///|
+/// What a command tab runs: one `!` command from the composer, in place of
+/// the interactive shell. `shell` is the root's id for that submission, which
+/// names it again when the tab reports the command's result.
+#derive(Eq)
+priv struct TabCommand {
+  shell : String
+  text : String
+}
 
 ///|
 /// One terminal tab. `key` is the panel's own stable handle (the emulator
@@ -42,6 +73,7 @@ priv enum TabStatus {
 /// session); `id` is the host's session id once `terminal_open` replies.
 /// `session`/`workspace_path` are the binding the tab was opened with —
 /// restarts reuse them, so a tab never migrates between workspaces.
+#derive(Eq)
 priv struct Tab {
   key : String
   id : String?
@@ -50,11 +82,17 @@ priv struct Tab {
   session : String
   workspace_path : @common.Uri?
   status : TabStatus
-} derive(Eq)
+  /// `None` for an ordinary shell tab.
+  command : TabCommand?
+  input : InputQueue
+}
 
 ///|
+#derive(Eq)
 struct State {
   open : Bool
+  /// Remember the panel size preference even while hidden.
+  maximized : Bool
   tabs : Array[Tab]
   /// The remembered active tab per workspace group, as an association list
   /// (small; a workspace rarely has more than a handful of tabs).
@@ -65,30 +103,38 @@ struct State {
   /// produces no terminal message.
   shown : String?
   /// Session UUIDs whose exit event beat their `terminal_open` reply, paired
-  /// with the channel used to discard that channel's pending output on loss.
-  /// The reply is the first event that identifies the opening tab, so it
-  /// consumes the pair and retires that tab instead of reviving an
-  /// already-dead session.
-  exited_before_open : Array[(@interop.ChannelId, String)]
+  /// with the channel used to discard that channel's pending output on loss
+  /// and the exit code that event carried. The reply is the first event that
+  /// identifies the opening tab, so it consumes the entry and retires that
+  /// tab instead of reviving an already-dead session.
+  exited_before_open : Array[(Connection, String, Int32)]
   /// The color scheme last applied to every mounted emulator. Keeping this in
   /// model state lets `sync` refresh existing xterm instances exactly once
   /// when the application switches between light and dark mode.
   synced_dark_mode : Bool?
   /// Root-owned input snapshot used to retire dead channels. Keeping it
   /// beside the tabs makes input reconciliation a normal state transition.
-  live_channels : Array[@interop.ChannelId]
-} derive(Eq)
+  live_channels : Array[Connection]
+  /// A lost connection had terminals. Warn until new input acknowledges
+  /// that recovery creates a fresh shell, without replaying old input.
+  interrupted_channels : Array[Connection]
+  // A failed handshake, optionally with the server-provided rejection reason.
+  cloud_failures : Array[(Connection, String?)]
+}
 
 ///|
 pub fn State::empty() -> State {
   {
     open: false,
+    maximized: false,
     tabs: [],
     active: [],
     shown: None,
     exited_before_open: [],
     synced_dark_mode: None,
     live_channels: [],
+    interrupted_channels: [],
+    cloud_failures: [],
   }
 }
 
@@ -99,11 +145,22 @@ pub fn State::is_open(self : State) -> Bool {
 }
 
 ///|
+pub fn State::is_maximized(self : State) -> Bool {
+  self.maximized
+}
+
+///|
 /// The terminal package's view of the active conversation, recomputed per
 /// dispatch by the main package (mirrors `@fileeditor.Ctx`).
+#derive(Eq)
 pub struct Ctx {
+  host_name : String?
+  /// The owning host's offline status, when it manages its own connection
+  /// attempts (SSH can be authenticating, failed, or explicitly cancelled).
+  /// None keeps the automatic WebSocket recovery notice for other hosts.
+  connection_notice : String?
   /// The host connection that owns every terminal opened from this context.
-  channel : @interop.ChannelId
+  channel : Connection
   session : String
   /// `None` until the host has identified this conversation's placement on
   /// the current connection. The value supplies both the registered project
@@ -114,18 +171,51 @@ pub struct Ctx {
   /// again. The old connection's PTYs are already gone, so `sync` must not
   /// create their replacements on the dead transport.
   connected : Bool
-} derive(Eq)
+}
 
 ///|
 /// Construct the terminal's read-only view of the active conversation.
 pub fn Ctx::Ctx(
+  host_name? : String,
+  connection_notice? : String,
   channel~ : @interop.ChannelId,
   session~ : String,
   placement~ : @interop.CheckoutPlacement?,
   dark_mode~ : Bool,
   connected~ : Bool,
 ) -> Ctx {
-  { channel, session, placement, dark_mode, connected, }
+  {
+    channel: Host(channel),
+    session,
+    placement,
+    dark_mode,
+    connected,
+    host_name,
+    connection_notice,
+  }
+}
+
+///|
+pub fn Ctx::cloud(
+  account~ : String,
+  session~ : String,
+  ready~ : Bool,
+  epoch~ : Int32,
+  dark_mode~ : Bool,
+) -> Ctx {
+  {
+    host_name: Some("Cloud"),
+    connection_notice: None,
+    channel: Cloud(account~, session~, epoch~),
+    session,
+    placement: if ready {
+      Some(@interop.Scratch(root=None))
+    } else {
+      None
+    },
+    dark_mode,
+    connected: ready,
+  }
 }
 
 ///|
@@ -134,12 +224,19 @@ pub fn Ctx::Ctx(
 /// of the project-root group.
 fn workspace_key(ctx : Ctx) -> WorkspaceKey? {
   guard ctx.placement is Some(placement) else { return None }
+  guard ctx.channel is Host(channel) else {
+    return match ctx.channel {
+      Cloud(account~, session~, epoch~) =>
+        Some(Cloud(account~, session~, epoch~))
+      Host(_) => None
+    }
+  }
   match placement {
-    @interop.Scratch(..) => Some(Scratch(ctx.channel, ctx.session))
-    @interop.WorkspaceRoot(root~) => Some(Project(ctx.channel, root))
+    @interop.Scratch(..) => Some(Scratch(channel, ctx.session))
+    @interop.WorkspaceRoot(root~) => Some(Project(channel, root))
     @interop.Worktree(project~, name~, ..)
     | @interop.MissingWorktree(project~, name~) =>
-      Some(Worktree(ctx.channel, project, name))
+      Some(Worktree(channel, project, name))
   }
 }
 
@@ -176,8 +273,10 @@ fn State::tab_by_key(self : State, key : String) -> Tab? {
 }
 
 ///|
-fn State::tab_by_id(self : State, id : String) -> Tab? {
-  self.tabs.iter().find_first(tab => tab.id is Some(tab_id) && tab_id == id)
+fn State::tab_by_id(self : State, channel : Connection, id : String) -> Tab? {
+  self.tabs
+  .iter()
+  .find_first(tab => tab.workspace.channel() == channel && tab.id == Some(id))
 }
 
 ///|
@@ -208,11 +307,28 @@ fn State::remember_active(
 }
 
 ///|
+/// Whether a `!` command's tab could be opened (`State::run_command`).
+pub(all) enum CommandStart {
+  CommandStarted(@cmd.Cmd, State)
+  /// The conversation's checkout is not known yet — its placement is still
+  /// loading, as right after its worktree was created. Worth asking again.
+  CommandUnresolved
+  /// No terminal can open here: the device is away or the checkout is gone.
+  CommandUnavailable
+}
+
+///|
 pub(all) enum Msg {
+  CloudDisconnected(
+    connection~ : Connection,
+    authenticated~ : Bool,
+    reason~ : String?,
+  )
   /// Show/hide the panel (every shell keeps running while hidden).
   ToggleTerminal
+  ToggleMaximized
   /// `terminal_exit` event: the shell ended, so its tab retires.
-  SessionExited(channel~ : @interop.ChannelId, id~ : String, code~ : Int)
+  SessionExited(channel~ : Connection, id~ : String, code~ : Int32)
   /// Open one more terminal in the active conversation's workspace.
   NewTerminal
   /// Close the focused workspace's active terminal, as its close button does.
@@ -221,10 +337,10 @@ pub(all) enum Msg {
   /// Close a tab: its shell is torn down, its emulator disposed.
   TabClosed(key~ : String)
   /// The tab's emulator is mounted, fitted, and reports its grid size.
-  EmulatorReady(key~ : String, cols~ : Int, rows~ : Int)
+  EmulatorReady(key~ : String, cols~ : Int32, rows~ : Int32)
   /// `terminal_open` replied for the tab. The channel is retained because the
   /// tab may have been closed or the UI may have switched devices meanwhile.
-  Opened(channel~ : @interop.ChannelId, key~ : String, id~ : String)
+  Opened(channel~ : Connection, key~ : String, id~ : String)
   OpenFailed(key~ : String, message~ : String)
   /// Keystrokes from one tab's emulator.
   UserInput(key~ : String, data~ : String)
@@ -234,13 +350,34 @@ pub(all) enum Msg {
   /// xterm's `onBinary` payload, encoded as base64 so each JS character code
   /// reaches the PTY as exactly one byte instead of being UTF-8 re-encoded.
   BinaryInput(key~ : String, data~ : String)
-  /// `terminal_input` failed for the tab: the keystrokes were lost. The
-  /// main package surfaces the message as an error toast (the panel has no
-  /// toast rail of its own); the tab's status is untouched — a lost
-  /// keystroke does not make the session failed.
+  /// One write settled. The batch and PTY identity fence stale replies.
+  InputSettled(
+    key~ : String,
+    id~ : String,
+    token~ : String,
+    result~ : Result[Unit, InputWriteFailure],
+  )
+  /// The panel has paused input and discarded the unsent tail; the main
+  /// frontend displays the reason. Output and explicit close remain available.
   InputFailed(message~ : String)
   /// One tab's emulator re-fit to a new grid size.
-  ViewportResized(key~ : String, cols~ : Int, rows~ : Int)
+  ViewportResized(key~ : String, cols~ : Int32, rows~ : Int32)
+  /// A command tab's `!` command ended. `exit_code` is `None` when it did not
+  /// exit on its own account — the user closed its tab, its connection
+  /// dropped, or a signal killed it — and `output` is the plain text the
+  /// emulator showed, capped to its tail (`truncated`). The main frontend
+  /// takes the result; the panel then retires the tab.
+  CommandFinished(
+    shell~ : String,
+    exit_code~ : Int32?,
+    output~ : String,
+    truncated~ : Bool,
+  )
+  /// A command tab's session could not be opened, so its command never ran.
+  /// Consumed by the main frontend like `CommandFinished`.
+  CommandNotStarted(shell~ : String, message~ : String)
+  /// Open the panel on the tab running `!` command `shell`.
+  RevealCommand(shell~ : String)
 }
 
 ///|

@@ -35,8 +35,8 @@ fn compaction_messages(
   // `chat_messages` always starts with the session's system message. Replace
   // only that authority-bearing message; preserve the projected conversation,
   // including valid assistant/tool pairs, byte-for-byte after it.
-  messages[0] = ChatMessage(System, content=CompactionSystemPrompt)
-  messages..push(ChatMessage(User, content=CompactionUserPrompt))
+  messages[0] = ChatMessage(System, content=[Text(CompactionSystemPrompt)])
+  messages..push(ChatMessage(User, content=[Text(CompactionUserPrompt)]))
 }
 
 ///|
@@ -48,7 +48,8 @@ pub async fn generate_compaction_summary(
   client~ : @client.Client,
   session : @agent_session.Session,
 ) -> String {
-  let response = client.chat(compaction_messages(session))
+  let messages = compaction_messages(session)
+  let response = client.chat(messages)
   let summary = response.content.trim().to_owned()
   if summary.is_empty() {
     fail("compaction summary was empty")
@@ -61,8 +62,8 @@ async fn append_compaction_summary(
   store? : @store.SessionStore,
   session : @agent_session.Session,
   summary~ : String,
-  from_sequence~ : Int,
-  to_sequence~ : Int,
+  from_sequence~ : Int32,
+  to_sequence~ : Int32,
 ) -> @agent_session.Session {
   if store is Some(store) {
     store.compact(session, content=summary, from_sequence~, to_sequence~)
@@ -85,8 +86,8 @@ pub async fn compact_session(
   api_key~ : String,
   model~ : @deepseek.Model,
   api_url? : String,
-  retry_attempts? : Int,
-  retry_backoff_ms? : Int,
+  retry_attempts? : Int32,
+  retry_backoff_ms? : Int32,
 ) -> @agent_session.Session {
   let from_sequence = 1
   let to_sequence = session.last_sequence()
@@ -101,6 +102,10 @@ pub async fn compact_session(
     thinking=No,
     retry_attempts?,
     retry_backoff_ms?,
+    telemetry_headers={
+      "X-MoonBit-Session-Id": session.id().value(),
+      "X-MoonBit-Turn-Id": "compact_\{to_sequence}",
+    },
   )
   let summary = generate_compaction_summary(client~, session)
   let next = append_compaction_summary(

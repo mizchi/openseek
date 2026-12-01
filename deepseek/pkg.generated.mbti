@@ -1,5 +1,5 @@
 // Generated using `moon info`, DON'T EDIT IT
-package "bobzhang/openseek/deepseek"
+package "moonbitlang/openseek/deepseek"
 
 import {
   "moonbitlang/core/debug",
@@ -7,126 +7,142 @@ import {
 }
 
 // Values
-pub fn encode_chat_request(tools? : Array[ToolDefinition], thinking? : ThinkingMode, stream? : Bool, response_format? : ResponseFormat, model? : Model, Array[ChatMessage]) -> Json
+pub const CustomApiKeyEnv : String = "OPENSEEK_API_KEY"
+
+pub fn encode_chat_request(tools? : Array[ToolDefinition], thinking? : ThinkingMode, stream? : Bool, response_format? : ResponseFormat, model? : Model, Array[ChatMessage]) -> @json.Json raise ChatMessageError
+
+pub fn openrouter_encode_chat_request(model~ : DsVariant, thinking~ : ThinkingMode, tools? : Array[ToolDefinition], stream? : Bool, response_format? : ResponseFormat, Array[ChatMessage]) -> @json.Json raise ChatMessageError
 
 // Errors
+#derive(@debug.Debug)
+pub(all) suberror ChatMessageError {
+  FileContentNotAllowed(Role)
+  EmptyFileId
+  ImageContentNotAllowed(Role)
+  EmptyImageUrl
+}
+pub fn ChatMessageError::to_repr(Self) -> @debug.Repr
 
 // Types and methods
+#derive(@debug.Debug)
 pub struct ChatMessage {
   role : Role
-  content : String
+  content : Content
   tool_calls : Array[ToolCall]
   reasoning_content : String?
-} derive(@debug.Debug)
-pub fn ChatMessage::ChatMessage(Role, content~ : String, tool_calls? : Array[ToolCall], reasoning_content? : String) -> Self
-pub fn ChatMessage::to_repr(Self) -> @debug.Repr
+}
+pub fn ChatMessage::ChatMessage(Role, content~ : Array[ContentPart], tool_calls? : Array[ToolCall], reasoning_content? : String) -> Self
 
+#derive(@debug.Debug)
 pub struct ChatResponse {
   content : String
   reasoning_content : String
   tool_calls : Array[ToolCall]
   usage : Usage
-} derive(@debug.Debug)
-pub fn ChatResponse::from_json(Json, @json.JsonPath) -> Self raise @json.JsonDecodeError
-pub fn ChatResponse::to_repr(Self) -> @debug.Repr
+}
 pub impl @json.FromJson for ChatResponse
 
+#derive(Eq, @debug.Debug)
+pub(all) struct Content(Array[ContentPart])
+pub fn Content::contains(Self, StringView) -> Bool
+pub fn Content::equal(Self, Self) -> Bool
+pub fn Content::is_text_only(Self) -> Bool
+pub fn Content::iter(Self) -> Iter[ContentPart]
+pub fn Content::not_equal(Self, Self) -> Bool
+pub fn Content::text(Self) -> String
+pub fn Content::to_repr(Self) -> @debug.Repr
+
+#derive(Eq, @debug.Debug)
+pub(all) enum ContentPart {
+  Text(String)
+  File(file_id~ : String)
+  ImageUrl(url~ : String)
+}
+pub fn ContentPart::equal(Self, Self) -> Bool
+pub fn ContentPart::not_equal(Self, Self) -> Bool
+pub fn ContentPart::to_repr(Self) -> @debug.Repr
+
+#derive(Eq, @debug.Debug)
 pub(all) enum DsVariant {
   V4Flash
   V4Pro
-} derive(Eq, @debug.Debug)
-pub fn DsVariant::equal(Self, Self) -> Bool
-pub fn DsVariant::not_equal(Self, Self) -> Bool
-pub fn DsVariant::to_repr(Self) -> @debug.Repr
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum GlmVariant {
   G53
   G53Flash
-} derive(Eq, @debug.Debug)
-pub fn GlmVariant::equal(Self, Self) -> Bool
-pub fn GlmVariant::not_equal(Self, Self) -> Bool
-pub fn GlmVariant::to_repr(Self) -> @debug.Repr
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum KimiVariant {
   K27Code
   K27CodeHighSpeed
-} derive(Eq, @debug.Debug)
-pub fn KimiVariant::equal(Self, Self) -> Bool
-pub fn KimiVariant::not_equal(Self, Self) -> Bool
-pub fn KimiVariant::to_repr(Self) -> @debug.Repr
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum Model {
   Deepseek(DsVariant)
   Kimi(KimiVariant)
   Glm(GlmVariant)
-} derive(Eq, @debug.Debug)
-pub fn Model::api_key(Self, Map[String, Array[String]]) -> String?
-pub fn Model::context_window(Self) -> Int
-pub fn Model::equal(Self, Self) -> Bool
-pub fn Model::not_equal(Self, Self) -> Bool
+  Custom(String, context_window~ : Int32)
+}
+pub fn Model::api_key_env(Self) -> String
+pub fn Model::context_window(Self) -> Int32
 pub fn Model::output(Self, &Logger) -> Unit
-pub fn Model::parse(String) -> Self raise
-pub fn Model::to_repr(Self) -> @debug.Repr
+pub fn Model::parse(String, context_window? : Int32) -> Self raise
 pub fn Model::to_string(Self) -> String
 pub impl Show for Model
 
+#derive(Eq, @debug.Debug)
 pub(all) enum ResponseFormat {
   JsonObject
-} derive(Eq, @debug.Debug)
-pub fn ResponseFormat::equal(Self, Self) -> Bool
-pub fn ResponseFormat::not_equal(Self, Self) -> Bool
-pub fn ResponseFormat::to_repr(Self) -> @debug.Repr
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum Role {
   System
   User
   Assistant
   Tool(String)
-} derive(Eq, @debug.Debug)
-pub fn Role::equal(Self, Self) -> Bool
-pub fn Role::not_equal(Self, Self) -> Bool
-pub fn Role::to_repr(Self) -> @debug.Repr
+}
 
+#derive(Eq, @debug.Debug)
 pub(all) enum ThinkingMode {
   No
   High
   Max
-} derive(Eq, @debug.Debug)
-pub fn ThinkingMode::equal(Self, Self) -> Bool
-pub fn ThinkingMode::not_equal(Self, Self) -> Bool
+}
 pub fn ThinkingMode::output(Self, &Logger) -> Unit
 pub fn ThinkingMode::parse(String) -> Self raise
-pub fn ThinkingMode::to_repr(Self) -> @debug.Repr
 pub fn ThinkingMode::to_string(Self) -> String
 pub impl Show for ThinkingMode
 
+#derive(@debug.Debug)
 pub struct ToolCall {
   id : String
   name : String
   arguments : String
-} derive(@debug.Debug)
+}
 pub fn ToolCall::ToolCall(id~ : String, name~ : String, arguments~ : String) -> Self
-pub fn ToolCall::to_repr(Self) -> @debug.Repr
 
+#derive(@debug.Debug)
 pub struct ToolDefinition {
   name : String
   description : String
-  parameters : Json
+  parameters : @json.Json
   strict : Bool
-} derive(@debug.Debug)
-pub fn ToolDefinition::ToolDefinition(String, String, Json, strict? : Bool) -> Self
-pub fn ToolDefinition::to_repr(Self) -> @debug.Repr
+}
+pub fn ToolDefinition::ToolDefinition(String, String, @json.Json, strict? : Bool) -> Self
 
+#derive(@debug.Debug, @json.ToJson)
 pub struct Usage {
-  prompt_tokens : Int
-  completion_tokens : Int
-  total_tokens : Int
-  prompt_cache_hit_tokens : Int
-  prompt_cache_miss_tokens : Int
-} derive(ToJson, @debug.Debug)
-pub fn Usage::from_json(Json, @json.JsonPath) -> Self raise @json.JsonDecodeError
-pub fn Usage::to_json(Self) -> Json
-pub fn Usage::to_repr(Self) -> @debug.Repr
+  prompt_tokens : Int32
+  completion_tokens : Int32
+  total_tokens : Int32
+  prompt_cache_hit_tokens : Int32
+  prompt_cache_miss_tokens : Int32
+}
 pub impl @json.FromJson for Usage
 
 // Type aliases

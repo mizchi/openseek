@@ -17,19 +17,36 @@
 /// and titles the model may repeat — so which step of one call *is* which
 /// step of the next is a correspondence the protocol never records. Marking
 /// what changed meant guessing it.
-pub fn card(steps : Array[Step]) -> @html.Html {
+pub fn card(
+  locale~ : @i18n.Locale = English,
+  steps : Array[Step],
+) -> @html.Html {
   if steps.is_empty() {
     return @html.div(class="plan-args", [
-      @html.span(class="plan-cleared", "plan cleared"),
+      @html.span(
+        class="plan-cleared",
+        match locale {
+          SimplifiedChinese => "计划已清空"
+          TraditionalChinese => "計劃已清空"
+          Japanese => "計画をクリアしました"
+          English => "plan cleared"
+          Spanish => "plan borrado"
+        },
+      ),
     ])
   }
   let rows : Array[@html.Html] = [
     for index, step in steps => {
-      step_row(status=step.status, number="\{index + 1}.", title=step.title)
+      step_row(
+        locale~,
+        status=step.status,
+        number="\{index + 1}.",
+        title=step.title,
+      )
     }
   ]
   @html.div(class="plan-args", [
-    progress_view(steps),
+    progress_view(locale~, steps),
     @html.ul(class="plan-steps", rows),
   ])
 }
@@ -38,9 +55,12 @@ pub fn card(steps : Array[Step]) -> @html.Html {
 /// The meter riding a `plan` call's own row, showing the plan as that call
 /// left it, so the checklist reads as it fills up without unfolding anything.
 /// `nothing` for every other call, and for a plan call that did not apply.
-pub fn fold_progress(call : @transcript.ToolCall) -> @html.Html {
+pub fn fold_progress(
+  locale~ : @i18n.Locale = English,
+  call : @transcript.ToolCall,
+) -> @html.Html {
   guard latest([call]) is Some(steps) else { return @html.nothing }
-  progress_view(steps, mini=true)
+  progress_view(locale~, steps, mini=true)
 }
 
 ///|
@@ -50,7 +70,11 @@ pub fn fold_progress(call : @transcript.ToolCall) -> @html.Html {
 /// plan reads differently from one merely underway. `mini` is the compact form
 /// that rides a one-line row, where its width must not grow with the step
 /// count.
-fn progress_view(steps : Array[Step], mini? : Bool = false) -> @html.Html {
+fn progress_view(
+  locale~ : @i18n.Locale = English,
+  steps : Array[Step],
+  mini~ : Bool = false,
+) -> @html.Html {
   let total = steps.length()
   let completed = completed_count(steps)
   let fills : Array[@html.Html] = []
@@ -75,7 +99,7 @@ fn progress_view(steps : Array[Step], mini? : Bool = false) -> @html.Html {
   }
   @html.div(
     class=if mini { "plan-progress mini" } else { "plan-progress" },
-    title=summary_line(steps),
+    title=summary_line(locale~, steps),
     [
       @html.div(class="plan-progress-track", fills),
       @html.span(class="plan-progress-count", "\{completed}/\{total}"),
@@ -94,7 +118,7 @@ fn progress_view(steps : Array[Step], mini? : Bool = false) -> @html.Html {
 /// state that is not true rather than a rounding error. Tenths keep the
 /// smallest share a plan can have (one step of `MAX_RENDERED_STEPS`) at 0.5%,
 /// and stay integer arithmetic, so no width is ever a float's idea of one.
-fn fill_width(part : Int, total : Int) -> String {
+fn fill_width(part : Int32, total : Int32) -> String {
   let tenths = part * 1000 / total
   "--plan-progress-width: \{tenths / 10}.\{tenths % 10}%"
 }
@@ -103,25 +127,66 @@ fn fill_width(part : Int, total : Int) -> String {
 /// One checklist row, used by the card so both altitudes cannot drift:
 /// a status cell, the step number, and the title. The status doubles as the
 /// row's CSS class.
-fn step_row(status~ : Status, number~ : String, title~ : String) -> @html.Html {
+fn step_row(
+  locale~ : @i18n.Locale = English,
+  status~ : Status,
+  number~ : String,
+  title~ : String,
+) -> @html.Html {
   @html.li(class="plan-step \{status_class(status)}", [
-    status_cell(status),
+    status_cell(locale~, status),
     @html.span(class="step-num", number),
     @html.span(class="step-title", title),
   ])
 }
 
 ///|
-/// The leading cell of a row: a glyph for the statuses this build knows, or
+/// The leading cell of a row: an icon for the statuses this build knows, or
 /// the literal word for anything else. Disguising an unknown status as a
 /// pending ring would misread e.g. a blocked step as untouched.
-fn status_cell(status : Status) -> @html.Html {
-  match status {
-    Pending => @html.span(class="step-icon", title="pending", "○")
-    InProgress => @html.span(class="step-icon", title="in_progress", "◐")
-    Completed => @html.span(class="step-icon", title="completed", "✓")
-    Other(word) => @html.span(class="step-status", word)
+fn status_cell(locale~ : @i18n.Locale = English, status : Status) -> @html.Html {
+  let (label, icon) = match status {
+    Pending =>
+      (
+        match locale {
+          SimplifiedChinese => "待处理"
+          TraditionalChinese => "待處理"
+          Japanese => "保留中"
+          English => "pending"
+          Spanish => "pendiente"
+        },
+        @icons.icon_circle,
+      )
+    InProgress =>
+      (
+        match locale {
+          SimplifiedChinese => "进行中"
+          TraditionalChinese => "進行中"
+          Japanese => "進行中"
+          English => "in_progress"
+          Spanish => "en curso"
+        },
+        @icons.icon_loading,
+      )
+    Completed =>
+      (
+        match locale {
+          SimplifiedChinese => "已完成"
+          TraditionalChinese => "已完成"
+          Japanese => "完了"
+          English => "completed"
+          Spanish => "completado"
+        },
+        @icons.icon_check,
+      )
+    Other(word) => return @html.span(class="step-status", word)
   }
+  @html.span(
+    class="step-icon",
+    title=label,
+    attrs=@html.Attrs::build().role("img").aria_label(label),
+    @icons.icon(icon),
+  )
 }
 
 ///|

@@ -1,10 +1,17 @@
 ///|
+/// The current subrun protocol still requires an instruction. Keep it an
+/// implementation detail: Pattern Repair is a syntax-repair affordance, not a
+/// second user prompt.
+const DefaultPatternRepairInstruction : String = "Repair this MoonBit pattern with the smallest syntax-only change."
+
+///|
 priv suberror PatternRepairRequestSub {
   PatternRepairRequest(
-    @interop.ConversationKey,
+    @interop.ConversationIdentity,
     @protocol.PatternRepairPayload,
-    Int,
-    @cmd.Emit[Msg]
+    @cloud_client.Access?,
+    Int32,
+    @cmd.Emit[Msg],
   )
 }
 
@@ -17,8 +24,9 @@ fn pattern_repair_request_loader(
     is PatternRepairRequestSub::PatternRepairRequest(
       owner,
       request,
+      access,
       delay_ms,
-      emit
+      emit,
     ) else {
     return None
   }
@@ -28,58 +36,50 @@ fn pattern_repair_request_loader(
   let timer = @dom.window().set_timeout(
     () => {
       guard active else { return }
-      @js.async_run(() => {
-        let reply = @interop.bridge_request(
-          owner.channel,
-          @commands.pattern_repair,
-          request,
+      @js.Promise::from_async(() => {
+        let reply = Some(
+          match owner {
+            Host(owner) =>
+              @interop.bridge_request(
+                owner.channel,
+                @commands.pattern_repair,
+                request,
+              )
+            Cloud(..) => {
+              guard access is Some(access) else {
+                raise @cloud_client.RequestError(Unauthorized)
+              }
+              let json = @cloud_client.request(
+                @cloud_client.cloud_origin,
+                "/v1/sessions/\{@uri.encode_component(owner.session())}/files/search/semantic/repair",
+                Post,
+                token=access.token,
+                body={
+                  "pattern": request.pattern,
+                  "generation": request.generation,
+                },
+              )
+              let fields : Map[String, Json] = @json.from_json(json)
+              fields["root"] = Json(request.root)
+              @json.from_json(Json(fields))
+            }
+          },
         ) catch {
-          error => {
-            settled = true
-            guard active else { return }
-            scheduler.add(
-              emit(
-                PatternRepairFailed(
-                  root=request.root,
-                  generation=request.generation,
-                  candidate_pattern=request.pattern,
-                  validation_status="unavailable",
-                  message=@interop.bridge_error_text(error),
-                ),
-              ),
-            )
-            return
-          }
+          _ => None
         }
         settled = true
         guard active else { return }
-        match reply {
-          reply if reply.valid =>
-            scheduler.add(
-              emit(
-                PatternRepairPreview(
-                  root=request.root,
-                  generation=request.generation,
-                  candidate_pattern=reply.candidate_pattern,
-                  validation_status=reply.validation_status,
-                  message=reply.message,
-                ),
-              ),
-            )
-          reply =>
-            scheduler.add(
-              emit(
-                PatternRepairFailed(
-                  root=request.root,
-                  generation=request.generation,
-                  candidate_pattern=reply.candidate_pattern,
-                  validation_status=reply.validation_status,
-                  message=reply.message,
-                ),
-              ),
-            )
-        }
+        scheduler.add(
+          emit(
+            PatternRepairFinished(
+              root=request.root,
+              generation=request.generation,
+              reply~,
+            ),
+          ),
+        )
       })
+      |> ignore
     },
     delay_ms,
   )
@@ -94,7 +94,7 @@ fn pattern_repair_request_loader(
     },
     update_tagger: payload => {
       guard payload
-        is PatternRepairRequestSub::PatternRepairRequest(_, _, _, next_emit) else {
+        is PatternRepairRequestSub::PatternRepairRequest(_, _, _, _, next_emit) else {
         return
       }
       emit = next_emit
@@ -114,9 +114,11 @@ fn Page::pattern_repair_request_payload(
   }
   guard self.semantic.patterns.length() > 0 else { return None }
   Some({
+    model: input.model,
+    thinking: input.thinking,
     root: root.path,
     pattern: self.semantic.patterns[0],
-    instruction: self.pattern_repair_instruction,
+    instruction: DefaultPatternRepairInstruction,
     generation: self.generation,
   })
 }
@@ -142,16 +144,23 @@ fn State::pattern_repair_subscription(
   let page = self.page
   guard page.pattern_repair_phase is PatternRepairRequested &&
     input.root is Some(root) &&
-    @resource.belongs_to(root, input.owner.channel) else {
+    input.owns_root(root) &&
+    (input.owner is Host(_) || input.cloud_access is Some(_)) else {
     return @sub.none
   }
   guard page.pattern_repair_request_payload(input) is Some(request) else {
     return @sub.none
   }
   @sub.custom_sub(
-    "grep-pattern-repair:\{input.owner.channel.uri_authority()}:\{input.owner.session}:\{request.root}:\{request.generation}",
+    "grep-pattern-repair:\{input.owner.key()}:\{input.cloud_access.map(access => access.epoch).unwrap_or(0)}:\{request.root}:\{request.generation}",
     Local,
-    PatternRepairRequestSub::PatternRepairRequest(input.owner, request, 0, emit),
+    PatternRepairRequestSub::PatternRepairRequest(
+      input.owner,
+      request,
+      input.cloud_access,
+      0,
+      emit,
+    ),
     @sub.SubLoader(pattern_repair_request_loader),
   )
 }

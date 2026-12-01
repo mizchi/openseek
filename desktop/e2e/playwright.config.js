@@ -17,8 +17,30 @@ export default defineConfig({
   outputDir: 'test-results',
   timeout: 30_000,
   forbidOnly: isCI,
-  retries: isCI ? 1 : 0,
-  workers: 1,
+  // A retry doubles the cost of every broken test: a regression that breaks
+  // a shared helper fails hundreds of tests twice and runs the job past its
+  // timeout before Playwright prints a single error. Fail on the first try.
+  retries: 0,
+  // Every test opens its own page and fixture, so schedule tests rather than
+  // files: the largest spec files would otherwise each pin one worker.
+  fullyParallel: true,
+  // CI runners have four cores. Local machines usually have more.
+  workers: isCI ? 4 : '50%',
+  projects: [
+    { name: 'chromium', use: { browserName: 'chromium' } },
+    { name: 'webkit-indexeddb', testMatch: '**/indexeddb.spec.js', use: { browserName: 'webkit' } },
+    // WebKit covers the phone layout; transport and keyboard behavior is engine-neutral.
+    { name: 'webkit-mobile', testMatch: '**/mobile_browser.spec.js', grep: /@webkit-layout/, use: { browserName: 'webkit' } },
+    // Safari's grid sizing can hide question cards even when Chromium passes.
+    {
+      name: 'webkit-questions',
+      testMatch: '**/user_questions.spec.js',
+      // Keep WebKit coverage at the engine-specific layout boundary. Shared
+      // question state and protocol behavior are covered in Chromium and model tests.
+      grep: /@webkit-layout/,
+      use: { browserName: 'webkit' },
+    },
+  ],
   reporter: [
     ['list'],
     ['html', { outputFolder: 'playwright-report', open: 'never' }],
@@ -26,15 +48,17 @@ export default defineConfig({
   use: {
     baseURL,
     screenshot: 'only-on-failure',
-    trace: 'retain-on-failure',
     viewport: { width: 1440, height: 900 },
   },
   webServer: {
-    // Serve Desktop's own tree so the suite exercises the browser artifacts
-    // staged by the real Desktop packager, not a test-only copy of the UI.
-    command: `python3 -m http.server ${serverPort} --bind 127.0.0.1 --directory ..`,
-    url: `${baseURL}/dist/browser/index.html`,
+    // Mount the real packaged browser directory at the origin root, matching
+    // the Desktop host and local console resource layout.
+    // The large frontend bundle makes the Wasm script's transfer cost visible
+    // on every fresh page. Compile the same static server for native release.
+    command: `moon run --target native --release ../../scripts/serve-static.mbtx ../dist/browser ${serverPort}`,
+    url: `${baseURL}/index.html`,
     reuseExistingServer: Boolean(configuredBaseURL) || !isCI,
-    timeout: 60_000,
+    // A fresh checkout also compiles the native server and its dependencies.
+    timeout: 120_000,
   },
 });

@@ -27,8 +27,8 @@ priv struct ViewZonesBranchFixture {
   view : View
   view_model : @view_model.ViewModel
   model : @model.TextModel
-  configuration : Ref[(Int, Double, Double)]
-  emitted_changes : Ref[Int]
+  configuration : Ref[(Int32, Double, Double)]
+  emitted_changes : Ref[Int32]
   memory : @log.MemoryLogger
 }
 
@@ -36,9 +36,9 @@ priv struct ViewZonesBranchFixture {
 fn view_zones_branch_fixture_from_model(
   model : @model.TextModel,
   options : @view_model.ViewModelOptions,
-  line_height : Int,
+  line_height : Int32,
 ) -> ViewZonesBranchFixture {
-  let configuration : Ref[(Int, Double, Double)] = Ref(
+  let configuration : Ref[(Int32, Double, Double)] = Ref(
     (line_height, 320.0, 40.0),
   )
   let emitted_changes = Ref(0)
@@ -59,7 +59,7 @@ fn view_zones_branch_fixture(
   path : String,
   text : String,
   options : @view_model.ViewModelOptions,
-  line_height : Int,
+  line_height : Int32,
 ) -> ViewZonesBranchFixture {
   view_zones_branch_fixture_from_model(
     view_zones_branch_model(path, text),
@@ -114,7 +114,7 @@ fn ViewZonesBranchFixture::has_whitespace(
 ///|
 fn ViewZonesBranchFixture::add_height_zone(
   self : ViewZonesBranchFixture,
-  ordinal : Int,
+  ordinal : Int32,
   height_in_lines : Double?,
   height_in_px : Double?,
   computed_height : Ref[Double],
@@ -144,9 +144,9 @@ fn ViewZonesBranchFixture::assert_single_callback_report(
 
 ///|
 fn view_zones_branch_callback_step(
-  index : Int,
-  throw_index : Int,
-  calls : Array[Int],
+  index : Int32,
+  throw_index : Int32,
+  calls : Array[Int32],
 ) -> Unit raise ViewZonesBranchCallbackFailure {
   calls.push(index)
   if index == throw_index {
@@ -170,9 +170,14 @@ test "ViewZones maps zero, first, middle, last, and clamped model anchors" {
     20,
   )
   defer fixture.dispose()
-  let line_cases : Array[(Int, Int)] = [(0, 0), (1, 2), (2, 4), (4, 7), (99, 7)]
-  for index, pair in line_cases {
-    let (after_line_number, expected_view_line) = pair
+  let line_cases : Array[(Int32, Int32)] = [
+    (0, 0),
+    (1, 2),
+    (2, 4),
+    (4, 7),
+    (99, 7),
+  ]
+  for index, (after_line_number, expected_view_line) in line_cases {
     let id = fixture.add_zone(
       ViewZone(
         after_line_number,
@@ -186,7 +191,7 @@ test "ViewZones maps zero, first, middle, last, and clamped model anchors" {
 
   // Absent uses EOL; 1/middle stay on the first wrap; column 5 is the wrap
   // boundary; max column 9 is EOL; a beyond-EOL column validates back to 9.
-  let column_cases : Array[(Int?, Int)] = [
+  let column_cases : Array[(Int32?, Int32)] = [
     (None, 2),
     (Some(1), 1),
     (Some(3), 1),
@@ -194,8 +199,7 @@ test "ViewZones maps zero, first, middle, last, and clamped model anchors" {
     (Some(9), 2),
     (Some(999), 2),
   ]
-  for index, pair in column_cases {
-    let (after_column, expected_view_line) = pair
+  for index, (after_column, expected_view_line) in column_cases {
     let id = fixture.add_zone(
       ViewZone(
         1,
@@ -219,15 +223,14 @@ test "ViewZones forwards every affinity at wrap and injected-text boundaries" {
     @view_model.ViewModelOptions::soft_wrap(4),
     20,
   )
-  let wrap_cases : Array[(@model.PositionAffinity, Int)] = [
+  let wrap_cases : Array[(@model.PositionAffinity, Int32)] = [
     (None, 2),
     (Left, 1),
     (Right, 2),
     (LeftOfInjectedText, 2),
     (RightOfInjectedText, 2),
   ]
-  for index, pair in wrap_cases {
-    let (affinity, expected_view_line) = pair
+  for index, (affinity, expected_view_line) in wrap_cases {
     let id = wrap_fixture.add_zone(
       ViewZone(
         1,
@@ -267,15 +270,14 @@ test "ViewZones forwards every affinity at wrap and injected-text boundaries" {
     20,
   )
   defer injected_fixture.dispose()
-  let injected_cases : Array[(@model.PositionAffinity, Int)] = [
+  let injected_cases : Array[(@model.PositionAffinity, Int32)] = [
     (None, 1),
     (Left, 1),
     (Right, 2),
     (LeftOfInjectedText, 1),
     (RightOfInjectedText, 1),
   ]
-  for index, pair in injected_cases {
-    let (affinity, expected_view_line) = pair
+  for index, (affinity, expected_view_line) in injected_cases {
     let id = injected_fixture.add_zone(
       ViewZone(
         1,
@@ -720,11 +722,11 @@ test "ViewZones preserves raw height callbacks through retained ToInt32" {
   assert_true(not_a_number.val.is_nan())
   assert_true(positive_infinity.val.is_pos_inf())
   assert_true(negative_infinity.val.is_neg_inf())
-  let expected_retained_heights : ReadOnlyArray[Int] = [
+  let expected_retained_heights : ReadOnlyArray[Int32] = [
     3, 30, 20, 0, 0, 7, -7, 0, 0, 0,
   ]
-  for i in 0..<ids.length() {
-    assert_eq(fixture.whitespace(ids[i]).height, expected_retained_heights[i])
+  for i, id in ids {
+    assert_eq(fixture.whitespace(id).height, expected_retained_heights[i])
   }
 }
 
@@ -741,9 +743,9 @@ test "ViewZones layoutZone rereads geometry and width but retains ordinal and no
   defer fixture.dispose()
   let original_node = @rdom.document().create_element("div")
   let original_margin = @rdom.document().create_element("div")
-  let original_callback_count = Ref(0)
-  let replacement_callback_count = Ref(0)
-  let replacement_callback_height = Ref(-1.0)
+  let mut original_callback_count = 0
+  let mut replacement_callback_count = 0
+  let mut replacement_callback_height = -1.0
   let zone = @editor_browser.ViewZone(
     1,
     original_node,
@@ -754,7 +756,7 @@ test "ViewZones layoutZone rereads geometry and width but retains ordinal and no
     height_in_px=5.5,
     min_width_in_px=42.9,
     margin_dom_node=original_margin,
-    on_computed_height=_ => original_callback_count.val += 1,
+    on_computed_height=_ => original_callback_count += 1,
   )
   let id = fixture.add_zone(zone)
   let initial = fixture.whitespace(id)
@@ -762,7 +764,7 @@ test "ViewZones layoutZone rereads geometry and width but retains ordinal and no
   assert_eq(initial.height, 5)
   assert_eq(initial.ordinal, 17)
   assert_eq(initial.min_width, 42)
-  assert_eq(original_callback_count.val, 1)
+  assert_eq(original_callback_count, 1)
   assert_true(
     view_lifecycle_test_has_parent(
       original_node,
@@ -789,8 +791,8 @@ test "ViewZones layoutZone rereads geometry and width but retains ordinal and no
   zone.dom_node = replacement_node
   zone.margin_dom_node = Some(replacement_margin)
   zone.on_computed_height = Some(height => {
-    replacement_callback_count.val += 1
-    replacement_callback_height.val = height
+    replacement_callback_count += 1
+    replacement_callback_height = height
   })
   fixture.view.change_view_zones(accessor => accessor.layout_zone(id))
 
@@ -799,9 +801,9 @@ test "ViewZones layoutZone rereads geometry and width but retains ordinal and no
   assert_eq(updated.height, 40)
   assert_eq(updated.ordinal, 17)
   assert_eq(updated.min_width, 999)
-  assert_eq(original_callback_count.val, 1)
-  assert_eq(replacement_callback_count.val, 1)
-  assert_eq(replacement_callback_height.val, 40.0)
+  assert_eq(original_callback_count, 1)
+  assert_eq(replacement_callback_count, 1)
+  assert_eq(replacement_callback_height, 40.0)
   assert_true(
     view_lifecycle_test_has_parent(
       original_node,
@@ -1066,7 +1068,7 @@ test "ViewZones recompute freezes keys but reads future delegates live" {
     10,
   )
   defer fixture.dispose()
-  let first_id = Ref("")
+  let mut first_id = ""
   let future_id = Ref("")
   let added_id = Ref("")
   let first_callbacks : Array[Double] = []
@@ -1101,7 +1103,7 @@ test "ViewZones recompute freezes keys but reads future delegates live" {
         future_zone.height_in_lines = Some(3.0)
         fixture.view.change_view_zones(accessor => {
           added_id.val = accessor.add_zone(added_zone)
-          accessor.remove_zone(first_id.val)
+          accessor.remove_zone(first_id)
         })
         // The new key was absent from Object.keys' frozen snapshot. Mutating
         // it after add distinguishes "skipped now" (20) from recomputed (80).
@@ -1109,7 +1111,7 @@ test "ViewZones recompute freezes keys but reads future delegates live" {
       }
     },
   )
-  first_id.val = fixture.add_zone(first_zone)
+  first_id = fixture.add_zone(first_zone)
   future_id.val = fixture.add_zone(future_zone)
   assert_eq(first_callbacks.length(), 1)
   assert_eq(first_callbacks[0], 10.0)
@@ -1118,7 +1120,7 @@ test "ViewZones recompute freezes keys but reads future delegates live" {
 
   fixture.configuration.val = (20, 320.0, 40.0)
   assert_true(fixture.view.view_zones.on_configuration_changed(true))
-  assert_false(fixture.has_whitespace(first_id.val))
+  assert_false(fixture.has_whitespace(first_id))
   assert_true(fixture.has_whitespace(future_id.val))
   assert_true(fixture.has_whitespace(added_id.val))
   assert_eq(fixture.whitespace(future_id.val).height, 60)
@@ -1149,32 +1151,32 @@ test "ViewZones render freezes keys, writes after callback, and reads live value
   defer fixture.dispose()
   fixture.view_model.view_layout.set_viewport_size(width=300.0, height=200.0)
   |> ignore
-  let current_id = Ref("")
+  let mut current_id = ""
   let future_id = Ref("")
   let added_id = Ref("")
   let current_node = @rdom.document().create_element("div")
   let future_node = @rdom.document().create_element("div")
   let added_node = @rdom.document().create_element("div")
-  let callback_display = Ref("unset")
-  let callback_top = Ref("unset")
-  let callback_height = Ref("unset")
-  let old_future_top_callbacks = Ref(0)
-  let live_future_top_callbacks = Ref(0)
-  let added_top_callbacks = Ref(0)
+  let mut callback_display = "unset"
+  let mut callback_top = "unset"
+  let mut callback_height = "unset"
+  let mut old_future_top_callbacks = 0
+  let mut live_future_top_callbacks = 0
+  let mut added_top_callbacks = 0
   let did_reenter = Ref(false)
   let future_zone = @editor_browser.ViewZone(
     0,
     future_node,
     ordinal=1,
     height_in_px=11.0,
-    on_dom_node_top=_ => old_future_top_callbacks.val += 1,
+    on_dom_node_top=_ => old_future_top_callbacks += 1,
   )
   let added_zone = @editor_browser.ViewZone(
     0,
     added_node,
     ordinal=2,
     height_in_px=12.0,
-    on_dom_node_top=_ => added_top_callbacks.val += 1,
+    on_dom_node_top=_ => added_top_callbacks += 1,
   )
   let current_zone = @editor_browser.ViewZone(
     0,
@@ -1184,22 +1186,20 @@ test "ViewZones render freezes keys, writes after callback, and reads live value
     on_dom_node_top=_ => {
       if !did_reenter.val {
         did_reenter.val = true
-        callback_display.val = view_zones_branch_style(current_node, "display")
-        callback_top.val = view_zones_branch_style(current_node, "top")
-        callback_height.val = view_zones_branch_style(current_node, "height")
+        callback_display = view_zones_branch_style(current_node, "display")
+        callback_top = view_zones_branch_style(current_node, "top")
+        callback_height = view_zones_branch_style(current_node, "height")
         // The future key's registered record is fetched after this callback,
         // so the replacement delegate callback is used immediately.
-        future_zone.on_dom_node_top = Some(_ => {
-          live_future_top_callbacks.val += 1
-        })
+        future_zone.on_dom_node_top = Some(_ => live_future_top_callbacks += 1)
         fixture.view.change_view_zones(accessor => {
           added_id.val = accessor.add_zone(added_zone)
-          accessor.remove_zone(current_id.val)
+          accessor.remove_zone(current_id)
         })
       }
     },
   )
-  current_id.val = fixture.add_zone(current_zone)
+  current_id = fixture.add_zone(current_zone)
   future_id.val = fixture.add_zone(future_zone)
   let visible = fixture.view_model.view_layout.get_whitespace_viewport_data()
   assert_eq(visible.length(), 2)
@@ -1207,9 +1207,9 @@ test "ViewZones render freezes keys, writes after callback, and reads live value
 
   // onDomNodeTop runs before top/height/display writes. Removing the current
   // key detaches it, but the already-captured record still receives writes.
-  assert_eq(callback_display.val, "none")
-  assert_eq(callback_top.val, "")
-  assert_eq(callback_height.val, "")
+  assert_eq(callback_display, "none")
+  assert_eq(callback_top, "")
+  assert_eq(callback_height, "")
   assert_eq(view_zones_branch_style(current_node, "top"), "0px")
   assert_eq(view_zones_branch_style(current_node, "height"), "10px")
   assert_eq(view_zones_branch_style(current_node, "display"), "block")
@@ -1219,13 +1219,13 @@ test "ViewZones render freezes keys, writes after callback, and reads live value
       fixture.view.view_zones.dom_node(),
     ),
   )
-  assert_false(fixture.has_whitespace(current_id.val))
+  assert_false(fixture.has_whitespace(current_id))
 
-  assert_eq(old_future_top_callbacks.val, 0)
-  assert_eq(live_future_top_callbacks.val, 1)
+  assert_eq(old_future_top_callbacks, 0)
+  assert_eq(live_future_top_callbacks, 1)
   assert_true(fixture.has_whitespace(future_id.val))
   // The key added during the callback was absent from the frozen key list.
-  assert_eq(added_top_callbacks.val, 0)
+  assert_eq(added_top_callbacks, 0)
   assert_true(fixture.has_whitespace(added_id.val))
   assert_eq(view_zones_branch_style(added_node, "display"), "none")
   assert_eq(view_zones_branch_style(added_node, "top"), "")
@@ -1286,7 +1286,7 @@ test "ViewZones contains computed-height throws at first middle and last" {
       @view_model.ViewModelOptions::no_wrap(),
       20,
     )
-    let calls : Array[Int] = []
+    let calls : Array[Int32] = []
     fixture.view.change_view_zones(accessor => {
       accessor.add_zone(
         ViewZone(
@@ -1348,7 +1348,7 @@ test "ViewZones contains DOM-top throws at first middle and last" {
     )
     fixture.view_model.view_layout.set_viewport_size(width=300.0, height=200.0)
     |> ignore
-    let calls : Array[Int] = []
+    let calls : Array[Int32] = []
     let first_node = @rdom.document().create_element("div")
     let middle_node = @rdom.document().create_element("div")
     let last_node = @rdom.document().create_element("div")

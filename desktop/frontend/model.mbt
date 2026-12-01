@@ -1,163 +1,104 @@
 ///|
-/// Which model a conversation's turns run with. The composer's shared selector
-/// offers the DeepSeek service tiers or the GLM models, following the
-/// configured provider; `Other` retains a wire name this build does not know —
-/// a run started with `OPENSEEK_MODEL` set, or a newer engine's model echoed
-/// back by `agent.started` — so the chip reports what the engine actually ran
-/// instead of a tier it never used.
-priv enum EngineModel {
-  DsPro
-  DsFlash
-  Glm53
-  Glm53Flash
-  Other(String)
-} derive(Eq, Debug)
+using @engine_session {type CompactionPhase, type GoalCommand, type GoalRequest}
 
 ///|
-fn EngineModel::wire(self : EngineModel) -> String {
-  match self {
-    DsPro => "deepseek-v4-pro"
-    DsFlash => "deepseek-v4-flash"
-    Glm53 => "glm-5.3"
-    Glm53Flash => "glm-5.3-flash"
-    Other(name) => name
-  }
-}
-
-///|
-/// Read a wire name. A blank one is the absence of a model, not a tier, so it
-/// reads as `None` — stored preferences fall back to what they already had,
-/// and the event decoders treat it like the missing field it is.
-fn EngineModel::parse(value : StringView) -> EngineModel? {
-  match value.trim() {
-    "deepseek-v4-pro" => Some(DsPro)
-    "deepseek-v4-flash" => Some(DsFlash)
-    "glm-5.3" => Some(Glm53)
-    "glm-5.3-flash" => Some(Glm53Flash)
-    "" => None
-    name => Some(Other(name.to_owned()))
-  }
-}
-
-///|
-/// The product-facing model name shown on the composer chip. An unknown model
-/// keeps its wire name, so a custom endpoint never renders as a blank label.
-fn EngineModel::label(self : EngineModel) -> String {
-  match self {
-    DsPro => "DS Pro"
-    DsFlash => "DS Flash"
-    Glm53 => "GLM 5.3"
-    Glm53Flash => "GLM 5.3 Flash"
-    Other(name) => name
-  }
-}
-
-///|
-/// Whether this Desktop model is one whose request format accepts the
-/// `no`/`high`/`max` reasoning setting: the DeepSeek models, and the GLM
-/// models (the engine maps `no` to GLM's lowest supported effort, because
-/// GLM 5.3 always reasons). Unknown models include providers such as Kimi,
-/// where sending this setting would claim a capability the model does not
-/// expose.
-fn EngineModel::supports_reasoning(self : EngineModel) -> Bool {
-  match self {
-    DsPro | DsFlash | Glm53 | Glm53Flash => true
-    Other(_) => false
-  }
-}
-
-///|
-/// OpenSeek's reasoning choices. These stay distinct from Codex catalog
-/// values: the two agents share the control and request lifecycle, while
-/// each agent sends only values its own service defines.
-priv enum OpenSeekReasoning {
-  ReasoningOff
-  ReasoningHigh
-  ReasoningMax
-} derive(Eq)
-
-///|
-fn OpenSeekReasoning::wire(self : OpenSeekReasoning) -> String {
-  match self {
-    ReasoningOff => "no"
-    ReasoningHigh => "high"
-    ReasoningMax => "max"
-  }
-}
-
-///|
-/// Convert the UI choice into the closed OpenSeek command value. Storage keeps
-/// the UI enum's string representation, while requests cross the Desktop JSON
-/// boundary with the protocol-owned type.
-fn OpenSeekReasoning::protocol(
-  self : OpenSeekReasoning,
-) -> @protocol.OpenSeekThinking {
-  match self {
-    ReasoningOff => ThinkingOff
-    ReasoningHigh => ThinkingHigh
-    ReasoningMax => ThinkingMax
-  }
-}
-
-///|
-fn OpenSeekReasoning::parse(value : String) -> OpenSeekReasoning? {
-  match value.trim().to_owned() {
-    "no" => Some(ReasoningOff)
-    "high" => Some(ReasoningHigh)
-    "max" => Some(ReasoningMax)
+/// Read model names at storage and protocol boundaries. Unsupported names use
+/// the caller's existing absent-value handling.
+fn parse_engine_model(value : StringView) -> @deepseek.Model? {
+  Some(@deepseek.Model::parse(value.trim().to_owned())) catch {
     _ => None
   }
 }
 
 ///|
-fn OpenSeekReasoning::label(self : OpenSeekReasoning) -> String {
+/// The product-facing model name shown on the composer chip.
+fn @deepseek.Model::label(self : @deepseek.Model) -> String {
   match self {
-    ReasoningOff => "Off"
-    ReasoningHigh => "High"
-    ReasoningMax => "Max"
+    Deepseek(V4Pro) => "DeepSeek Pro"
+    Deepseek(V4Flash) => "DeepSeek Flash"
+    Glm(G53) => "GLM 5.3"
+    Glm(G53Flash) => "GLM 5.3 Flash"
+    Kimi(_) | Custom(_, ..) => self.to_string()
+  }
+}
+
+///|
+/// Whether this Desktop model exposes the no/high/max reasoning selector.
+fn @deepseek.Model::supports_reasoning(self : @deepseek.Model) -> Bool {
+  match self {
+    Deepseek(_) | Glm(_) => true
+    // A user entry's own flag decides whether its reasoning control shows;
+    // the model alone cannot answer for an endpoint this build never saw.
+    Kimi(_) | Custom(_, ..) => false
+  }
+}
+
+///|
+fn @protocol.Thinking::label(
+  self : @protocol.Thinking,
+  locale~ : @i18n.Locale = English,
+) -> String {
+  match (locale, self) {
+    (SimplifiedChinese, ThinkingOff) => "关闭"
+    (TraditionalChinese, ThinkingOff) => "關閉"
+    (Japanese, ThinkingOff) => "オフ"
+    (SimplifiedChinese, ThinkingHigh) => "高"
+    (TraditionalChinese, ThinkingHigh) => "高"
+    (Japanese, ThinkingHigh) => "高"
+    (SimplifiedChinese, ThinkingMax) => "最高"
+    (TraditionalChinese, ThinkingMax) => "最高"
+    (Japanese, ThinkingMax) => "最大"
+    (English, ThinkingOff) => "Off"
+    (Spanish, ThinkingOff) => "Desactivado"
+    (English, ThinkingHigh) => "High"
+    (Spanish, ThinkingHigh) => "Alto"
+    (English, ThinkingMax) => "Max"
+    (Spanish, ThinkingMax) => "Máximo"
   }
 }
 
 ///|
 /// GLM cannot turn thinking off: the shared lowest wire choice becomes its
 /// `low` effort, so the chip must not promise an unavailable Off state.
-fn OpenSeekReasoning::label_for_model(
-  self : OpenSeekReasoning,
-  model : EngineModel,
+fn @protocol.Thinking::label_for_model(
+  self : @protocol.Thinking,
+  model : @deepseek.Model,
+  locale~ : @i18n.Locale = English,
 ) -> String {
-  if model is (Glm53 | Glm53Flash) && self is ReasoningOff {
-    "Low"
+  if model is Glm(_) && self is ThinkingOff {
+    match locale {
+      SimplifiedChinese => "低"
+      TraditionalChinese => "低"
+      Japanese => "低"
+      English => "Low"
+      Spanish => "Bajo"
+    }
   } else {
-    self.label()
+    self.label(locale~)
   }
 }
 
 ///|
 /// Encode a reasoning setting only for models that advertise it in this UI.
-/// Unknown providers keep the field absent, matching the hidden selector.
-fn EngineModel::thinking(
-  self : EngineModel,
-  reasoning : OpenSeekReasoning,
-) -> @protocol.OpenSeekThinking? {
+/// Kimi keeps the field absent, matching the hidden selector.
+fn @deepseek.Model::thinking(
+  self : @deepseek.Model,
+  reasoning : @protocol.Thinking,
+) -> @protocol.Thinking? {
   if self.supports_reasoning() {
-    Some(reasoning.protocol())
+    Some(reasoning)
   } else {
     None
   }
 }
 
 ///|
-/// One conversation's remembered tier. `ConversationKey` is a frontend value
-/// that deliberately never crosses a boundary, so persistence spells the same
-/// identity out itself: the channel's stable URI authority joined to the
-/// session id, which keeps two hosts' identical session ids apart.
-priv struct StoredConversationModel {
-  key : String
-  model : EngineModel
-} derive(Eq, Debug)
-
-///|
-fn conversation_model_key(
+/// A conversation's identity in page-local storage. `ConversationKey` is a
+/// frontend value that deliberately never crosses a boundary, so persistence
+/// spells the same identity out itself: the channel's stable URI authority
+/// joined to the session id, which keeps two hosts' identical session ids
+/// apart.
+fn conversation_storage_key(
   channel : @interop.ChannelId,
   session : String,
 ) -> String {
@@ -166,32 +107,39 @@ fn conversation_model_key(
 
 ///|
 test "engine models round-trip their wire names" {
+  assert_true(parse_engine_model("deepseek-v4-pro") is Some(Deepseek(V4Pro)))
   inspect(
-    EngineModel::parse("deepseek-v4-pro").unwrap().label(),
-    content="DS Pro",
+    parse_engine_model("deepseek-flash").unwrap().to_string(),
+    content="deepseek-flash",
+  )
+  // The retired name reads as the same tier, so a stored preference keeps
+  // selecting the flash model — and is re-registered under the canonical
+  // wire name the next time it is saved.
+  inspect(
+    parse_engine_model("deepseek-v4-flash").unwrap().to_string(),
+    content="deepseek-flash",
   )
   inspect(
-    EngineModel::parse("deepseek-v4-flash").unwrap().label(),
-    content="DS Flash",
-  )
-  inspect(EngineModel::parse("glm-5.3").unwrap().label(), content="GLM 5.3")
-  inspect(
-    EngineModel::parse("glm-5.3-flash").unwrap().wire(),
+    parse_engine_model("glm-5.3-flash").unwrap().to_string(),
     content="glm-5.3-flash",
   )
-  assert_true(EngineModel::parse("glm-5.3") is Some(Glm53))
-  assert_true(EngineModel::Glm53Flash.supports_reasoning())
-  inspect(
-    EngineModel::parse(" custom-model ").unwrap().wire(),
-    content="custom-model",
+  assert_true(parse_engine_model("glm-5.3") is Some(Glm(G53)))
+  assert_true(@deepseek.Model::Glm(G53Flash).supports_reasoning())
+  assert_true(@deepseek.Model::Deepseek(V4Flash).supports_reasoning())
+  // A name this build does not know is a user's own model, not a bad value:
+  // the id survives the round trip so the run can send it.
+  assert_true(
+    parse_engine_model(" custom-model ")
+    is Some(@deepseek.Custom("custom-model", ..)),
   )
-  assert_true(EngineModel::parse("  ") is None)
+  // A blank name has no endpoint that could serve it.
+  assert_true(parse_engine_model("  ") is None)
 }
 
 ///|
 /// Viewports at most this wide (CSS pixels) get the narrow layout. Must
 /// match the `@media (max-width: …)` breakpoint in index.html.
-const NarrowBreakpoint : Int = 760
+const NarrowBreakpoint : Int32 = 760
 
 ///|
 const DefaultMaxSteps : String = "1000"
@@ -207,27 +155,14 @@ const TranscriptRefreshFailedNotice : String = "Transcript refresh failed repeat
 const SteerDroppedNotice : String = "Input was not delivered (the task ended as you sent it) — it is back in the composer."
 
 ///|
-/// Legacy localStorage keys from when the page stored the engine endpoint
-/// settings itself. Those now live on the host (`settings.get`/`set`); the
-/// keys remain only so the desktop window can migrate stored values up once
-/// and every page can purge the leftover secrets.
-const LegacyApiKeyStorageKey : String = "openseek.deepseek_api_key"
-
-///|
-const LegacyCustomApiKeyStorageKey : String = "openseek.custom_api_key"
-
-///|
-const LegacyApiProviderStorageKey : String = "openseek.api_provider"
-
-///|
-const LegacyCustomApiUrlStorageKey : String = "openseek.custom_api_url"
-
-///|
 const NotificationCornerStorageKey : String = "openseek.notification_corner"
 
 ///|
 /// Where the editor panel's file tree docks (bottom panel / right sidebar).
 const TreeLayoutStorageKey : String = "openseek.tree_layout"
+
+///|
+const WorkSidebarLayoutStorageKey : String = "openseek.work_sidebar_layout"
 
 ///|
 /// The page-local appearance override. An absent value keeps following the
@@ -238,18 +173,25 @@ const ThemeStorageKey : String = "openseek.theme"
 const FpsOverlayStorageKey : String = "openseek.fps_overlay"
 
 ///|
-/// The page-local monospace family shared by code content, the editor, and the
-/// terminal. The value is a fixed choice rather than arbitrary CSS so stored
-/// input can never become a style injection surface.
-const AppFontStorageKey : String = "openseek.font"
+const MinimalTranscriptStorageKey : String = "openseek.minimal_transcript"
+
+///|
+/// Whether the conversation overview is on screen, kept across launches.
+const OverviewStorageKey : String = "openseek.overview_open"
+
+///|
+/// Whether the one-time privacy notice for the MoonBit 365 API provider has
+/// been dismissed on this browser profile.
+const MoonBit365PrivacyNoticeDismissedStorageKey : String = "openseek.moonbit365_privacy_notice_dismissed"
 
 ///|
 /// The page-local type scale shared by the app chrome, editor, and terminal.
 const AppFontSizeStorageKey : String = "openseek.font_size"
 
 ///|
-/// The tier new conversations are born with — the last one picked in the
-/// composer, and the fallback for a conversation nothing remembers.
+/// The tier new conversations are born with — the last one picked while
+/// composing a new chat, and the fallback for a stored session that recorded
+/// no model.
 const ModelStorageKey : String = "openseek.model"
 
 ///|
@@ -280,39 +222,34 @@ const OpenSeekReasoningStorageKey : String = "openseek.reasoning_effort"
 const GlmReasoningStorageKey : String = "openseek.glm_reasoning_effort"
 
 ///|
-/// Every conversation whose tier the user has chosen, so reopening one
-/// recovers its own tier instead of inheriting whatever was picked last in
-/// some unrelated chat. Page-local like the rest of this file: the desktop
-/// window and a browser console remember separately, and the host never sees
-/// this. Rows are newest first.
-const ConversationModelsStorageKey : String = "openseek.conversation_models"
+/// The sidebar list (Chat or Work) this page last showed.
+const SidebarModeStorageKey : String = "openseek.sidebar_mode"
 
 ///|
-/// How many conversations remember their tier. Conversations are unbounded
-/// and this is one localStorage value, so the list is capped; past the cap
-/// the least recently chosen conversation forgets and opens on the default,
-/// exactly like one the user never chose a tier for.
-const ConversationModelsLimit : Int = 200
+/// Browser Cloud preferences must not replace any connected host's settings.
+const CloudFollowupBehaviorStorageKey : String = "openseek.cloud_followup_behavior"
 
 ///|
-/// Obsolete: each workspace's launch-mode default lives in its own
-/// `.openseek/settings.json` now. The key is kept only so startup can
-/// delete whatever old builds stored.
-const WorkspaceDefaultModeStorageKey : String = "openseek.workspace_default_mode"
+/// Non-default local conversation approval modes, newest first. Older values
+/// contain only the keys of conversations set to ask.
+const ConversationApprovalsStorageKey : String = "openseek.conversation_asks"
 
 ///|
-/// Obsolete: the update channel is gone — there is one release stream. The
-/// key is kept only so startup can delete whatever old builds stored.
-const UpdateChannelStorageKey : String = "openseek.update_channel"
+/// How many conversations retain a non-default approval mode.
+/// Conversations are unbounded and this is one localStorage value, so the
+/// list is capped; past the cap the least recently chosen conversation
+/// forgets and is auto-reviewed, exactly like one the user never set to ask.
+const ConversationApprovalsLimit : Int32 = 200
 
 ///|
 /// The app's appearance choice. System preference is tracked separately on
 /// the model so this enum always describes exactly what Settings displays.
+#derive(Eq)
 priv enum Theme {
   System
   Light
   Dark
-} derive(Eq)
+}
 
 ///|
 fn Theme::is_dark(self : Theme, system_dark : Bool) -> Bool {
@@ -345,69 +282,22 @@ fn Theme::wire(self : Theme) -> String {
 }
 
 ///|
-/// The monospace family selected in Settings. The system stack is the default;
-/// Geist remains available as an offline bundled alternative.
-priv enum AppFont {
-  GeistMono
-  SystemMono
-  Menlo
-} derive(Eq)
+#derive(Eq, Debug)
+priv struct AppFontSize(Int32)
 
 ///|
-/// Unknown or absent stored values retain the current choice, so a stale
-/// localStorage value cannot silently replace the active system default.
-fn AppFont::parse(value : String, fallback : AppFont) -> AppFont {
-  match value {
-    "geist-mono" => GeistMono
-    "system-mono" => SystemMono
-    "menlo" => Menlo
-    _ => fallback
-  }
-}
+const AppFontSizeMinPixels : Int32 = 12
 
 ///|
-fn AppFont::wire(self : AppFont) -> String {
-  match self {
-    GeistMono => "geist-mono"
-    SystemMono => "system-mono"
-    Menlo => "menlo"
-  }
-}
+const AppFontSizeMaxPixels : Int32 = 22
 
 ///|
-/// The concrete CSS family list also feeds xterm and the editor's measured
-/// font option, whose imperative widgets cannot inherit the app variable.
-fn AppFont::css_family(self : AppFont) -> String {
-  match self {
-    GeistMono =>
-      "\"Geist Mono\", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace"
-    SystemMono =>
-      "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace"
-    Menlo =>
-      "Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace"
-  }
-}
-
-///|
-/// The base text size selected in Settings. The CSS token scale derives the
-/// surrounding app sizes from this choice; the editor and terminal receive
-/// the adjacent smaller pixel value because their glyphs look larger.
-priv struct AppFontSize(Int) derive(Eq, Debug)
-
-///|
-const AppFontSizeMinPixels : Int = 12
-
-///|
-const AppFontSizeMaxPixels : Int = 18
-
-///|
-/// Invalid ephemeral localStorage values retain the current readable choice.
-fn AppFontSize::parse(value : String, fallback : AppFontSize) -> AppFontSize {
-  let pixels = @string.parse_int(value) catch { _ => return fallback }
+fn AppFontSize::parse(value : String) -> AppFontSize? {
+  let pixels = @string.parse_int(value) catch { _ => return None }
   if pixels >= AppFontSizeMinPixels && pixels <= AppFontSizeMaxPixels {
-    AppFontSize(pixels)
+    Some(AppFontSize(pixels))
   } else {
-    fallback
+    None
   }
 }
 
@@ -418,39 +308,37 @@ fn AppFontSize::wire(self : AppFontSize) -> String {
 }
 
 ///|
-fn AppFontSize::base_pixels(self : AppFontSize) -> Int {
+fn AppFontSize::base_pixels(self : AppFontSize) -> Int32 {
   let AppFontSize(pixels) = self
   pixels
 }
 
 ///|
-/// Measured monospace surfaces use one pixel less than the selected app base.
-/// Their larger-looking glyphs then align with surrounding system-sans text.
-fn AppFontSize::pixels(self : AppFontSize) -> Double {
-  (self.base_pixels() - 1).to_double()
-}
-
-///|
 /// Which chat-completions endpoint the engine talks to. SeekMoon runs are
 /// bring-your-own-key only: the hosted proxy is retired. `Deepseek` is the
-/// official endpoint and needs the user's own key; `Custom` is any other
+/// official endpoint and needs the user's own key; `OpenRouter` uses its
+/// fixed endpoint and independent credentials; `Custom` accepts any other
 /// OpenAI-compatible endpoint, whose key is optional. The retired hosted
 /// names (`openseek` / `openseek-staging`) parse as `Deepseek` so old
 /// stores and old clients land on the BYOK default instead of wedging.
 /// The setting (and its credentials) live on the host; this mirror is what
 /// `settings.get`/`set` replies and the `settings.changed` broadcast last
 /// reported.
+#derive(Eq, Compare)
 priv enum ApiProvider {
   Deepseek
+  MoonBit365
   Glm
+  OpenRouter
   Custom
-} derive(Eq)
+}
 
 ///|
+#derive(Eq)
 priv enum FollowupBehavior {
   FollowupSteer
   FollowupQueue
-} derive(Eq)
+}
 
 ///|
 fn FollowupBehavior::parse(value : String) -> FollowupBehavior {
@@ -470,10 +358,23 @@ fn FollowupBehavior::wire(self : FollowupBehavior) -> String {
 }
 
 ///|
+/// Lifecycle of the one-time composer privacy notice for the MoonBit 365
+/// provider. Stays `Pending` until localStorage is read on boot so a previously
+/// dismissed notice cannot flash on reload.
+#derive(Eq)
+priv enum MoonBit365PrivacyNoticeState {
+  Pending
+  Shown
+  Dismissed
+}
+
+///|
 fn ApiProvider::wire(self : ApiProvider) -> String {
   match self {
     Deepseek => "deepseek"
+    MoonBit365 => "moonbit365"
     Glm => "glm"
+    OpenRouter => "openrouter"
     Custom => "custom"
   }
 }
@@ -483,9 +384,11 @@ fn ApiProvider::wire(self : ApiProvider) -> String {
 /// (or a corrupted store) degrades to the BYOK default instead of wedging
 /// the app.
 fn ApiProvider::parse(value : String) -> ApiProvider {
-  match value.trim().to_owned() {
+  match value.trim() {
     "openseek" | "openseek-staging" | "deepseek" => Deepseek
+    "moonbit365" => MoonBit365
     "glm" => Glm
+    "openrouter" => OpenRouter
     "custom" => Custom
     _ => Deepseek
   }
@@ -494,52 +397,45 @@ fn ApiProvider::parse(value : String) -> ApiProvider {
 ///|
 /// The model a fresh conversation starts from when the selected provider and
 /// the page's last model choice belong to different known model families.
-fn ApiProvider::default_model(self : ApiProvider) -> EngineModel {
+fn ApiProvider::default_model(self : ApiProvider) -> @deepseek.Model {
   match self {
-    Deepseek | Custom => DsFlash
-    Glm => Glm53
+    Deepseek | MoonBit365 | OpenRouter | Custom => Deepseek(V4Flash)
+    Glm => Glm(G53)
   }
 }
 
 ///|
-/// Whether a known model belongs to the official provider. Custom endpoints
-/// deliberately accept every model, and an unknown wire name stays pinned so
-/// a newer engine's model is never silently replaced by an older frontend.
-fn EngineModel::matches_provider(
-  self : EngineModel,
+/// Whether a model belongs to the selected provider's family — the rule a fresh
+/// chat is aligned by, not the rule that says a model can run (see
+/// `Model::model_availability`). An entry names its own endpoint, so it belongs
+/// to the custom provider alone; a tier this build ships belongs to the family
+/// that serves it. Kimi retains its existing endpoint selection.
+fn @deepseek.Model::matches_provider(
+  self : @deepseek.Model,
   provider : ApiProvider,
 ) -> Bool {
   match (provider, self) {
-    (Custom, _) | (_, Other(_)) => true
-    (Deepseek, DsPro | DsFlash) | (Glm, Glm53 | Glm53Flash) => true
+    (Custom, Custom(_)) => true
+    (_, Kimi(_)) => true
+    (Deepseek | MoonBit365 | OpenRouter, Deepseek(_)) | (Glm, Glm(_)) => true
     _ => false
   }
 }
 
 ///|
-/// The compaction lifecycle of one conversation, mirroring the host's
-/// `EnginePhase` design: one value instead of loose booleans, so a compact
-/// request that is in flight but not yet acknowledged still has a
-/// representation — every phase but `NotCompacting` holds the send gate and
-/// shows a composer notice, and a request the model forgot to track cannot
-/// exist. Settled by the engine's `compaction_*` events, or by
-/// `CompactRejected` when the request never reached one.
-priv enum CompactionPhase {
-  // Nothing pending; the only phase that accepts a `/compact`.
-  NotCompacting
-  // Requested while idle: the op is on the wire and the host may still be
-  // spawning a serve engine for it (a resumed conversation compacted before
-  // its first prompt — seconds, not milliseconds). `compaction_started`
-  // confirms it.
-  Requested
-  // Requested mid-turn: the engine queues it behind the open run, so this
-  // holds the gate through the gap between the turn's end and the queued
-  // compaction's start.
-  Queued
-  // The engine reported `compaction_started` and has not yet reported the
-  // summary or a failure.
-  Compacting
-} derive(Eq)
+fn provider_default_model_for(
+  provider : ApiProvider,
+  models : Array[@protocol.CustomModel],
+) -> @deepseek.Model {
+  match provider {
+    Custom =>
+      match models {
+        [first, ..] => custom_model_engine_model(first)
+        [] => provider.default_model()
+      }
+    _ => provider.default_model()
+  }
+}
 
 ///|
 /// The run lifecycle of one conversation, as a single value: the old
@@ -548,6 +444,7 @@ priv enum CompactionPhase {
 /// convention; a status of Running with the flag down was expressible).
 /// Every gate reads this one field, so a phase the model forgot to track
 /// cannot exist.
+#derive(Eq)
 priv enum RunPhase {
   // Between runs; `ended` remembers how the last one closed (`None` before
   // the first run of this app-lifetime).
@@ -559,31 +456,33 @@ priv enum RunPhase {
   Starting(submission_id~ : String)
   // The host's `started` event opened run `run_id`.
   Open(run_id~ : String, stage~ : TurnStage)
-} derive(Eq)
+}
 
 ///|
 /// How far an open turn has progressed — one axis, like the old status
 /// column: a Stop overwrites the step display with "Cancelling" and stays
 /// there (steering a dying turn is refused, so a later step must not flip
 /// the gate back open).
+#derive(Eq)
 priv enum TurnStage {
   // `started` arrived, no step event yet.
   Opened
   // The engine's latest 1-based step counter (`None` from engines that do
   // not number their steps).
-  AtStep(Int?)
+  AtStep(Int32?)
   // A Stop was sent and the engine has not yet honored it.
   Cancelling
-} derive(Eq)
+}
 
 ///|
 /// How a finished run closed, kept for the topbar/sidebar after the run
 /// phase returns to `NoRun`.
+#derive(Eq)
 priv enum RunEnd {
   RunFailed
   RunErrored
   RunFinished(RunOutcome)
-} derive(Eq)
+}
 
 ///|
 /// One run identity returned by an `agent.runs` snapshot. The whole snapshot
@@ -592,8 +491,8 @@ priv enum RunEnd {
 priv struct RecoveredRun {
   run_id : String
   session : String
-  model : EngineModel
-  max_steps : Int
+  model : @deepseek.Model
+  max_steps : Int32
   session_root : @common.Uri?
   submission_id : String?
 }
@@ -615,6 +514,7 @@ priv struct RecoveredSettlement {
 /// question itself is the same value the live event produces; only the session
 /// it belongs to has to travel beside it, since `PendingApproval` lives inside
 /// a conversation and does not name one.
+#derive(Eq)
 priv struct RecoveredApproval {
   session : String
   approval : PendingApproval
@@ -639,12 +539,6 @@ priv struct RunSnapshotFrontier {
   // Their submission id is still an exact owner and must survive the
   // lifecycle's transition to SnapshotIdle for reconnect settlement lookup.
   initial_ids : Array[String]
-  // The permission question this page was showing when the request began, if
-  // any. A snapshot that does not list it proves it was answered while this
-  // page was away — but only for THIS id: a question asked after the request
-  // went out is not in the reply either, and clearing that one would take a
-  // live card off screen and leave the turn blocked with nothing to press.
-  pending_approval_id : String?
 }
 
 ///|
@@ -665,19 +559,21 @@ priv enum SettlementFrontierMatch {
 /// Every conversation has one. Which *directory* it resolves to can still be
 /// unknown while the worktree registry is in flight — that is
 /// `Model::conversation_placement`'s option, not this one.
+#derive(Eq, Debug)
 priv enum Workspace {
   Project(root~ : @common.Uri)
   Worktree(project~ : @common.Uri, name~ : String)
-} derive(Eq, Debug)
+}
 
 ///|
 /// Which durable twin owns the transcript currently represented here.
 /// Archived records may be displayed, but actions that append to a record
 /// must reject `ArchivedRecord` in update even when no composer is rendered.
+#derive(Eq)
 priv enum ConversationRecord {
   LiveRecord
   ArchivedRecord
-} derive(Eq)
+}
 
 ///|
 /// The registered project that owns this workspace.
@@ -698,20 +594,14 @@ fn Workspace::worktree_name(self : Workspace) -> String? {
 }
 
 ///|
-/// Reasoning visible before its durable assistant event lands.
-priv struct LiveReasoning {
-  content : String
-  complete : Bool
-} derive(Eq, Debug)
-
-///|
 /// A provider retry the engine announced for the open step: the attempt about
 /// to be made, out of the client's budget, and why the last one failed.
+#derive(Eq)
 priv struct RetryNotice {
-  attempt : Int
-  max_attempts : Int
+  attempt : Int32
+  max_attempts : Int32
   reason : String
-} derive(Eq)
+}
 
 ///|
 /// Everything that belongs to one turn and to nothing outside it.
@@ -722,20 +612,11 @@ priv struct RetryNotice {
 /// and stream events write it. Durable commits are deliberately not allowed to
 /// mutate it: they carry no run or step identity, so a delayed older commit
 /// cannot safely settle a newer stream.
+#derive(Eq)
 priv struct RunState {
-  // Live text of the in-flight assistant turn, accumulated from
-  // `assistant_delta` events and cleared by ordered full semantic, step,
-  // run-lifecycle, or reconnect boundaries. Follower commits are not run/step
-  // tagged and therefore never clear a potentially newer stream. `None` is
-  // not streaming — the one place this client shows text the durable record
-  // has not committed yet, and the only reason it is a separate field from
-  // `messages` rather than a row inside it.
-  streaming_response : String?
-  // Provisional reasoning assembled from `reasoning_delta`. The completed
-  // semantic event seals the buffer. The durable Assistant commit remains the
-  // sole history; rendering de-duplicates an equal completed preview without
-  // letting the untagged commit mutate this run-scoped state.
-  live_reasoning : LiveReasoning?
+  // Provisional response and reasoning share one native stream reducer.
+  // Durable commits never clear a potentially newer, run-scoped stream.
+  live : @engine_session.Stream
   // The retry the engine is waiting out, from `stream_retry` until the
   // replacement attempt produces a delta or the step moves on. Shown in place
   // of the step heartbeat so a backoff does not read as a hang.
@@ -743,21 +624,20 @@ priv struct RunState {
   // Highest durable event already known when this run opened. Only reasoning
   // committed after this frontier can visually de-duplicate this run's sealed
   // preview; identical text from an earlier turn is unrelated.
-  reasoning_frontier : Int
+  reasoning_frontier : Int32
   // Sub-runs this turn has in flight, in the order they started. Live-only:
   // nothing persists a sub-run's progress, so a reload mid-turn shows the
   // tool call pending with no lane under it.
   subruns : Array[@subrun.Lane]
-  usage_tokens : Int
-} derive(Eq)
+  usage_tokens : Int32
+}
 
 ///|
 /// The state a turn starts from. A conversation with no run open holds one
 /// too: every field means "nothing observed".
 fn RunState::empty() -> RunState {
   {
-    streaming_response: None,
-    live_reasoning: None,
+    live: @engine_session.Stream::empty(),
     retrying: None,
     reasoning_frontier: 0,
     subruns: [],
@@ -766,7 +646,7 @@ fn RunState::empty() -> RunState {
 }
 
 ///|
-fn RunState::for_run(reasoning_frontier : Int) -> RunState {
+fn RunState::for_run(reasoning_frontier : Int32) -> RunState {
   { ..RunState::empty(), reasoning_frontier, }
 }
 
@@ -775,6 +655,7 @@ fn RunState::for_run(reasoning_frontier : Int) -> RunState {
 /// durable engine session and, while running, to its own `--serve` engine
 /// process in the host — several conversations can run turns concurrently,
 /// so everything a run touches lives here rather than on the model.
+#derive(Eq)
 priv struct Conversation {
   // The device channel this conversation lives on. Its transcript, runs,
   // and every op it issues belong to that channel; two devices may hold
@@ -798,11 +679,22 @@ priv struct Conversation {
   // The model this conversation's next turn runs with, chosen on the
   // composer's chip. Per conversation, not per app: a long refactor can sit
   // on the high tier while a quick question beside it stays cheap. Born from
-  // the page's `default_model` — or, for a conversation the page first meets
-  // through a live run, from that run's tier. Nothing but the chip changes it
+  // the model its session recorded (`model.json`, via the sidebar listing),
+  // else the page's `default_model` — or, for a conversation the page first
+  // meets through a live run, from that run's tier. Nothing but the chip changes it
   // afterwards: a start is always older than the composer, so echoing one
   // back would undo a choice the user has already made for the next turn.
-  engine_model : EngineModel
+  engine_model : @deepseek.Model
+  // The reasoning this conversation runs on. `None` follows the page's
+  // preference for the model's family (`Model::reasoning_for`): a new chat,
+  // or a stored session that recorded no model. It is pinned when the
+  // conversation is opened from its session's record, when its first turn
+  // is submitted, and when the chip picks one for a started conversation —
+  // a later pick in some new chat must not change this one.
+  reasoning : @protocol.Thinking?
+  // Complete base prompt captured for this draft; stored chats keep their prompt.
+  // None while a new draft awaits its host's first settings snapshot.
+  system_prompt : String?
   // Root-authored prompt snapshot for submission and delivery recovery. The
   // live textarea value is component-local and is copied here atomically only
   // when the user submits; a rejection may write recovered text back here.
@@ -811,10 +703,13 @@ priv struct Conversation {
   // recovery can add chips here; ordinary local chip edits stay in the
   // component until submission.
   mentions : Array[Mention]
+  images : Array[@composer.Image]
   // Whether the component-local composer currently holds unsent writing.
   // Only empty/non-empty transitions update this flag; the text itself stays
   // outside the root Model. It keeps a fresh conversation reachable when the
   // user switches away without putting every keystroke through root update.
+  // Once exposed in a draft URL, clearing its content keeps its identity.
+  draft_addressed : Bool
   composer_draft_present : Bool
   // Where this conversation's run stands; see `RunPhase`. Replaces the old
   // `running`/`active_run_id`/`status` trio, whose redundant encodings could
@@ -830,8 +725,6 @@ priv struct Conversation {
   // transcripts in the store are the record, and a reload rebuilds nothing
   // here until the next bracket or entry arrives.
   workflows : Array[@workflow.Run]
-  // Where this conversation's compaction stands; see `CompactionPhase`.
-  compaction : CompactionPhase
   // A run finished while this conversation was off screen and the user has
   // not looked since: the sidebar's running pulse settles into a solid dot
   // (accent for success, warn otherwise) until the conversation is opened.
@@ -860,14 +753,14 @@ priv struct Conversation {
   // The newest branch probe. Replies carry it, so one that is still counting
   // untracked files cannot land on top of a later probe's answer — a run's
   // start and its finish each issue one, and so does opening the popover.
-  branch_generation : Int
+  branch_generation : Int32
   // What GitHub says about that branch; see `PullRequestProbe`. `None` until
   // the first lookup is issued.
   pull_request : PullRequestProbe?
   // The newest pull-request lookup, counted the same way and for the same
   // reason. It sits out here rather than in the probe because clearing the
   // probe must not rewind it — see `Conversation::forget_pull_request`.
-  pull_request_generation : Int
+  pull_request_generation : Int32
   // Everything belonging to the turn in flight; see `RunState`.
   turn : RunState
   // Follow-ups submitted into an open run and not yet acknowledged. Queue
@@ -880,7 +773,7 @@ priv struct Conversation {
   // They are transient controller state and never part of the transcript.
   queued_inputs : Array[QueuedInput]
   // The queued prompt currently loaded into the main composer for editing.
-  queue_edit_id : String?
+  queue_edit : QueueEdit?
   // The permission question this conversation's engine is blocked on, if any.
   //
   // A field rather than a queue because the engine can only be blocked on one
@@ -898,6 +791,11 @@ priv struct Conversation {
   // competing run replaces that phase and the refusal that competition causes
   // arrives after it.
   pending_prompt : PendingPrompt?
+  // A large semantic-search selection is being materialized for a submitted
+  // prompt. This is separate from `mentions`: the user may change the visible
+  // search selection while the Host prepares the captured snapshot, but that
+  // edit must never cancel or alter the prompt already in flight.
+  pending_semantic_submission : PendingSemanticSubmission?
   // The durable transcript: exactly what `session.load` snapshots and
   // `session.event` commits said, nothing else — this is also everything the
   // transcript shows. Every failure the record will never carry is reported
@@ -907,117 +805,23 @@ priv struct Conversation {
   // The highest durable sequence `messages` reflects: commits at or below it
   // are already applied, `watermark + 1` applies next, and anything later is
   // a gap — this client missed a broadcast — answered by a reload.
-  watermark : Int
+  watermark : Int32
+  prediction : @wire.PredictionRecord?
   // Where the durable transcript stands relative to the store; see
   // `TranscriptSync`.
   sync : TranscriptSync
-  // The standing goal mirrored from the durable record's `[goal]` markers:
-  // seeded by each snapshot's reduction and folded forward by marker
-  // commits in `apply_commit`. Nothing local writes it — goal mode only
-  // sends `agent.goal`, and the engine's durable append is what lands here,
-  // so the row never claims a goal that was not persisted.
-  goal : @transcript.GoalStanding?
-  // The goal this conversation is composing, while `/goal` (or the row's
-  // Edit) holds its composer. Per-conversation because goal mode survives a
-  // switch — the composer hides it rather than discarding it — so a single
-  // model-wide slot would let opening goal mode anywhere destroy the draft
-  // waiting somewhere else.
-  goal_edit : GoalEdit?
-  // A goal command sent but not yet durably confirmed. `agent.goal` returns
-  // once the command reaches the engine's stdin, which is not persistence:
-  // the engine's own append can still fail, or the process can die with the
-  // command queued, and then no `[goal]` marker ever commits.
-  //
-  // Holding the request until the record says so does two things. A set
-  // keeps the user's writing recoverable across that window, and either kind
-  // takes the row's Edit and ✕ away while it is in flight — a second command
-  // sent over the first only earns the host's `GoalPending` refusal.
-  //
-  // Any durable observation that already shows what was asked for settles it
-  // — a marker commit through `apply_commit`, a recovery snapshot through
-  // `adopt_snapshot`; see `GoalRequest::settled_by`. Only a definite host
-  // refusal retires it unsatisfied, handing a set's text back; a transport
-  // failure leaves it standing, because the command may have landed anyway.
-  goal_pending : GoalCommand?
-} derive(Eq)
-
-///|
-/// One goal command in flight: what it asks the record to say, and which
-/// send it was.
-///
-/// The id exists because `GoalRequest` alone is not an identity. The row
-/// keeps its actions while a command is out, so the same text — or Clear —
-/// can be sent twice, and two such sends are equal values. A late reply to
-/// the first would then retire the second, leaving its marker with nothing
-/// waiting for it. The id never goes on the wire: it identifies this
-/// client's own send to this client's own reply handler, which is the only
-/// place the question arises.
-priv struct GoalCommand {
-  id : String
-  request : GoalRequest
-  // The durable frontier when this was sent. Its marker can only commit
-  // above it, which is what separates "the record just did this" from "the
-  // record already said this before I asked" — the two are indistinguishable
-  // by state when a set re-asserts an unchanged goal, or a clear lands on an
-  // already-goalless session.
-  since : Int
-} derive(Eq)
-
-///|
-/// A goal command in flight, named by the durable state it asks for.
-priv enum GoalRequest {
-  // The text this set asks to be standing.
-  Setting(String)
-  Clearing
-} derive(Eq)
-
-///|
-/// Whether these durable markers contain this request's own result.
-///
-/// The request is *not* matched against whose command produced the marker.
-/// The durable record has no provenance — a `[goal]` commit proves the engine
-/// is appending, never that *this* client is the one it appended for, and a
-/// retry or a second client can write markers this session never sent. Asking
-/// "did the record just do what I asked" is answerable from any durable read;
-/// asking "was that echo mine" is not.
-///
-/// It has to be *did*, not *agrees with*. Re-sending an unchanged goal is a
-/// real command, not a no-op: serve records a fresh baseline beside every set
-/// marker and restarts the goal cadence from it, and it explicitly keeps two
-/// same-text goals apart while they queue. A clear is the same trap in
-/// sharper form, since an absence is also what a record carries before any
-/// goal exists. So the reduced state is no evidence at all, and the marker is
-/// the whole of it: one of this request's own shape, committed above the
-/// frontier the request was sent from.
-///
-/// Nothing is asked of what stands *now*. A set can be blocked, or replaced,
-/// before this is ever read — by the agent, or by another client — and none
-/// of that unmakes the fact that the set was recorded. "Did my command land"
-/// and "what is the goal today" are two questions; the row answers the second
-/// from the mirror.
-///
-/// A commit carries its one marker; a snapshot carries every marker it read.
-/// Same question either way, which is why a reload can settle a send whose
-/// reply was lost — and why a reload that finds only older markers settles
-/// nothing, because there the record genuinely has not answered yet.
-fn GoalRequest::settled_by(
-  self : GoalRequest,
-  since : Int,
-  markers : Array[(Int, @transcript.GoalMarker)],
-) -> Bool {
-  for entry in markers {
-    let (sequence, marker) = entry
-    if sequence > since &&
-      (match (self, marker) {
-        (Setting(text), GoalSet(recorded)) => recorded == text
-        (Clearing, GoalCleared) => true
-        _ => false
-      }) {
-      return true
-    }
-  }
-  false
+  // Shared command interaction state; durable commits confirm Local goals.
+  controls : @engine_session.State
+  // `!` commands submitted from this conversation's composer that are still
+  // running in a terminal tab, oldest first. A command leaves the list when
+  // its tab reports; its output is then sent as a message.
+  shell_commands : Array[ShellCommand]
 }
+
+///|
+/// One `!` command in flight. `id` names its terminal tab, so the tab's
+/// report retires exactly this command even when the same text runs twice.
+using @composer {type ShellCommand}
 
 ///|
 /// One follow-up submitted into an open run. A queued follow-up waits for its
@@ -1025,6 +829,7 @@ fn GoalRequest::settled_by(
 /// `submission_id` is the only ownership proof. The original draft shape is
 /// retained so a definitive refusal can restore it to the composer without
 /// exposing the serialized mention envelope.
+#derive(Eq)
 priv struct PendingSteer {
   submission_id : String
   // The run this steer was sent into. A receipt names it too, which is what
@@ -1033,27 +838,31 @@ priv struct PendingSteer {
   content : String
   draft : String
   mentions : Array[Mention]
+  images : Array[@composer.Image]
   // The action this particular submission took. The setting may change while
   // it is in flight, so presentation cannot be derived from the current
   // global default.
   behavior : FollowupBehavior
-} derive(Eq)
+}
 
 ///|
 /// One prompt waiting in the Desktop engine's in-memory follow-up queue.
+#derive(Eq)
 priv struct QueuedInput {
+  images : Array[@composer.Image]
   id : String
   content : String
-} derive(Eq)
+}
 
 ///|
 /// A permission question the engine announced and is blocked on. `detail` is
-/// the permission, `body` the program it would be spent on; both are shown
-/// verbatim, since a client that paraphrases a permission can get it wrong.
+/// the permission, `body` the program it would be spent on. Write requests
+/// decode their content string from the argument object; source is shown verbatim.
 ///
 /// `run_id` is the run this question belongs to. It rides the answer so a
 /// decision the user takes a while over cannot settle a question in a later
 /// run that happens to reuse the id sequence.
+#derive(Eq)
 priv struct PendingApproval {
   /// The id the decision carries back. Reused verbatim across a replay: a
   /// rejoining page answers the same question, not a new one.
@@ -1070,58 +879,81 @@ priv struct PendingApproval {
   // until the engine's `approval_resolved` retires it, because until then the
   // answer has not demonstrably arrived.
   answered : Bool
-} derive(Eq)
+}
 
 ///|
 /// The prompt half of the same idea, minus the queue: see
 /// `Conversation::pending_prompt`.
+#derive(Eq)
 priv struct PendingPrompt {
   submission_id : String
   draft : String
   mentions : Array[Mention]
-} derive(Eq)
+  images : Array[@composer.Image]
+}
+
+///|
+/// The draft and action captured when a large semantic selection was
+/// submitted, waiting for its immutable file. The live composer keeps
+/// tracking the Search explorer meanwhile, so the completion callback sends
+/// this snapshot and leaves whatever the user selected since as the next
+/// draft. Replies carry only the submission id and result; a retry gets a
+/// new id even for the same selection.
+#derive(Eq)
+priv struct PendingSemanticSubmission {
+  submission_id : String
+  reference : @mention_context.SemanticSearchReference
+  task : String
+  mentions : Array[Mention]
+  followup : @composer.FollowupChoice?
+}
 
 ///|
 /// Whether the conversation's durable transcript is up to date with the
 /// store, a generation-tagged re-read is in flight, or a bounded retry round
 /// has stopped. Commits stay buffered across every failure. A later commit,
 /// reconnect, or explicit open starts a fresh generation from `ReloadFailed`.
+#derive(Eq)
 priv enum TranscriptSync {
   Synced
   Reloading(
-    generation~ : Int,
-    attempt~ : Int,
+    generation~ : Int32,
+    attempt~ : Int32,
     buffered~ : Array[BufferedCommit],
     // A durable boundary arrived after this request started. Keep the read
     // single-flight, then run one more generation so an older in-flight
     // snapshot cannot become the final view of that boundary.
-    reload_after_current~ : Bool
+    reload_after_current~ : Bool,
   )
-  ReloadFailed(generation~ : Int, buffered~ : Array[BufferedCommit])
-} derive(Eq)
+  ReloadFailed(generation~ : Int32, buffered~ : Array[BufferedCommit])
+}
 
 ///|
+#derive(Eq)
 priv struct BufferedCommit {
-  sequence : Int
+  sequence : Int32
   ts : Double?
   item : @protocol.SessionItem
-} derive(Eq)
+}
 
 ///|
-/// What the main area shows: the active conversation, the Skills page, the
-/// Settings page, or one workspace's settings page. Selecting a conversation
-/// (or rotating to a new one) always returns to the chat. While the
-/// configured endpoint is unusable the chat stays reachable, the API-setup
-/// modal takes over until dismissed, and the composer keeps Send disabled.
-/// `WorkspaceSettings` carries the project it is about; detaching that
-/// project falls back to the chat.
+/// The work surface remains mounted beneath management dialogs.
+#derive(Eq)
 priv enum Screen {
   Chat
   Codex
+}
+
+///|
+#derive(Eq)
+priv enum ManagementDialog {
   Skills
-  Settings
-  WorkspaceSettings(channel~ : @interop.ChannelId, workspace~ : @common.Uri)
-} derive(Eq)
+  Schedules
+  Settings(SettingsSection)
+}
+
+///|
+type SettingsSection = @settings_tabs.Section
 
 ///|
 /// One accepted mention, shown as a chip above the composer and folded into
@@ -1137,11 +969,15 @@ type Mention = @composer.Mention
 /// Whether the host bridge is up — three states the old `bridge_ready` bool
 /// plus "why not" string encoded with an empty-string sentinel: still
 /// probing for the injected bridge, connected, or given up with a reason.
+#derive(Eq)
 priv enum BridgeState {
   Connecting
   Connected
   BridgeLost(String)
-} derive(Eq)
+  // A browser reached a host built for another `HostProtocolRevision`. Its
+  // socket stays closed until the user refreshes devices or reloads the page.
+  HostIncompatible
+}
 
 ///|
 /// The latest identity-bearing storage fact this connection observed for one
@@ -1149,20 +985,22 @@ priv enum BridgeState {
 /// states prevents a stale unversioned reply from resurrecting a deleted row.
 /// A later Started carrying the exact durable store is the creation fact that
 /// can supersede deletion without waiting for a reconnect.
+#derive(Eq)
 priv enum ArchiveDisposition {
   ArchiveLive
   ArchiveStored
   ArchiveDeleted
-} derive(Eq)
+}
 
 ///|
 /// One durable archive identity. Session ids may repeat across project
 /// stores, so archive actions, notifications, and tombstones always retain
 /// the host-listed workspace beside the id.
+#derive(Eq)
 priv struct ArchiveRecordKey {
   session : String
   workspace : @common.Uri
-} derive(Eq)
+}
 
 ///|
 fn ArchiveRecordKey::matches(
@@ -1205,18 +1043,29 @@ fn ArchiveRecordKey::workspace_payload(
 /// Whole-list replies do not carry a revision and can predate a notification,
 /// so they are reconciled through this override until the next connection
 /// boundary starts a fresh authoritative list round.
+#derive(Eq)
 priv struct ArchiveOverride {
   key : ArchiveRecordKey
   disposition : ArchiveDisposition
-} derive(Eq)
+}
 
 ///|
+
+///|
+#derive(Eq)
+priv struct ApprovalMirror {
+  generation : Int32
+  approvals : Array[RecoveredApproval]
+}
 
 ///|
 /// Everything that exists once per connected device channel. The app holds
 /// one entry per channel in `Model::devices` — exactly one today (the page's
 /// own host); the multi-device console renders one sidebar group per entry.
+#derive(Eq)
 priv struct DeviceState {
+  questions : @user_questions.Model
+  approval_snapshot : ApprovalMirror?
   // The channel this state mirrors.
   channel : @interop.ChannelId
   // Whether the channel's host bridge is up; see `BridgeState`.
@@ -1225,26 +1074,29 @@ priv struct DeviceState {
   // removed device may later return with the same relay id; delayed socket
   // callbacks and reconnect timers carry the old value and are ignored.
   // The desktop's non-WebSocket Local channel always uses 0.
-  websocket_epoch : Int
+  websocket_epoch : Int32
   // Advances when reconnect backoff expires. The terminal component observes
   // this transport input and opens exactly one socket for each attempt.
-  reconnect_attempt : Int
+  reconnect_attempt : Int32
   // Consecutive WebSocket losses since the last successful connection.
   // Drives the reconnect backoff and the BridgeLost threshold; always 0 for
   // the proton channel, whose bridge never reconnects.
-  reconnect_failures : Int
+  reconnect_failures : Int32
+  // A reconnect attempt was deferred because the browser document was hidden.
+  // Cleared and retried immediately when the document returns to the foreground.
+  reconnect_paused : Bool
   // Incremented at every BridgeReady. Session-list replies carry the value
   // captured when their request was issued, so a reply from a dead connection
   // cannot overwrite the lists rebuilt after reconnect.
-  connection_generation : Int
+  connection_generation : Int32
   // Page-lifetime request tokens for the independently fetched sidebar
   // collections. Connection generation rejects dead sockets; these reject an
   // older reply from the same connection after a newer request was issued.
-  sessions_request_generation : Int
-  archived_request_generation : Int
-  projects_request_generation : Int
-  worktrees_request_generation : Int
-  workspace_settings_request_generation : Int
+  sessions_request_generation : Int32
+  archived_request_generation : Int32
+  projects_request_generation : Int32
+  worktrees_request_generation : Int32
+  workspace_settings_request_generation : Int32
   // Durable sessions known to the engine's store, newest first, refreshed
   // when the bridge connects and when a run reaches the store. A new
   // conversation appears here once its first turn has been persisted.
@@ -1258,9 +1110,15 @@ priv struct DeviceState {
   // Cleared only at BridgeReady, immediately before fresh live and archived
   // lists are requested for the new connection.
   archive_overrides : Array[ArchiveOverride]
+  // Per-session attached PR URLs synced via `session.artifacts_changed` or
+  // overview mutations newer than the last `session.list` reply. Cleared on
+  // BridgeReady before the fresh session list arrives.
+  session_pull_requests : Map[String, Array[String]]
   // Registered project directories: the host registry's absolute paths in
   // registration order. The sidebar shows one section per entry.
   projects : Array[@common.Uri]
+  project_catalog : Result[Unit, String]?
+  chat_root : Result[@common.Uri, String]?
   // Each project's worktree registry rows, refreshed with the project list
   // and replaced wholesale by `worktree.changed`. The sidebar's name
   // chips read them.
@@ -1271,12 +1129,16 @@ priv struct DeviceState {
   // conversations copy their launch mode from here; an absent row that has
   // not been fetched yet is the Local default.
   workspace_settings : Array[ProjectSettings]
+  // This host's engine endpoint settings (`settings.get`/`settings.set`,
+  // kept fresh by `settings.changed`), mirrored per device so one host's
+  // replies and broadcasts can only ever land on its own entry.
+  host_settings : HostSettingsMirror
   // The project the user last selected — where "New chat" lands. `None`
   // means nothing has been selected on this device yet, not that a chat has
   // nowhere to go: see `target_project`. A placement always retains its
   // validated absolute-path provenance.
   active_project : @common.Uri?
-} derive(Eq)
+}
 
 ///|
 fn empty_device_state(channel : @interop.ChannelId) -> DeviceState {
@@ -1286,7 +1148,10 @@ fn empty_device_state(channel : @interop.ChannelId) -> DeviceState {
     websocket_epoch: 0,
     reconnect_attempt: 0,
     reconnect_failures: 0,
+    reconnect_paused: false,
     connection_generation: 0,
+    approval_snapshot: None,
+    questions: @user_questions.Model(),
     sessions_request_generation: 0,
     archived_request_generation: 0,
     projects_request_generation: 0,
@@ -1295,9 +1160,13 @@ fn empty_device_state(channel : @interop.ChannelId) -> DeviceState {
     sessions: [],
     archived: [],
     archive_overrides: [],
+    session_pull_requests: {},
     projects: [],
+    project_catalog: None,
+    chat_root: None,
     worktrees: [],
     workspace_settings: [],
+    host_settings: HostSettingsMirror::loading(),
     active_project: None,
   }
 }
@@ -1312,30 +1181,36 @@ type ComposerActionIdentity = @composer.Identity
 /// The one custom select menu currently open in the desktop. Explicit
 /// variants keep mutually exclusive menus deterministic across composer,
 /// app-settings, and workspace-settings views.
+#derive(Eq)
 priv enum SelectMenu {
   OpenSeekModelMenu
   OpenSeekReasoningMenu
+  OpenSeekApprovalMenu
   CodexModelMenu
   CodexReasoningMenu
+  CodexPermissionMenu
   ApiProviderMenu
+  PromptMenu
   FollowupBehaviorMenu
   ThemeMenu
-  FontMenu
   FontSizeMenu
+  LanguageMenu
   NotificationCornerMenu
   TreeLayoutMenu
+  WorkSidebarLayoutMenu
   ProjectMenu
-} derive(Eq)
+}
 
 ///|
 /// The exact OpenSeek row the user selected. This is application navigation
 /// state, independent of the Sidebar's rendering identity.
+#derive(Eq)
 priv struct ConversationSelection {
   channel : @interop.ChannelId
   session : String
   workspace : @common.Uri
   record : ConversationRecord
-} derive(Eq)
+}
 
 ///|
 fn ConversationSelection::matches_id(
@@ -1350,7 +1225,8 @@ fn ConversationSelection::matches_id(
   record_matches &&
   self.channel.uri_authority() == id.channel() &&
   self.session == id.conversation() &&
-  id.root() == Some(self.workspace.path)
+  id.root() is Some(root_path) &&
+  root_path == self.workspace.path
 }
 
 ///|
@@ -1370,13 +1246,68 @@ fn ConversationSelection::matches_record(
 ///|
 /// A blocking first-load failure belongs to the row the user selected, not
 /// to the last conversation whose transcript happened to load successfully.
+#derive(Eq)
 priv struct ConversationLoadFailure {
   target : ConversationSelection
   message : String
-} derive(Eq)
+}
 
 ///|
+#derive(Eq)
+priv enum ChatSelection {
+  HostSelection(ConversationSelection)
+  CloudSelection(account~ : String, session~ : String)
+  CloudDraftSelection(account~ : String, id~ : String)
+}
+
+///|
+#derive(Eq)
+priv enum WorkSidebarLayout {
+  BrowseByProject
+  RecentConversations
+}
+
+///|
+fn WorkSidebarLayout::parse(value : String) -> WorkSidebarLayout? {
+  match value {
+    "projects" => Some(BrowseByProject)
+    "recent" => Some(RecentConversations)
+    _ => None
+  }
+}
+
+///|
+fn WorkSidebarLayout::wire(self : WorkSidebarLayout) -> String {
+  match self {
+    BrowseByProject => "projects"
+    RecentConversations => "recent"
+  }
+}
+
+///|
+#derive(Eq)
+priv struct DisplayPreferences {
+  theme : Theme
+  language : @i18n.Preference
+  app_font_size : AppFontSize?
+  minimal_transcript : Bool
+  notification_corner : NotificationCorner
+  tree_layout : @fileeditor.TreeLayout
+  work_sidebar_layout : WorkSidebarLayout
+}
+
+///|
+#derive(Eq)
 priv struct Model {
+  pending_previews : Map[
+    @interop.ConversationIdentity,
+    Array[@protocol.PreviewOpenRequest],
+  ]
+  browser_questions : BrowserCloudQuestions?
+  cloud_questions : @user_questions.Model
+  cloud : @cloud.State
+  chat_navigation_generation : Int32
+  ssh_ui : SshUi
   // Connected device channels in stable order: the desktop window's one
   // Local host, or a browser console's roster devices — empty there until
   // the roster loads (`apply_roster`).
@@ -1384,65 +1315,60 @@ priv struct Model {
   // Last WebSocket lifecycle identity issued by this page. It deliberately
   // survives sign-out, so re-adding the same relay device cannot collide with
   // a reconnect timer queued by its retired connection.
-  websocket_epoch : Int
+  websocket_epoch : Int32
   // The device channel selected by in-app navigation — this is not DOM or
-  // window focus. Settings/Skills, the composer, and the active conversation
+  // window focus. Settings, the composer, and the active conversation
   // all target it. The desktop window is born with `Local`; a browser console
   // stays on an inert `Local` default until the roster verifies and connects
   // the device required by its `?device=` query.
   focused : @interop.ChannelId
+  // The focused host's committed prompt default and its unsaved editor buffer.
+  default_prompt : @prompt.Model
   // The tier a new conversation is born with: whatever was last picked in
   // the composer, persisted page-locally. The model a turn actually runs
   // with is the conversation's own `engine_model`, never this.
-  default_model : EngineModel
+  default_model : @deepseek.Model
   // The agent a new conversation is born with: whichever provider group the
   // unified model chip was last picked from, persisted page-locally. An
   // existing conversation never reads this — its agent is fixed at creation.
   default_agent : AgentChoice
-  // Each conversation's pinned tier, newest first and capped at
-  // `ConversationModelsLimit`. A conversation is pinned when the chip gives
-  // it a tier and when a run makes it durable — an inherited tier that was
-  // actually used counts, or the conversation would come back on whatever
-  // default an unrelated chat has moved to since. Reopening recovers from
-  // here; `default_model` is only for conversations this list has never held.
-  conversation_models : Array[StoredConversationModel]
-  // The DeepSeek (and non-GLM custom-model) reasoning choice sent on the next
-  // OpenSeek operation. GLM keeps a separate preference below because its
-  // forced-thinking low mode is the useful default for ordinary tasks.
-  openseek_reasoning : OpenSeekReasoning
-  glm_reasoning : OpenSeekReasoning
+  // Absent conversations use auto-review.
+  conversation_approval_modes : Array[(String, @protocol.OpenSeekApproval)]
+  // The DeepSeek (and non-GLM custom-model) reasoning choice new chats start
+  // from, and the fallback for a stored session that recorded none. GLM
+  // keeps a separate preference below because its forced-thinking low mode
+  // is the useful default for ordinary tasks. A started conversation runs on
+  // its own `Conversation::reasoning` once it has one.
+  openseek_reasoning : @protocol.Thinking
+  glm_reasoning : @protocol.Thinking
   max_steps : String
-  // Whether the host has a key stored for each keyed provider. The key text
-  // itself never reaches a client — the Settings page only needs presence
-  // (placeholder wording, the ready gate); a new key is staged in
-  // `setup_api_key` until saved through `settings.set`.
-  deepseek_key_saved : Bool
-  glm_key_saved : Bool
-  custom_key_saved : Bool
+  // Device-less Cloud's follow-up behavior, kept in the browser (see
+  // `CloudFollowupBehaviorStorageKey`); a page with a host uses its settings.
+  cloud_followup_behavior : FollowupBehavior
+  // A new API key typed into the focused host's form, staged here until
+  // saved through `settings.set`. The host settings themselves live on each
+  // `DeviceState`.
   setup_api_key : String
-  // Which endpoint the engine talks to; `custom_api_url` only matters when
-  // the provider is `Custom`. Both mirror the host's settings store and are
-  // edited through `settings.set`.
-  api_provider : ApiProvider
-  custom_api_url : String
-  followup_behavior : FollowupBehavior
-  // Host-settings writes still in flight. While any are, incoming
-  // `settings.changed` broadcasts and `settings.get` replies may predate an
-  // optimistic edit, so the newest revision is deferred until the last write
-  // settles instead of clobbering the form mid-edit.
-  settings_saves : Int
-  // Host-local monotonic revision attached to every settings status. It
-  // orders concurrent clients' broadcasts and RPC replies; -1 means this
-  // bridge generation has not accepted an authoritative status yet.
-  host_settings_revision : Int
-  deferred_host_settings : HostSettings?
-  // A legacy localStorage migration's push is in flight; its success is
-  // what deletes the migrated secrets from localStorage.
-  legacy_cleanup_pending : Bool
+  api_connection_probe : ApiConnectionProbe?
+  // What the focused host's provider says the configured credential or
+  // MoonBit 365 account can still spend, read through `settings.balance`.
+  api_balance : ApiBalanceState
+  // The custom-model editor, open while `Some`. Its draft lives here rather
+  // than in the settings page so navigating cannot lose typed fields.
+  custom_model : CustomModelDraft?
   // Whether the API-setup modal is up. Every settled settings snapshot
   // decides it through `settle_api_setup` — the one place that opens it —
   // and it closes the moment a usable endpoint arrives.
   api_setup_open : Bool
+  session_search : @session_search.Model
+  session_search_hosts : HostSessionSearchState
+  session_import_dialog : @session_import.Model
+  cloud_subagents : CloudSubagents?
+  cloud_subagents_generation : Int32
+  export_dialog : @export_dialog.Model
+  file_share_dialog : @export_dialog.Model
+  downloads : @downloads.Model
+  workspace_settings_dialog : WorkspaceSettingsDialog?
   // The user answered "Not now" to the setup modal. Held until a usable
   // endpoint re-arms the announcement, and deliberately not part of the
   // host-settings mirror: a reconnect or focus switch clears the mirror but
@@ -1456,26 +1382,35 @@ priv struct Model {
   // close path — from a browser tab, `window.close()` exits nothing, and the
   // update would yank the app out from under whoever is at the machine.
   is_desktop : Bool
+  // The APK still uses the relay console, but already has the app installed.
+  // Read from the shell's User-Agent token once at startup.
+  is_android_app : Bool
+  // The iPhone shell builds Workspaces from the mounted project tree.
+  native_sidebar : Bool
   // Whether the native window is currently focused. Conversation navigation
   // has its own `focused` channel; both facts, together with `screen`, decide
   // whether a completed turn was actually visible to the reader.
   window_focused : Bool
+  // Whether the browser document is currently hidden (background tab, locked
+  // screen, or backgrounded mobile WebView). Gates background reconnect probes
+  // for offline remote devices until the page returns to the foreground.
+  page_hidden : Bool
   // Installed package version supplied by the native host's `app.info` op.
   app_version : String
-  // A browser page's account layer: the relay session and the device
-  // roster (see `ConsoleState`). None in the desktop window, whose one
-  // Local channel needs no account and no roster.
-  console : ConsoleState?
+  // From the same op: a development build's console entry URL, the loopback
+  // origin the host serves this frontend on for the system browser. None in
+  // a release build and in a browser page.
+  console_url : String?
+  // The page's account layer: the relay session and the device roster (see
+  // `ConsoleState`). The desktop window carries it too, settled from the
+  // start on its own host as the one device `local`, so both pages boot and
+  // gate alike.
+  console : ConsoleState
   // The latest host preference is retained even while a fixed theme is
   // selected, so switching Settings back to System applies the current value.
   system_dark : Bool
-  // The Settings selection. Its effective palette drives the app root,
-  // embedded viewer, and terminal together.
-  theme : Theme
-  // The Settings selection shared by code content, editor text, and terminals.
-  app_font : AppFont
-  // The Settings type scale shared by app chrome, editor text, and terminals.
-  app_font_size : AppFontSize
+  display : DisplayPreferences
+  locale : @i18n.Locale
   fps_overlay_enabled : Bool
   // Whether the viewport is phone-narrow (at most `NarrowBreakpoint` wide).
   // Seeded from the window at startup and kept fresh by the resize
@@ -1488,28 +1423,68 @@ priv struct Model {
   // On the narrow layout the sidebar is a full-screen drawer instead of a
   // column, and starts closed.
   sidebar_open : Bool
+  // Snapshot on entry to the narrow layout; drawer actions must not change it.
+  sidebar_open_before_drawer : Bool
+  // Which list the sidebar shows. The switch in its header sets this, and it
+  // follows the conversation on screen: `sidebar_revealed` is the activation
+  // the mode last followed, so only a different one moves it again and a
+  // manual pick holds while the same conversation stays up.
+  sidebar_mode : @sidebar.Mode
+  sidebar_revealed : (@sidebar.Mode, String)?
   // Right-panel visibility is shared by the shell grid, file-editor lifecycle,
   // and native Browser geometry, so the application root is its single owner.
   // The right-panel component receives these values as read-only input.
   right_panel_open : Bool
   right_panel_menu_open : Bool
+  // Reported by the tab-menu component so native views yield to its surface.
+  dock_tab_menu_open : Bool
   right_panel_expanded : Bool
   // Terminal tabs and their connection snapshots affect both the component
   // view and root layout. The root owns the opaque state once so neither side
   // reports a second visibility copy back to the other.
+  jobs : @jobs.State
+  // The overview's changes card data: the pull requests and branches the
+  // agent attached to a conversation.
+  changes : @session_changes.State
+  // Whether the conversation overview is on screen. A window preference, like
+  // the detailed transcript: it stays across conversation switches and
+  // launches. The stylesheet decides whether it is a rail or a panel.
+  overview_open : Bool
+  // Whether the one-time MoonBit 365 provider privacy notice above the Work
+  // composer is pending load, visible, or acknowledged.
+  moonbit365_privacy_notice : MoonBit365PrivacyNoticeState
+  // Which overview cards are folded.
+  overview : @conversation_overview.State
+  github : @github.State
   terminal : @terminal.State
   // The archive-discard confirmation, staged when the host refused an
   // archive because the conversation's worktree holds uncommitted changes;
   // confirming retries the archive with force.
   archive_confirm : ArchiveConfirm?
-  // Permanent archived-chat deletion has its own explicit confirmation. It
-  // never shares the worktree-discard dialog because the data at risk differs.
-  archived_delete_confirm : ArchivedDeleteConfirm?
+  // Permanent chat deletion has its own explicit confirmation. It never
+  // shares the worktree-discard dialog because the data at risk differs.
+  // Closed retains the displayed prompt for the native closing transition,
+  // without authorizing another deletion.
+  delete_confirm : DeleteDialogState
+  // The live chat whose delete question is out with the host. Only the
+  // answer about this chat may open the confirmation, and only once: an
+  // answer overtaken by a later click must not put another chat's dialog
+  // under the user's pointer.
+  delete_pending : (@interop.ChannelId, ArchiveRecordKey)?
+  // Confirmed live and archived deletes still out with the host, one entry
+  // per request, keyed by the conversation the user chose. They outlive later
+  // clicks, so a deletion the host announces for that conversation or one of
+  // its sub-run descendants is known to be this page's own. The host
+  // announces every deleted record, so the chosen one's announcement settles
+  // its entry; a refusal or a stop settles it otherwise.
+  deletes_in_flight : Array[ConfirmedDelete]
   // Controlled sidebar editor for one live conversation title.
   conversation_rename : ConversationRename?
+  conversation_fork : ConversationFork?
+  fork_focus : ConversationSelection?
   // Immediate sidebar intent. The loaded `active_session` remains separate so
   // an older async snapshot cannot steal highlight or expose stale content.
-  selected_conversation : ConversationSelection?
+  selected_conversation : ChatSelection?
   conversation_load_failure : ConversationLoadFailure?
   // The conversation on screen; always present in `conversations` once the
   // startup session rotation lands.
@@ -1521,13 +1496,13 @@ priv struct Model {
   // Last token allocated to a transcript snapshot request in this app run.
   // This lives above individual conversations so pruning, archive removal,
   // and reopening cannot reuse a token that an older host reply still carries.
-  transcript_request_generation : Int
+  transcript_request_generation : Int32
   // A page-lifetime namespace lets independent monotonic counters become
   // globally unique identities without making `update` read randomness.
   // Different windows get independent timestamp/random namespaces; replaying
   // the same model remains deterministic.
   page_namespace : String
-  submission_sequence : Int
+  submission_sequence : Int32
   // Where the reader left each transcript that has been on screen, keyed by
   // its `TranscriptSlot` key. The transcript component reports it when its
   // conversation leaves the screen and reads it back on return.
@@ -1544,22 +1519,33 @@ priv struct Model {
   // A confirmed add waiting for its registry snapshot; None otherwise.
   pending_project_adoption : ProjectAdoption?
   screen : Screen
+  management_dialog : ManagementDialog?
+  artifact_followup : ArtifactFollowup?
+  // Destination identities and history; page data stays in its owning state.
+  navigation : AppNavigation
+  navigation_initial : String?
   // Codex app-server has an independent durable thread/turn/item model. Keep
   // its page state beside the screen selector instead of folding it into an
   // OpenSeek Conversation, whose persistence and event protocol are different.
   codex : @codex.State
   // The Skills page's own state — the registry catalog, the search filter,
   // in-flight actions, the last failure — which only that page can see.
+  schedules : SchedulePage
+  connectors : @connectors.State
+  cloud_connectors : @connectors.State
   skills : @skills.State
   // The focused host's skills library. Root-owned rather than page-owned
   // because the composer's `$` completion reads the same list, which is why
   // it refreshes on connect instead of when the Skills page opens.
   installed_skills : Array[@skills.InstalledItem]
+  // The signed-in account's Cloud skills library, mirrored for the same two
+  // readers: the Skills page and the Cloud composer's `$` completion.
+  cloud_skills : Array[@skills.InstalledItem]
   // Advances only when navigation changes which composer is visible. Local
   // component entries use it to dismiss an old completion menu while keeping
   // each conversation's unsent draft; textarea edits never touch this field or
   // any other part of the root Model.
-  composer_context_generation : Int
+  composer_context_generation : Int32
   // Transient presentation for the visible select or project menu. It closes
   // on context changes, selection, and click-away dismissal.
   select_menu : SelectMenu?
@@ -1567,10 +1553,10 @@ priv struct Model {
   // beside `select_menu` so the shell can hide native Browser views beneath
   // the complete top-layer surface.
   project_menu_query : String
-  // Every newly observed archive appends its exact owner. The composer consumes
-  // this page-lifetime log in order, so a background session cannot regain an
-  // old component-local draft when the same session id is later unarchived.
-  composer_entry_retirements : Array[@interop.ConversationKey]
+  // The composer consumes ownership moves and retirements in order, including
+  // for hidden entries. Archived sessions cannot regain an old local draft
+  // when later unarchived.
+  composer_entry_changes : Array[@composer.EntryChange]
   // Cmd/Ctrl+P/T unified Quick Open in the native window and browser console.
   // It is global UI for the focused conversation, not durable conversation
   // state. Owned by the `quick_open` package: this shell only opens it, fences
@@ -1581,18 +1567,18 @@ priv struct Model {
   // counter living on it restarts at zero and hands the old checkout's
   // outstanding replies a number the new one accepts. Kept whole while the
   // frontend runs, it can only ever be spent.
-  git_request_generation : Int
+  cloud_git : @composer.GitPresentation?
+  cloud_git_generation : Int32
+  git_request_generation : Int32
   // Whether the composer's git chip has its details popover open. Global UI
   // for the focused conversation like `quick_open`, not conversation state:
   // only one composer is on screen, and a popover left open across a switch
   // would describe the wrong checkout — which `update` fences, since a
   // keyboard switch produces no click for the dismissal listener to see.
   git_details_open : Bool
-  // The right panel's dock: the mixed tab strip's membership, order, active
-  // tab, and per-conversation parked strips. Owned by the `dock` package;
-  // the projection (open files, active file, panel visibility) feeds
-  // `file_ctx` every dispatch.
-  dock : @dock.State
+  // Every conversation's dock has one state. Selecting a conversation reads
+  // its entry without parking or restoring a separate live copy.
+  docks : Map[@interop.ConversationIdentity, @dock.DockState]
   // The file subsystem behind the dock's file tabs: the active
   // conversation's file tree and the document table the embedded viewer
   // shows from. Rooted at `conversation_root`; rebuilt when the active
@@ -1600,6 +1586,8 @@ priv struct Model {
   // `fileeditor` package; this model only carries its state and routes
   // `FileEditor` messages to it.
   file_panel : @fileeditor.State
+  // A saved Changes jump can precede the first Review inventory load.
+  pending_review_context : PendingReviewContext?
   // The browser subsystem behind the dock's Browser tabs: per-page address
   // state, keyed by page-global ids that only grow. The pages themselves
   // are native web contents views the desktop host owns.
@@ -1608,15 +1596,13 @@ priv struct Model {
   // view is visible, at which bounds, and the geometry signature the last
   // measurement was requested for (see `sync_browser_view`).
   browser_pane : BrowserPane
+  browser_annotation : BrowserAnnotationSession?
+  browser_annotation_generation : Int32
   // Transient error toasts, oldest first, and the id the next toast will
   // take. Ids only ever grow, so a toast's auto-dismiss timer can never
   // collide with a later toast.
   notifications : Array[Notification]
-  notification_seq : Int
-  // Which window corner toasts pop up in; a Settings choice, persisted.
-  notification_corner : NotificationCorner
-  // Where the editor panel's file tree docks; a Settings choice, persisted.
-  tree_layout : @fileeditor.TreeLayout
+  notification_seq : Int32
   // Where the self-update flow stands, from "never checked" through the
   // download to the restart. One enum, so "checking", "downloading" and
   // "confirming" cannot overlap. The channel is always production: the
@@ -1625,26 +1611,54 @@ priv struct Model {
   update_ux : UpdateUx
   // The host's relay sign-in mirror (`auth.status` reply / `auth.changed`
   // broadcast), None until the first reply. Desktop-window-only UI.
+  account : @protocol.AccountSession?
+  account_epoch : Int32
+  account_controls : AccountControls
   remote_access : RemoteAccess?
-  // An `auth.connect` waiting on the user's browser round-trip.
-  remote_connecting : Bool
-  // The last connect/disconnect failure, shown inside the section.
-  remote_error : String?
-} derive(Eq)
+  // Whether an account read has settled since the page started, so the Cloud
+  // home can tell an account it has not heard about from a signed-out one.
+  account_checked : Bool
+  // The last failure of the Remote access switch, shown in Connections.
+  remote_access_error : String?
+}
 
 ///|
-/// One `auth.status`/`auth.changed` payload, decoded: who this host is
-/// signed in as and whether its relay registration is live. A mirror of
-/// the wire shape (docs/remote-protocol.md `auth.*`) — signed out is
-/// `user_login: None`.
+#derive(Eq)
+priv struct AccountControls {
+  connecting : Bool
+  login : AccountLogin?
+  error : @account_failure.Failure?
+  preferences : AccountPreferences
+  web_push : @web_push.State
+}
+
+///|
+fn AccountControls::initial() -> AccountControls {
+  {
+    connecting: false,
+    login: None,
+    error: None,
+    preferences: AccountPreferences::empty(),
+    web_push: @web_push.State(),
+  }
+}
+
+///|
+/// Presentation of this host's independent remote registration.
+/// The current client account is held separately in `Model.account`.
+#derive(Eq)
 priv struct RemoteAccess {
-  server_url : String?
   connected : Bool
   managed_by_env : Bool
-  user_login : String?
-  device_name : String?
   device_url : String?
-} derive(Eq)
+}
+
+///|
+#derive(Eq)
+priv enum AccountLogin {
+  Waiting
+  Cancelling(connect_pending~ : Bool, cancel_pending~ : Bool)
+}
 
 ///|
 /// The host-side presentation of the active Browser tab's native view, as
@@ -1652,35 +1666,28 @@ priv struct RemoteAccess {
 /// `browser.set_bounds` already sent, and `geo` is the model-geometry
 /// signature the last pane measurement was requested under — the damping
 /// that keeps the per-dispatch sync pass from measuring forever.
+#derive(Eq)
 priv struct BrowserPane {
-  shown : Int?
+  shown : Int32?
   rect : @preview.Rect?
   geo : BrowserGeometry?
-} derive(Eq)
+}
 
 ///|
 /// Every model-driven input of the browser pane's placement. When any of
 /// these change while a view should be on screen, the pane is re-measured;
 /// sizes that change without the model (window resize, the width drag) are
 /// caught by the pane element's ResizeObserver instead.
+#derive(Eq)
 priv struct BrowserGeometry {
   // Which view should be visible (`desired_browser_view`), or none.
-  desired : Int?
+  desired : Int32?
   sidebar_open : Bool
   narrow : Bool
   terminal_open : Bool
   right_panel_expanded : Bool
   tree_layout : @fileeditor.TreeLayout
-} derive(Eq)
-
-///|
-/// A conversation's open goal edit. It carries no identity of its own: the
-/// conversation holding it is the conversation being edited, which is what
-/// keeps two open edits from overwriting each other. The draft starts as the
-/// mirrored standing goal (editing in place) or empty.
-priv struct GoalEdit {
-  draft : String
-} derive(Eq)
+}
 
 ///|
 /// Set when the picker's confirm sends `workspace.add`, then settled in two
@@ -1690,6 +1697,7 @@ priv struct GoalEdit {
 /// fills `resolved`. The fenced registry snapshots own the sidebar list, so
 /// the focus itself — activate, fresh chat, scroll into view — waits until
 /// a snapshot actually contains the resolved row.
+#derive(Eq)
 priv struct ProjectAdoption {
   channel : @interop.ChannelId
   // The exact host path sent to `workspace.add`, used to pair its causal
@@ -1699,21 +1707,63 @@ priv struct ProjectAdoption {
   picked : @common.Uri
   known : Array[@common.Uri]
   resolved : @common.Uri?
-} derive(Eq)
+  // Retarget only the unsent Codex draft that initiated this add.
+  codex_draft : String?
+}
+
+///|
+/// Frontend-owned configuration for one provider, without credential material.
+#derive(Eq)
+priv struct ProviderConfig {
+  api_url : String?
+  has_api_key : Bool
+}
+
+///|
+/// A host's engine endpoint settings, with key material reduced to presence:
+/// the key text never reaches a client — the Settings page only needs
+/// presence (placeholder wording, the ready gate).
+#derive(Eq)
+priv struct HostEndpoint {
+  provider : ApiProvider
+  providers : @sorted_map.SortedMap[ApiProvider, ProviderConfig]
+  followup_behavior : FollowupBehavior
+}
 
 ///|
 /// One `settings.get`/`settings.set` reply (or `settings.changed`
-/// broadcast), decoded: the host's engine endpoint settings, with key
-/// material reduced to presence.
+/// broadcast), decoded. The host-local monotonic revision orders concurrent
+/// clients' broadcasts and RPC replies.
+#derive(Eq)
 priv struct HostSettings {
-  revision : Int
-  provider : String
-  custom_api_url : String
-  has_deepseek_key : Bool
-  has_glm_key : Bool
-  has_custom_key : Bool
-  followup_behavior : String
-} derive(Eq)
+  revision : Int32
+  endpoint : HostEndpoint
+  // The models the user saved, in the order the host stores them.
+  models : Array[@protocol.CustomModel]
+  // The default prompt for new chats: `builtin_moonbit_guide` or `custom`,
+  // with the host's saved custom text either way.
+  prompt_source : String
+  custom_prompt : String
+}
+
+///|
+/// One device's host-settings mirror for its current bridge connection.
+#derive(Eq)
+priv struct HostSettingsMirror {
+  // The newest authoritative status, its endpoint carrying any optimistic
+  // edits made since. `None` until this connection accepts one; every
+  // control that edits the settings stays disabled until then.
+  current : HostSettings?
+  // Writes still in flight. While any are, incoming broadcasts and `get`
+  // replies may predate an optimistic edit, so the newest status waits in
+  // `deferred` until the last write settles instead of clobbering the form
+  // mid-edit.
+  saves : Int32
+  deferred : HostSettings?
+  // Why the last `settings.get` failed, shown with a retry until a status
+  // lands.
+  error : String?
+}
 
 ///|
 priv enum Msg {
@@ -1725,33 +1775,41 @@ priv enum Msg {
   // settings are the host's (`HostSettingsLoaded`); only page-local looks
   // live here.
   SettingsLoaded(
-    notification_corner~ : String,
-    tree_layout~ : String,
-    theme~ : String,
-    font~ : String,
-    font_size~ : String,
+    notification_corner~ : String?,
+    tree_layout~ : String?,
+    theme~ : String?,
+    font_size~ : String?,
     fps_overlay_enabled~ : Bool,
-    model~ : String,
-    conversation_models~ : String,
-    agent~ : String,
-    codex_model~ : String,
-    codex_effort~ : String,
-    openseek_effort~ : String,
-    glm_effort~ : String
+    minimal_transcript~ : Bool,
+    model~ : String?,
+    conversation_approvals~ : String?,
+    agent~ : String?,
+    codex_model~ : String?,
+    codex_effort~ : String?,
+    openseek_effort~ : String?,
+    glm_effort~ : String?,
   )
-  // The legacy localStorage engine settings, read at bridge time. The
-  // desktop window migrates them up to the host once; a browser page only
-  // purges them (a stale secret in shared storage is the leak this design
-  // removes).
-  LegacySettingsRead(
-    provider~ : String,
-    custom_url~ : String,
-    api_key~ : String,
-    custom_api_key~ : String
-  )
+  WorkSidebarLayoutLoaded(WorkSidebarLayout)
+  CloudFollowupLoaded(String?)
   // Deliberate actions emitted by the component-local input composer. Raw
   // keystrokes never enter this root message loop.
+  CloudAction(@cloud.Msg)
+  OpenCloudConversation(account~ : String, session~ : String)
   ComposerAction(@composer.Action)
+  ComposerReply(@composer.QuoteReply)
+  ComposerCommandResult(@composer.CommandResult)
+  TranscriptArtifactContextRequested(
+    slot~ : String,
+    @mention_context.ArtifactSnapshot,
+  )
+  ArtifactFollowupRequested(
+    slot~ : String,
+    prompt~ : String,
+    title~ : String,
+    snapshot~ : @mention_context.ArtifactSnapshot?,
+  )
+  ArtifactFollowupConfirmed
+  ArtifactFollowupDismissed
   // Codex renders a second instance of the same composer component. Keep its
   // action route distinct so an identical thread/session-shaped id can never
   // be mistaken for an OpenSeek conversation owned by the root store.
@@ -1759,13 +1817,13 @@ priv enum Msg {
   // Jump the editor side-panel to a mention chip's resolved location, by
   // index. A no-op for a chip with no `path` (a skill, or an unresolved
   // symbol).
-  JumpToMention(Int)
+  JumpToMention(Int32)
   // Jump the editor side-panel to a transcript chip's resolved location — a
   // sent message's mention, parsed back out of its `<user_mentions>` envelope,
   // so it carries the location itself rather than a draft index. The path is
   // the envelope's raw text: workspace-relative for chips minted since the
   // panel started recording relative names, possibly absolute in a legacy
-  // envelope — `open_editor_at` classifies and relativizes. `range` is the
+  // envelope — the host classifies and resolves it. `range` is the
   // chip's line span (the envelope stores no columns); an annotation chip
   // also carries its comment text, re-shown as an editor bubble over that
   // range.
@@ -1789,7 +1847,7 @@ priv enum Msg {
   // model; on a composing conversation a cross-agent pick hands the fresh
   // chat to the other agent instead. Either way the pick becomes the default
   // agent and model for new conversations.
-  ModelPicked(String)
+  ModelPicked(String, draft~ : @composer.Draft)
   // The Codex-only reasoning chip applies to the next ordinary turn. It is a
   // separate setting because the catalog exposes model and effort as two
   // independent fields.
@@ -1797,6 +1855,10 @@ priv enum Msg {
   // OpenSeek's fixed `no`/`high`/`max` choice. It shares the composer control
   // with Codex but remains a separate typed value at the request boundary.
   OpenSeekEffortPicked(String)
+  Prompt(@prompt.Msg)
+  RetryHostSettings
+  // Re-read the focused host's provider balance or MoonBit 365 quota.
+  RefreshApiBalance
   MaxStepsChanged(String)
   SetupApiKeyChanged(String)
   ProviderChanged(String)
@@ -1806,50 +1868,79 @@ priv enum Msg {
   NotificationCornerChanged(String)
   // The Settings choice of where the editor's file tree docks.
   TreeLayoutChanged(String)
+  WorkSidebarLayoutChanged(String)
   // A toast's lifetime elapsed; drops it unless a click already did.
-  NotificationExpired(Int)
+  NotificationExpired(Int32)
   // A toast was clicked: dismiss it now.
-  DismissNotification(Int)
+  DismissNotification(Int32)
   // The Settings "Check for updates" button.
   CheckForUpdates
   // An `auth.status` reply or `auth.changed` broadcast: the host's relay
   // sign-in state moved.
+  AccountLoaded(
+    Int32,
+    Result[@protocol.AccountSession?, @account_failure.Failure],
+  )
+  AccountPreferencesChanged(Bool)
+  AccountPreferencesLoaded(Int32, Result[Bool, @cloud_client.Failure])
+  // A Cloud skills library read, fenced by the access it was issued with.
+  CloudSkillsLoaded(
+    @cloud_client.Access,
+    Result[Array[@skills.InstalledItem], String],
+  )
+  CloudSkillsExpired(@cloud_client.Access)
+  WebPush(@web_push.Msg)
+  DeviceAccountExpired(@interop.ChannelId, Int32, String)
+  RemoteAccessSet(Bool)
   RemoteStatusLoaded(RemoteAccess)
   // The Remote access Connect button; the flow blocks on a browser
   // round-trip, so the section shows an in-progress state until a
   // finished/failed message settles it.
   RemoteConnectClicked
-  RemoteConnectFinished(RemoteAccess)
-  RemoteConnectFailed(String)
-  // The Cancel beside a waiting Connect: fires `auth.cancel`; the pending
-  // connect settles the section through its own failure reply.
+  // The Cloud home's retry after a failed account read: reads the account
+  // again from wherever this page keeps it.
+  AccountRetryClicked
+  // Cancel browser sign-in and wait for both host operations to settle.
   RemoteCancelClicked
-  // The Remote access Disconnect button and its failure (success arrives
-  // as `RemoteStatusLoaded` via the op's reply).
+  AccountLoginCancelled(Int32)
+  AccountLoginTimedOut(Int32)
+  AccountCancelFailed(Int32, @account_failure.Failure)
+  AccountCancelFinished(Int32)
+  // The account's Sign out button.
   RemoteDisconnectClicked
-  RemoteDisconnectFailed(String)
+  // A failed Remote access switch (success arrives as `RemoteStatusLoaded`
+  // via the op's reply).
+  RemoteAccessSetFailed(String)
   // Proton package metadata returned by the native host.
-  AppInfoLoaded(String)
+  AppInfoLoaded(version~ : String, console_url~ : String?)
   // A `check_update` reply (or its failure, folded into `Unreachable`).
   // `explicit` says a user asked, which is what decides how loudly each
-  // outcome shows.
+  // outcome shows; an installable release starts downloading from here.
   UpdateCheckFinished(result~ : UpdateCheck, explicit~ : Bool)
-  // The accent Update button (sidebar or Settings row): confirm first when
-  // a conversation is running, otherwise start the download.
+  // The accent update button (sidebar or Settings row): from a restored
+  // offer it retries the download; from a staged release it restarts,
+  // confirming first while a conversation runs.
   UpdateClicked
   // The interrupt-confirmation modal's two exits.
   ConfirmUpdateRestart
   CancelUpdateRestart
   // The actor-owned download reports throttled byte progress independently
   // of the short request that accepted it.
-  UpdateDownloadProgress(downloaded_bytes~ : Int, total_bytes~ : Int?)
-  // The host's `update.downloaded` event says the bundle is staged and verified.
-  UpdateDownloaded
+  UpdateDownloadProgress(downloaded_bytes~ : Int32, total_bytes~ : Int32?)
+  // The host's `update.downloaded` event says the bundle is staged and
+  // verified. It names the version actually staged — the host re-checks
+  // the manifest before downloading, so this can be newer than the one the
+  // frontend's check announced.
+  UpdateDownloaded(version~ : String)
   // The download or the swap failed; back to Available with a toast.
   UpdateFailed(message~ : String)
   // The host swapped the bundle; close the window so `main` can relaunch.
   UpdateApplied
   OpenSetup
+  OpenSettingsAt(SettingsSection)
+  CloseManagementDialog
+  OpenLocalApiSettings
+  Navigation(NavigationMsg)
   // The API-setup modal's "Not now" button and its backdrop click.
   DismissApiSetup
   // The composer's BYOK notice reopens the modal a dismissal closed.
@@ -1874,25 +1965,53 @@ priv enum Msg {
   // root rejects it after focus moves instead of applying it to another host.
   Codex(channel~ : @interop.ChannelId, @codex.Msg)
   ToggleSidebar
+  // The sidebar header's Chat/Work switch, and the stored pick read back at
+  // startup.
+  SidebarModeSelected(@sidebar.Mode)
+  SidebarModeLoaded(@sidebar.Mode)
   // A Settings selection fixes the page to Light or Dark and persists it.
   ThemeChanged(String)
+  LanguageLoaded(@i18n.Preference?, Array[String])
+  LanguageChanged(String, Array[String])
+  SystemLanguagesChanged(Array[String])
+  LanguageStorageFailed(String)
   FpsOverlayChanged(Bool)
-  // A Settings selection changes code/editor/terminal monospace text and persists it.
-  FontChanged(String)
+  MinimalTranscriptChanged(Bool)
   // A Settings selection changes the shared app/editor/terminal type scale.
   FontSizeChanged(String)
+  FontSizeAdjusted(Int32)
   // The window was resized; `width` decides the narrow (phone) layout.
-  ViewportResized(width~ : Int)
+  ViewportResized(width~ : Int32)
   // The native window gained or lost OS focus. This is deliberately distinct
   // from the selected device channel stored in `Model.focused`.
   WindowFocusChanged(Bool)
+  // The browser document moved between foreground and background visibility.
+  PageVisibilityChanged(hidden~ : Bool)
+  TestApiConnection(String?)
+  ApiConnectionProbed(Int32, @protocol.ApiConnectionProbeReply)
   SaveApiKey
+  CustomModel(CustomModelMsg)
+  OpenSchedules
+  SchedulePage(SchedulePageMsg)
   OpenSkills
   // Everything the Skills page does with itself once it is open.
+  Connectors(@connectors.Msg)
+  RefreshConnectors
+  CloudConnectors(Int32, @connectors.Msg)
   Skills(@skills.Msg)
   Send
   SendFollowup(@composer.FollowupChoice)
+  SendArtifactFollowup
+  // `Send` for a conversation that is not the one on screen (a `!` command
+  // finishing in the background): the same submission, without scrolling the
+  // transcript the user is reading.
+  SendInBackground
   Stop
+  UserQuestions(
+    channel~ : @interop.ChannelId,
+    connection_generation~ : Int32,
+    @user_questions.Msg,
+  )
   // The user answered the active conversation's permission question. `allow`
   // grants the one action it asked about; the card stays until the engine's
   // settlement retires it.
@@ -1905,9 +2024,12 @@ priv enum Msg {
   ApprovalAnswerFailed(
     channel~ : @interop.ChannelId,
     session~ : String,
-    id~ : String
+    id~ : String,
   )
   NewChat
+  NewChatRequested
+  TranscriptLinkOpened(slot~ : String, path~ : String)
+  TranscriptLocationOpened(slot~ : String, @mention_context.Target)
   // The channel is captured when rotation is requested, so a focus move can
   // fence the delayed id instead of activating it on the newly focused host.
   SessionRotated(@interop.ConversationKey)
@@ -1920,38 +2042,78 @@ priv enum Msg {
   // belongs to the same device as the transcript that names it — and the
   // component is built once, before any model exists to read a channel from.
   OpenSessionHere(String)
+  UserMessageEditRequested(
+    slot~ : String,
+    sequence~ : Int32,
+    draft~ : @composer.Draft,
+  )
+  ForkRequested(slot~ : String, through~ : Int32)
+  ForkCompleted(
+    ConversationFork,
+    Result[@protocol.SessionForkReply, String],
+    fresh_session~ : String,
+  )
   // Open a row from the archived index. Its workspace is part of the row's
   // durable placement and selects the archived twin without restoring it.
   OpenArchivedSession(
     @interop.ChannelId,
     session~ : String,
-    workspace~ : @common.Uri
+    workspace~ : @common.Uri,
   )
   // The user clicked the system notification posted through Proton's
-  // notification extension: jump to the conversation that owned that run.
+  // notification extension: open the owning local run or Cloud conversation.
   // The native extension brings the window forward before emitting the click.
   NotificationClicked(run_id~ : String)
+  // A clicked push notification's path, on this page; it opens like a link
+  // and closes any dialog covering the conversation.
+  NotificationLinkOpened(String)
   // A host-side action with no conversation of its own (opening a non-text
   // path in the system app, opening an external URL, launching an app) failed:
   // pops an error toast.
   HostActionFailed(String)
   // The export is already durable, but its default system application could
   // not be opened. The saved path remains useful in the transient toast.
-  SessionExportOpenFailed(path~ : String)
-  // A transcript file link's host lookup failed. Unlike other host actions,
-  // this carries the click identity so a slower older failure cannot surface
-  // after a newer editor navigation has already taken precedence.
-  OpenFileFailed(
-    owner~ : @interop.ConversationKey,
-    generation~ : Int,
-    message~ : String
+  SessionSearch(@session_search.Msg)
+  SessionSearchBodyLoaded(
+    channel~ : @interop.ChannelId,
+    generation~ : Int32,
+    result~ : Result[@protocol.SessionSearchReply, @interop.BridgeProblem],
   )
+  ShareFile(String)
+  PreviewOpenRequested(@protocol.PreviewOpenRequest)
+  OpenNextPreview
+  PreviewFile(String)
+  CloudFilePreviewCreated(
+    owner~ : @interop.ConversationIdentity,
+    auth_epoch~ : Int32,
+    result~ : Result[String, @fileeditor.Failure],
+  )
+  DownloadFile(String)
+  OpenExport(@interop.ChannelId, @protocol.SessionExportPayload)
+  OpenCloudTranscriptChild(@interop.ConversationIdentity, String)
+  CloudSubagentsLoaded(
+    Int32,
+    Result[Array[@transcript.TranscriptItem], @cloud_client.Failure],
+  )
+  CloudSubagentMarkdown(Int32)
+  CloudSubagentLink(String)
+  CloseCloudSubagents
+  OpenCloudExport
+  OpenSessionImport(@interop.ChannelId, @common.Uri)
+  OpenCloudImport
+  SessionImport(@session_import.Msg)
+  ExportDialog(@export_dialog.Msg)
+  FileShareDialog(@export_dialog.Msg)
+  OpenDownloads
+  OpenAddDevice
+  Downloads(@downloads.Msg)
   // A safe external anchor was clicked in the Proton page. The document-level
   // capture listener emits this for both Rabbita transcript links and the
   // editor hover's foreign DOM; browser pages keep native new-tab behavior.
   ExternalLinkClicked(String)
   // Open the in-app folder picker against one device's host (browsing starts
   // at that host's home directory), selecting its channel first if needed.
+  Ssh(SshMsg)
   PickProject(@interop.ChannelId)
   // The Cmd/Ctrl+O chord: open the folder picker for the focused device. A
   // no-op while the picker is already open, so a repeat chord cannot yank
@@ -1964,9 +2126,10 @@ priv enum Msg {
   // away — the directory and the sessions inside it stay, so re-adding
   // restores them.
   RemoveProject(@interop.ChannelId, @common.Uri)
-  // Show the per-workspace settings page for one device's project.
+  // Open settings without replacing the current conversation or page.
   OpenWorkspaceSettings(@interop.ChannelId, @common.Uri)
-  // The workspace settings page's launch-mode select. Carries the raw
+  CloseWorkspaceSettings
+  // The workspace settings dialog's launch-mode select. Carries the raw
   // select value ("local" | "worktree"); update decides what it means.
   WorkspaceDefaultModeChosen(@interop.ChannelId, @common.Uri, String)
   // Whether new or repaired worktrees for this workspace populate the
@@ -1987,7 +2150,7 @@ priv enum Msg {
   // real list reply or worktree commit broadcast identifies its placement.
   RetryWorktreePlacement
   // Rebuild the active conversation's missing worktree checkout on its
-  // surviving branch. The other safe exit is the ordinary ArchiveSession:
+  // saved commits. The other safe exit is the ordinary ArchiveSession:
   // a bound conversation never migrates into the workspace root.
   RepairWorktree
   // The archive-discard dialog's two exits: retry the archive with force
@@ -2000,17 +2163,28 @@ priv enum Msg {
   ArchiveSession(@interop.ChannelId, String)
   // Restore an archived conversation into its device's live list.
   UnarchiveSession(@interop.ChannelId, String)
-  // Stage, confirm, or cancel permanent deletion of an archived conversation.
-  // The confirmation's display title comes from the archived record itself.
-  DeleteArchivedSession(@interop.ChannelId, ArchiveRecordKey)
-  ConfirmDeleteArchivedSession
-  CancelDeleteArchivedSession
-  ConversationRenameRequested(id~ : @conversation.Id, label~ : String)
-  ConversationRenameChanged(id~ : @conversation.Id, value~ : String)
-  ConversationRenameSubmitted(@conversation.Id)
-  ConversationRenameCancelled(@conversation.Id)
+  // Ask for, confirm, or cancel permanent deletion of a live or an archived
+  // conversation. An archived row stages its confirmation at once; a live
+  // row first asks the host what goes with it (`DeleteChecked`). The
+  // confirmation's display title comes from the listed record itself.
+  DeleteSession(@interop.ChannelId, ArchiveRecordKey, ConversationRecord)
+  ConfirmDeleteSession
+  DeleteCloudSession(account~ : String, session~ : String)
+  CancelDeleteSession
+  ConversationRenameRequested(
+    id~ : @conversation.Id,
+    label~ : String,
+    scope~ : String?,
+  )
+  ConversationRenameEdited(
+    id~ : @conversation.Id,
+    edit~ : @conversation.RenameEdit,
+  )
   ConversationRenameSucceeded(@conversation.Id)
-  ConversationRenameFailed(id~ : @conversation.Id, message~ : String)
+  ConversationRenameFailed(
+    id~ : @conversation.Id,
+    message~ : ConversationRenameFailure,
+  )
   // The host's dark-mode preference changed. It updates the palette only while
   // no explicit Light/Dark choice has been saved.
   ColorSchemeChanged(Bool)
@@ -2023,32 +2197,32 @@ priv enum Msg {
   // exposes this only for a local checkout; resolution still stays host-side
   // so relative paths and editor-position suffixes match `OpenFile` exactly.
   RevealFile(String)
-  // The host resolved this text file and optional position inside the
-  // checkout. Owner and generation fence replies that arrive after a
-  // conversation change or a newer transcript file-link click.
-  OpenFileAt(
-    owner~ : @interop.ConversationKey,
-    generation~ : Int,
-    path~ : String,
-    line~ : Int?,
-    column~ : Int?
-  )
-  // The host proved that this literal checkout-relative path is a directory.
-  // Reveal and expand it in the Files tree. The same owner/generation fence as
-  // file links applies.
-  OpenDirectoryAt(
-    owner~ : @interop.ConversationKey,
-    generation~ : Int,
-    path~ : String
-  )
+  // The host chooses the viewer; the frontend retains the navigation context.
+  OpenPathResolved(FileOpenContext, @protocol.OpenPathReply)
   // Open or close the composer git chip's details popover.
+  CloudGitLoaded(Int32, @composer.GitPresentation?)
   ToggleGitDetails
-  // Clicks away from a transient menu, one per menu. Each is separate from
-  // its toggle on purpose: a dismissal must never reopen what it closed.
+  // Show or hide the conversation overview, and the stored choice read back
+  // at startup.
+  ToggleOverview
+  OverviewLoaded(Bool)
+  MoonBit365PrivacyNoticeLoaded(Bool)
+  Overview(@conversation_overview.Msg)
+  // Clicks away from a transient menu, one per menu, and Back on a narrow
+  // layout's overlays. Each is separate from its toggle on purpose: a
+  // dismissal must never reopen what it closed.
   CloseGitDetails
+  CloseSidebar
+  CloseOverview
+  CloseRightPanel
   // The transcript component reports where its reader was as it leaves the
   // screen; the root remembers it for the conversation's next visit.
   TranscriptLeft(slot~ : String, scroll~ : @transcript_component.ScrollPosition)
+  TranscriptLoadOlder(String)
+  TranscriptReviewChangesOpened(
+    slot~ : String,
+    selection~ : @mention_context.ReviewChanges,
+  )
   // The right panel renders these root-owned values and reports only user
   // actions. Keeping the transitions here avoids a component mirror and a
   // second message that writes the same visibility back into the root.
@@ -2056,9 +2230,9 @@ priv enum Msg {
   ToggleRightPanelMenu
   ToggleRightPanelExpanded
   CloseRightPanelMenu
-  // Close every dock tab through its ordinary teardown path, then keep the
-  // empty panel open on the New Tab launcher.
-  CloseAllTabs
+  DockTabMenuChanged(Bool)
+  // Close a selection through ordinary teardown; All keeps the launcher open.
+  CloseDockTabs(@dock.CloseSelection)
   // The composer's goal-editing mode over the active conversation: open
   // (prefilled with the mirrored standing goal), edit its draft, send a
   // set/clear to the engine, or dismiss. Each acts on the conversation on
@@ -2080,10 +2254,29 @@ priv enum Msg {
   // The dock launcher's rows: open a blank Browser tab, or open the shared
   // Explorer picker on Files, Changes, or Search. Every row closes the `+`
   // menu; all inventories share this one shell transition.
+  BrowserAnnotation(@preview.AnnotationMsg)
   BrowserTabRequested
+  // The host asks for a Browser tab in one conversation's strip, on behalf
+  // of that conversation's agent (`browser.event` kind `open_requested`).
+  // The page allocates the tab, as it does every tab, and names `request`
+  // in the `browser.open` that creates the view.
+  CloudMcpNotification(@protocol.CloudMcpEvent)
+  CloudQuestions(account~ : String, @user_questions.Msg)
+  CloudBrowserOpenRequested(
+    account~ : String,
+    request~ : String,
+    session~ : String,
+    url~ : String,
+  )
+  BrowserOpenRequested(request~ : String, session~ : String, url~ : String)
   ExplorerRequested(@fileeditor.ExplorerMode)
   // Open the Workflows tab in the right panel.
   WorkflowsRequested
+  JobsRequested
+  GithubRequested
+  Github(@github.Msg)
+  Jobs(@jobs.Msg)
+  Changes(@session_changes.Msg)
   // The browser toolbar, acting on whatever Browser tab is active — the
   // messages carry no id so a stale click cannot outlive a tab switch.
   BrowserAddressEdited(String)
@@ -2109,9 +2302,39 @@ priv enum Msg {
   // composer chips, file/navigation selections update the dock strip, and a
   // `LanguageRequestFailed` uses the app-owned toast rail.
   FileEditor(@fileeditor.Msg)
+  // A large semantic-search selection is materialized only while preparing a
+  // send. The reply identifies the pending snapshot; later composer edits
+  // cannot change the captured draft or action stored in that snapshot.
+  SemanticSelectionMaterialized(
+    owner~ : @interop.ConversationKey,
+    submission_id~ : String,
+    artifact~ : @mention_context.SemanticSearchArtifact,
+  )
+  SemanticSelectionMaterializationFailed(
+    owner~ : @interop.ConversationKey,
+    submission_id~ : String,
+    message~ : String,
+  )
   // Terminal UI, host notifications, and xterm callbacks share one root-owned
   // state machine.
   Terminal(@terminal.Msg)
+  /// Run `!` command `id` in a terminal tab of its conversation's workspace.
+  /// `attempt` counts the retries while that checkout is still loading.
+  RunShellCommand(
+    channel~ : @interop.ChannelId,
+    session~ : String,
+    id~ : String,
+    command~ : String,
+    attempt~ : Int32,
+  )
+  /// `!` command `id` never ran — its worktree or its terminal could not be
+  /// set up — so it goes back to the composer with `message`.
+  ShellNotStarted(
+    channel~ : @interop.ChannelId,
+    session~ : String,
+    id~ : String,
+    message~ : String,
+  )
   // A message produced by one device channel's connection — its lifecycle,
   // its notification stream, and every reply fenced by its connection
   // generation — tagged with the channel it came from.
@@ -2125,16 +2348,22 @@ priv enum Msg {
 /// `FromDevice(channel, ...)`; messages that back page-global or
 /// focused-scoped state stay on `Msg` itself.
 priv enum DeviceMsg {
+  PreviewRequested(@protocol.PreviewOpenRequest)
+  CloudMcpEvent(@protocol.CloudMcpEvent)
+  QuestionsChanged(@protocol.UserQuestionSnapshot)
+  ApprovalsChanged(ApprovalMirror)
   BridgeReady
   BridgeUnavailable(String)
+  // `agent.connected` named another `HostProtocolRevision`, or none.
+  HostMismatched
   // The channel's WebSocket closed (or failed to open). The handler counts
   // the loss and schedules `ReconnectDue`, making the model's device list
   // the single authority over which reconnect loops keep running. The epoch
   // rejects a callback queued by an earlier occupant of the same device id.
-  ChannelDown(websocket_epoch~ : Int)
+  ChannelDown(websocket_epoch~ : Int32)
   // A scheduled reconnect attempt came due. Dropped harmlessly when the
-  // device was removed or re-added in the meantime.
-  ReconnectDue(websocket_epoch~ : Int)
+  // device was removed, re-added, or already advanced to a newer attempt.
+  ReconnectDue(websocket_epoch~ : Int32, attempt~ : Int32)
   // A file-panel-scoped host push (`fs.changed`, `fs.watch_failed`,
   // `lsp.diagnostics`),
   // stamped with its channel: the panel serves the focused conversation,
@@ -2142,24 +2371,23 @@ priv enum DeviceMsg {
   FilePanel(@fileeditor.Msg)
   // The host's settings, from a `settings.get` reply or a peer client's
   // edit broadcast as `settings.changed`. Applied only while no local write
-  // is in flight — see `Model::settings_saves`.
-  HostSettingsLoaded(HostSettings, connection_generation~ : Int?)
+  // is in flight — see `HostSettingsMirror::saves`.
+  HostSettingsLoaded(HostSettings, connection_generation~ : Int32?)
+  HostSettingsLoadFailed(String, connection_generation~ : Int32)
   // A `settings.set` this client sent came back with the post-write state.
-  HostSettingsApplied(
-    HostSettings,
-    connection_generation~ : Int,
-    cleans_legacy~ : Bool
-  )
+  HostSettingsApplied(HostSettings, connection_generation~ : Int32)
   // A `settings.set` this client sent failed; the message pops as a toast.
-  HostSettingsSaveFailed(
-    String,
-    connection_generation~ : Int,
-    cleans_legacy~ : Bool
-  )
+  HostSettingsSaveFailed(String, connection_generation~ : Int32)
+  // A `settings.balance` reply (or its transport failure, folded into
+  // `BalanceFailed`); only the newest request's reply is applied.
+  ApiBalanceLoaded(@protocol.ApiBalanceReply, request~ : Int32)
   // A `skills.installed` reply is channel-scoped just like the invalidation
   // that prompted it. Only the currently focused host may replace the
   // page's library mirror.
-  InstalledSkillsLoaded(Array[@skills.InstalledItem])
+  InstalledSkillsLoaded(
+    Array[@skills.InstalledItem],
+    builtin_errors~ : Array[@protocol.BuiltinSkillError],
+  )
   InstalledSkillsFailed(String)
   // Another client changed this host's library; the focused client re-reads
   // it so the Skills page and `$` completion share the new contents.
@@ -2171,7 +2399,7 @@ priv enum DeviceMsg {
     session~ : String,
     submission_id~ : String,
     text~ : String,
-    run_id~ : String
+    run_id~ : String,
   )
   // The host definitively returned `steered:false`; no canonical User can
   // follow, so the queue entry retires and its draft comes back. The text is
@@ -2182,14 +2410,20 @@ priv enum DeviceMsg {
   QueueAccepted(
     session~ : String,
     action~ : @protocol.QueueAction,
-    run_id~ : String
+    run_id~ : String,
+  )
+  QueueEditRejected(
+    session~ : String,
+    id~ : String,
+    run_id~ : String,
+    message~ : String,
   )
   QueueAddRejected(session~ : String, submission_id~ : String, run_id~ : String)
   QueueSteerRejected(
     session~ : String,
     submission_id~ : String,
     run_id~ : String,
-    message~ : String
+    message~ : String,
   )
   // The addressed run was already absent when Stop reached the host. This is
   // success for the user's intent, but no future Finished notification can
@@ -2201,56 +2435,63 @@ priv enum DeviceMsg {
   CancelFailed(run_id~ : String, message~ : String)
   SessionsLoaded(
     Array[@transcript.SessionListItem],
-    connection_generation~ : Int,
-    request_generation~ : Int
+    connection_generation~ : Int32,
+    request_generation~ : Int32,
   )
-  SessionsFailed(String)
+  SessionsFailed(
+    message~ : String,
+    connection_generation~ : Int32,
+    request_generation~ : Int32,
+  )
   // The host's identity-bearing `session.changed` broadcast. Archive changes
   // invalidate that exact live target immediately; rename and every placement
   // change re-read both sidebar lists for their durable contents.
   SessionsChanged(
     change~ : String,
     key~ : ArchiveRecordKey,
-    fresh_session~ : String?
+    fresh_session~ : String?,
   )
   SessionLoaded(
     session~ : String,
     items~ : Array[@transcript.TranscriptItem],
-    watermark~ : Int,
+    watermark~ : Int32,
     goal~ : @transcript.GoalStanding?,
-    goal_markers~ : Array[(Int, @transcript.GoalMarker)],
-    generation~ : Int
+    goal_markers~ : Array[(Int32, @transcript.GoalMarker)],
+    prediction~ : @wire.PredictionRecord?,
+    generation~ : Int32,
   )
   // A foreground stored-session read failed. Generation guards stale replies;
   // bounded retries keep the selection pending before final failure is shown.
-  SessionLoadFailed(session~ : String, message~ : String, generation~ : Int)
+  SessionLoadFailed(session~ : String, message~ : String, generation~ : Int32)
   // A background re-read of a conversation's durable record (a commit-gap
   // resync, or a reload for a foreign run): same data as `SessionLoaded`,
   // but it never activates the conversation or steals the screen.
   SessionRefreshed(
     session~ : String,
     items~ : Array[@transcript.TranscriptItem],
-    watermark~ : Int,
+    watermark~ : Int32,
     goal~ : @transcript.GoalStanding?,
-    goal_markers~ : Array[(Int, @transcript.GoalMarker)],
-    generation~ : Int
+    goal_markers~ : Array[(Int32, @transcript.GoalMarker)],
+    prediction~ : @wire.PredictionRecord?,
+    generation~ : Int32,
   )
   // A background re-read failed. The generation identifies the exact read,
   // so an old failure cannot stop a newer one.
-  SessionRefreshFailed(session~ : String, generation~ : Int)
+  SessionRefreshFailed(session~ : String, generation~ : Int32)
   // The host's `session.event` broadcast: one durably committed store event.
   // Together with `session.load` snapshots these are the transcript's only
   // durable sources; the live `agent.event` stream is lifecycle/stream state.
+  PredictionReceived(session~ : String, prediction~ : @wire.PredictionRecord)
   SessionCommitted(
     session~ : String,
-    sequence~ : Int,
+    sequence~ : Int32,
     // The commit's own store stamp, kept on the message so a turn dates
     // itself the moment it lands rather than only after the next reload.
     ts~ : Double?,
     item~ : @protocol.SessionItem,
     // The durable store root the host read this commit from — the store
     // half of the session's identity.
-    session_root~ : @common.Uri
+    session_root~ : @common.Uri,
   )
   // The host's `subrun.progress` broadcast: a running sub-run advanced. Not
   // durable and not lifecycle — the raw stream's brackets own the sub-run's
@@ -2258,8 +2499,8 @@ priv enum DeviceMsg {
   SubrunProgressed(
     id~ : String,
     session~ : String,
-    steps~ : Int,
-    activity~ : String
+    steps~ : Int32,
+    activity~ : String,
   )
   // The host's `workflow.entry` broadcast: one resolved call of a workflow a
   // snippet is running, read from the run's journal. Routed to the parent
@@ -2270,12 +2511,18 @@ priv enum DeviceMsg {
   // generation rejects an older reply from the current connection.
   ProjectsLoaded(
     Array[@common.Uri],
-    connection_generation~ : Int,
-    request_generation~ : Int
+    chat_root~ : Result[@common.Uri, String]?,
+    connection_generation~ : Int32,
+    request_generation~ : Int32,
+  )
+  ProjectsLoadFailed(
+    message~ : String,
+    connection_generation~ : Int32,
+    request_generation~ : Int32,
   )
   // The host's canonical post-commit registry broadcast. Every client adopts
   // the same list in durable write order and invalidates older list replies.
-  ProjectsChanged(Array[@common.Uri])
+  ProjectsChanged(Array[@common.Uri], chat_root~ : Result[@common.Uri, String]?)
   // Our own `workspace.add`'s reply: the canonical list right after the
   // commit, produced under the registry lock. `added` echoes the request's
   // directory, pairing the reply with the confirm that sent it — a reply
@@ -2291,9 +2538,9 @@ priv enum DeviceMsg {
     workspace~ : @common.Uri,
     worktree_mode~ : Bool,
     checkout_submodules~ : Bool,
-    submodule_checkout_timeout_seconds~ : Int,
-    connection_generation~ : Int,
-    request_generation~ : Int
+    submodule_checkout_timeout_seconds~ : Int32,
+    connection_generation~ : Int32,
+    request_generation~ : Int32,
   )
   // The post-commit `workspace.settings_changed` broadcast for one
   // workspace: every client adopts the committed state in write order.
@@ -2301,27 +2548,32 @@ priv enum DeviceMsg {
     workspace~ : @common.Uri,
     worktree_mode~ : Bool,
     checkout_submodules~ : Bool,
-    submodule_checkout_timeout_seconds~ : Int
+    submodule_checkout_timeout_seconds~ : Int32,
   )
-  // A `workspace.settings_set` this client sent failed; the message pops as
-  // a toast and the workspace's settings are re-read.
-  WorkspaceSettingsSaveFailed(workspace~ : @common.Uri, message~ : String)
+  // The result of this client's write, paired with the connection and request
+  // that issued it. Settings data still arrives through the commit broadcast.
+  WorkspaceSettingsSaveFinished(
+    workspace~ : @common.Uri,
+    connection_generation~ : Int32,
+    request_generation~ : Int32,
+    result~ : Result[Unit, String],
+  )
   // One workspace's worktree registry — the reply to `worktree.list`, with
   // the same two-generation staleness fence as `ProjectsLoaded`.
   WorktreesLoaded(
     Array[WorktreeRow],
     workspace~ : @common.Uri,
-    connection_generation~ : Int,
-    request_generation~ : Int
+    connection_generation~ : Int32,
+    request_generation~ : Int32,
   )
   // A failed list leaves that workspace's placement unresolved. Carry both
   // generations so a dead connection or an older request cannot surface a
   // stale error after a newer snapshot or broadcast has already arrived.
   WorktreesFailed(
     workspace~ : @common.Uri,
-    connection_generation~ : Int,
-    request_generation~ : Int,
-    message~ : String
+    connection_generation~ : Int32,
+    request_generation~ : Int32,
+    message~ : String,
   )
   // The post-commit `worktree.changed` broadcast for one workspace.
   WorktreesChanged(Array[WorktreeRow], workspace~ : @common.Uri)
@@ -2333,15 +2585,28 @@ priv enum DeviceMsg {
   // uncommitted changes; the client stages the discard-confirmation dialog.
   ArchiveNeedsForce(
     session~ : String,
-    refusal~ : @protocol.ArchiveNeedsForceReply
+    refusal~ : @protocol.ArchiveNeedsForceReply,
   )
+  // The host's account of what deleting one live conversation removes
+  // besides its record: the answer to the check a Delete click sends, or a
+  // delete that stopped because more would go than its request agreed to.
+  // Either way it stages the confirmation that states exactly that.
+  DeleteChecked(key~ : ArchiveRecordKey, checkout~ : @protocol.CheckoutRemoval?)
+  // A confirmed delete the host stopped because more would go than it agreed
+  // to. That request is over; the checkout it names stages the next dialog.
+  DeleteStopped(key~ : ArchiveRecordKey, checkout~ : @protocol.CheckoutRemoval)
   // The archived conversations — the reply to `archived_sessions` and to a
   // successful `archive_session`/`unarchive_session` alike.
   ArchivedLoaded(
     Array[@transcript.SessionListItem],
-    connection_generation~ : Int,
-    request_generation~ : Int,
-    fresh_session~ : String
+    connection_generation~ : Int32,
+    request_generation~ : Int32,
+    fresh_session~ : String,
+  )
+  ArchivedFailed(
+    message~ : String,
+    connection_generation~ : Int32,
+    request_generation~ : Int32,
   )
   // The successful delete reply names the identity it removed and a fresh
   // send target, so it can tombstone and leave an active deleted record even
@@ -2350,12 +2615,14 @@ priv enum DeviceMsg {
     key~ : ArchiveRecordKey,
     sessions~ : Array[String],
     items~ : Array[@transcript.SessionListItem],
-    connection_generation~ : Int,
-    request_generation~ : Int,
-    fresh_session~ : String
+    connection_generation~ : Int32,
+    request_generation~ : Int32,
+    fresh_session~ : String,
   )
   ArchiveFailed(String)
-  DeleteArchivedFailed(String)
+  // A refused delete. `deleting` names the confirmed delete it ends; a
+  // refused check ends none.
+  DeleteFailed(String, deleting~ : ArchiveRecordKey?)
   // A rebuild of a missing worktree failed. The canonical rows still arrive
   // as `worktree.changed`, so this only reports the refusal.
   WorktreeFailed(String)
@@ -2369,8 +2636,8 @@ priv enum DeviceMsg {
     session~ : String,
     branch~ : String?,
     diffstat~ : DiffStat?,
-    generation~ : Int,
-    base_hint~ : String?
+    generation~ : Int32,
+    base_hint~ : String?,
   )
   // A `git.pull_request` reply. `generation` is which request this answers,
   // and is what matches it to the probe waiting for it; `branch` is the one
@@ -2382,26 +2649,27 @@ priv enum DeviceMsg {
   PullRequestLoaded(
     session~ : String,
     branch~ : String,
-    generation~ : Int,
+    generation~ : Int32,
     queried~ : String?,
     pull_request~ : PullRequest?,
-    compare_url~ : String?
+    compare_url~ : String?,
   )
   // The host accepted a prompt: `session` routes the event to its
   // conversation, and everything after a `started` routes by `run_id`.
   Started(
     run_id~ : String,
     session~ : String,
-    model~ : EngineModel,
-    max_steps~ : Int,
+    model~ : @deepseek.Model,
+    max_steps~ : Int32,
     session_root~ : @common.Uri?,
-    submission_id~ : String?
+    submission_id~ : String?,
   )
   // One complete `agent.runs` reply. Replayed starts and the negative-set
   // frontier must be accepted or rejected together at one connection
   // generation; dispatching its rows separately would let a stale reply
   // resurrect a run after a later BridgeReady already resynced it away.
   RunsLoaded(
+    approval_generation~ : Int32,
     runs~ : Array[RecoveredRun],
     settled~ : Array[RecoveredSettlement],
     // Permission questions the host's engines are still blocked on. A card
@@ -2412,7 +2680,7 @@ priv enum DeviceMsg {
     approvals~ : Array[RecoveredApproval],
     live~ : Array[String],
     frontier~ : Array[RunSnapshotFrontier],
-    connection_generation~ : Int
+    connection_generation~ : Int32,
   )
   // The complete in-flight run set, from an `agent.runs` resync. Any
   // conversation still showing an open run this set lacks ended while the
@@ -2421,11 +2689,20 @@ priv enum DeviceMsg {
   RunsSettled(live~ : Array[String], frontier~ : Array[RunSnapshotFrontier])
   // A stream event from an engine. The run id is `None` for events emitted
   // before any run of the engine process's lifetime. `session` is the
-  // conversation the host stamped on it (`None` when the payload carries no
-  // stamp): idle events (the compaction lifecycle, background notices) route
+  // conversation the host stamped on it: idle events (the compaction
+  // lifecycle, background notices) route
   // by it, because a conversation compacted before its first prompt of this
   // app-lifetime has no run id to match.
-  Engine(String?, @transcript.EngineEvent, session~ : String?)
+  JobsChanged(String)
+  // The host saved a new list of this session's attached pull requests and
+  // branches.
+  ArtifactsChanged(String)
+  // Result of re-reading a session's attached artifacts for sidebar PR badges.
+  SessionArtifactsSynced(
+    session~ : String,
+    Result[@protocol.SessionArtifacts, String],
+  )
+  Engine(String?, @wire.Event, session~ : String)
   // The exact local start request returned its run result. `accepted` is the
   // prompt's ownership receipt and can recover a Started notification lost on
   // the same connection; any other status leaves delivery unconfirmed. A
@@ -2435,7 +2712,7 @@ priv enum DeviceMsg {
     submission_id~ : String,
     run_id~ : String,
     status~ : String,
-    exit_code~ : Int
+    exit_code~ : Int32,
   )
   // The response path failed before host acceptance was knowable. Nothing
   // guesses on the client's behalf: the prompt in flight settles and a reload
@@ -2443,7 +2720,7 @@ priv enum DeviceMsg {
   StartUndelivered(
     session~ : String,
     submission_id~ : String,
-    message~ : String
+    message~ : String,
   )
   // The host definitively refused this exact request. Restore its draft and
   // retire the prompt in flight immediately.
@@ -2454,7 +2731,7 @@ priv enum DeviceMsg {
   WorktreeSetupFailed(
     session~ : String,
     submission_id~ : String,
-    message~ : String
+    message~ : String,
   )
   // A host error without a run (`run_id` is `None` — a pre-run failure)
   // belongs to whatever conversation the user is looking at; `diagnostics`
@@ -2465,41 +2742,15 @@ priv enum DeviceMsg {
     run_id~ : String?,
     message~ : String,
     diagnostics~ : String?,
-    exit_code~ : Int?
+    exit_code~ : Int32?,
   )
-  // The `compact` bridge request itself was rejected (no engine, host error):
-  // nothing will report compaction events, so the conversation's queued /
-  // in-flight compaction notice must be cleared here, not by the stream.
-  CompactRejected(session~ : String, message~ : String)
-  // The `agent.goal` bridge request was rejected (no engine, host error):
-  // no `[goal]` marker will commit, so the failure is reported here. `draft`
-  // is the text that never landed — carried back so the composer can return
-  // it to the user, the way a rejected prompt restores its own draft. `None`
-  // was a clear, which has nothing to restore. `command` names which send
-  // this answers, so a late reply cannot retire the one that replaced it.
-  GoalRejected(
+  // Transport delivery is separate from native command completion.
+  SessionCommandDelivered(
     session~ : String,
-    command~ : String,
-    draft~ : String?,
-    message~ : String
-  )
-  // The `agent.goal` call failed on the transport rather than being refused,
-  // so whether the host took it is unknown: the socket can drop after the
-  // command reached the engine and before the reply came back, and the
-  // `[goal]` marker still commits. The request therefore stays in flight —
-  // handing the draft back here would say the goal is unset while the record
-  // may already carry it, and inviting a resend races the marker. `draft` is
-  // reported in the notice so the writing survives even if nothing landed.
-  //
-  // It names its send like `GoalRejected` does. It retires nothing, but it
-  // still makes a claim — that this text's fate is unknown — and that claim
-  // goes stale the moment the record settles the send or a newer one
-  // replaces it.
-  GoalUndelivered(
-    session~ : String,
-    command~ : String,
-    draft~ : String?,
-    message~ : String
+    id~ : String,
+    command~ : @wire.Command,
+    delivery~ : @engine_session.Delivery,
+    message~ : String?,
   )
   // `answer` accompanies normal success and context yield (where it is
   // continuation guidance); other terminal statuses carry none.
@@ -2519,7 +2770,9 @@ fn empty_conversation(
   channel : @interop.ChannelId,
   session_id : String,
   project : @common.Uri,
-  model? : EngineModel = DsPro,
+  model~ : @deepseek.Model = Deepseek(V4Pro),
+  reasoning? : @protocol.Thinking,
+  system_prompt? : String,
 ) -> Conversation {
   {
     device: channel,
@@ -2528,13 +2781,17 @@ fn empty_conversation(
     workspace: Project(root=project),
     worktree_mode: false,
     engine_model: model,
+    reasoning,
+    system_prompt,
     task: "",
+    images: [],
     mentions: [],
+    draft_addressed: false,
     composer_draft_present: false,
     workflows: [],
     run: NoRun(ended=None),
     last_run_id: None,
-    compaction: NotCompacting,
+    controls: @engine_session.State::empty(),
     unseen_finish: false,
     run_started_ms: None,
     branch: None,
@@ -2546,34 +2803,61 @@ fn empty_conversation(
     turn: RunState::empty(),
     pending_steers: [],
     queued_inputs: [],
-    queue_edit_id: None,
+    queue_edit: None,
     pending_approval: None,
     pending_prompt: None,
+    pending_semantic_submission: None,
     messages: [],
     watermark: 0,
+    prediction: None,
     sync: Synced,
-    goal: None,
-    goal_edit: None,
-    goal_pending: None,
+    shell_commands: [],
   }
 }
 
 ///|
-fn initial_model() -> Model {
+/// Headless test runtimes have no document and default to visible.
+fn document_hidden() -> Bool {
+  guard @interop.js_prop(@js.globalThis, "document") is Some(document) else {
+    return false
+  }
+  @interop.js_prop(document, "hidden")
+  .map(value => value.cast())
+  .unwrap_or(false)
+}
+
+///|
+/// `desktop` is whether this page runs inside the proton window rather than
+/// as a browser console: one bundle serves both, and `main` reads the
+/// difference once from the bridge the host installs before any page script.
+fn initial_model(
+  desktop~ : Bool,
+  local_console~ : Bool = false,
+  android~ : Bool = false,
+  native_sidebar~ : Bool = false,
+) -> Model {
   // Read once here (main runs before the first render); afterwards the
   // resize subscription keeps the flag current through `ViewportResized`.
   // No window (a headless test runtime) reads as the wide layout.
   let narrow = match @interop.viewport_width() {
-    Some(width) => width <= NarrowBreakpoint
+    Some(width) => !document_hidden() && width > 0 && width <= NarrowBreakpoint
     None => false
   }
-  // A browser console requires `?device=` (minted by the relay's redirect off
-  // retired `/d/<id>/` routes) as its page-lifetime device identity. An
+  // The device a Connect page first works on. The desktop window's is its
+  // own host, `local`; a browser page names it with `/device/<id>/` (or a
+  // legacy `?device=`). Without one, the page serves Cloud Chat. An
   // optional `?workspace=` places that device's first conversation.
-  let page_channel = @interop.page_channel()
-  let page_device = @interop.page_query_param("device")
+  let page_device = if desktop {
+    Some(@interop.LocalDeviceId)
+  } else if local_console {
+    Some("host")
+  } else if navigation_device_from_location() is Some(device) {
+    Some(device)
+  } else {
+    @interop.page_query_param("device")
+  }
   // Capture the browser's exact local path once before the first render.
-  // Packaged release pages must return to their versioned bundle after OAuth;
+  // Preserve the complete navigation target across OAuth;
   // reading `window.location` later from `view` would make rendering impure.
   let login_return_to = if @interop.js_prop(@js.globalThis, "location")
     is Some(location) {
@@ -2593,106 +2877,184 @@ fn initial_model() -> Model {
   } else {
     "/console/"
   }
-  let preselect_owner = match page_channel {
-    Some(channel) => Some(channel)
-    None => page_device.map(id => @interop.ChannelId::Remote(id))
-  }
   let preselect_project = match
-    (@interop.page_query_param("workspace"), preselect_owner) {
-    (Some(path), Some(channel)) => @resource.of_path(channel, path)
+    (@interop.page_query_param("workspace"), page_device) {
+    (Some(path), Some(id)) =>
+      @resource.of_path(@interop.ChannelId::of_device(id), path)
     _ => None
   }
-  let is_desktop = @interop.openseek_api() is Some(_)
   {
-    // The desktop window's one channel; a browser page starts empty and
-    // fills `devices` from the fetched roster (`apply_roster`).
-    devices: match page_channel {
-      Some(channel) =>
-        [{ ..empty_device_state(channel), active_project: preselect_project, }]
-      None => []
-    },
-    websocket_epoch: 0,
-    focused: page_channel.unwrap_or(@interop.ChannelId::Local),
-    default_model: DsFlash,
-    default_agent: OpenSeekAgent,
-    conversation_models: [],
-    openseek_reasoning: ReasoningHigh,
-    glm_reasoning: ReasoningOff,
-    max_steps: DefaultMaxSteps,
-    deepseek_key_saved: false,
-    glm_key_saved: false,
-    custom_key_saved: false,
-    setup_api_key: "",
-    api_provider: Deepseek,
-    custom_api_url: "",
-    followup_behavior: FollowupSteer,
-    settings_saves: 0,
-    host_settings_revision: -1,
-    deferred_host_settings: None,
-    legacy_cleanup_pending: false,
-    is_desktop,
-    window_focused: !is_desktop || @interop.page_has_focus(),
-    app_version: "development",
-    // Every browser page is the console: it signs in against the relay and
-    // verifies its required query-selected device before that channel opens.
-    console: if is_desktop {
-      None
+    // The desktop window owns its host outright, so its one channel is in
+    // place from the start; a browser page starts empty and fills `devices`
+    // from the fetched roster (`apply_roster`).
+    pending_previews: Map([]),
+    browser_questions: None,
+    cloud_questions: @user_questions.Model(),
+    cloud: @cloud.State::empty(),
+    chat_navigation_generation: 0,
+    devices: if desktop {
+      [
+        {
+          ..empty_device_state(@interop.ChannelId::Local),
+          active_project: preselect_project,
+        },
+      ]
     } else {
-      Some(
-        empty_console_state(page_device, preselect_project, login_return_to~),
-      )
+      []
     },
-    system_dark: host_prefers_dark(),
-    theme: System,
-    app_font: SystemMono,
-    app_font_size: AppFontSize(14),
+    ssh_ui: SshUi::empty(),
+    websocket_epoch: 0,
+    focused: @interop.ChannelId::Local,
+    default_model: Deepseek(V4Flash),
+    default_prompt: @prompt.Model::new(),
+    default_agent: OpenSeekAgent,
+    conversation_approval_modes: [],
+    openseek_reasoning: ThinkingHigh,
+    glm_reasoning: ThinkingOff,
+    max_steps: DefaultMaxSteps,
+    cloud_followup_behavior: FollowupSteer,
+    api_connection_probe: None,
+    api_balance: ApiBalanceState::empty(),
+    setup_api_key: "",
+    custom_model: None,
+    is_desktop: desktop,
+    is_android_app: android,
+    native_sidebar,
+    window_focused: !desktop || @interop.page_has_focus(),
+    page_hidden: !desktop && document_hidden(),
+    app_version: "development",
+    console_url: None,
+    // Every page is the console. A browser page signs in against the relay
+    // and verifies its selected device, if any, before that channel opens;
+    // the desktop window starts where that ends, signed in to its own host
+    // with its one device already listed.
+    console: if desktop {
+      local_console_state(login_return_to~)
+    } else {
+      empty_console_state(page_device, preselect_project, login_return_to~)
+    },
+    system_dark: host_prefers_dark(desktop),
+    display: {
+      theme: System,
+      language: System,
+      app_font_size: None,
+      minimal_transcript: true,
+      notification_corner: BottomRight,
+      tree_layout: RightSidebar,
+      work_sidebar_layout: BrowseByProject,
+    },
+    locale: English,
     fps_overlay_enabled: false,
     narrow,
-    sidebar_open: !narrow,
+    // An iPhone keeps its native drawer when rotation exposes a wide viewport.
+    sidebar_open: !native_sidebar && !narrow,
+    sidebar_open_before_drawer: !native_sidebar,
+    sidebar_mode: if !desktop && page_device is None {
+      ChatMode
+    } else {
+      WorkMode
+    },
+    sidebar_revealed: None,
     right_panel_open: false,
     right_panel_menu_open: false,
+    dock_tab_menu_open: false,
     right_panel_expanded: false,
+    jobs: @jobs.State::empty(),
+    changes: @session_changes.State::initial(),
+    overview_open: false,
+    moonbit365_privacy_notice: Pending,
+    overview: @conversation_overview.State::initial(),
+    github: @github.State::empty(),
     terminal: @terminal.State::empty(),
     active_session: "",
     loading_conversation: None,
     transcript_request_generation: 0,
     page_namespace: generated_session_id(),
     submission_sequence: 0,
-    transcript_scroll: @sorted_map.new(),
+    transcript_scroll: @sorted_map.SortedMap::empty(),
     conversations: [],
     project_picker: None,
     pending_project_adoption: None,
     archive_confirm: None,
-    archived_delete_confirm: None,
+    delete_confirm: Empty,
+    delete_pending: None,
+    deletes_in_flight: [],
     conversation_rename: None,
+    conversation_fork: None,
+    fork_focus: None,
     selected_conversation: None,
     conversation_load_failure: None,
     screen: Chat,
+    management_dialog: None,
+    artifact_followup: None,
+    navigation: AppNavigation::empty(),
+    navigation_initial: if desktop {
+      None
+    } else {
+      Some(navigation_initial_path(login_return_to, page_device))
+    },
     codex: @codex.State(),
+    schedules: SchedulePage::empty(),
+    connectors: @connectors.State::empty(),
+    cloud_connectors: @connectors.State::empty(),
     skills: @skills.State::empty(),
     installed_skills: [],
+    cloud_skills: [],
     composer_context_generation: 0,
     select_menu: None,
     project_menu_query: "",
-    composer_entry_retirements: [],
+    composer_entry_changes: [],
     quick_open: @quick_open.State::empty(),
+    cloud_git: None,
+    cloud_git_generation: 0,
     git_request_generation: 0,
     git_details_open: false,
-    dock: @dock.State::empty(),
+    docks: Map([]),
     file_panel: @fileeditor.State::empty(),
+    pending_review_context: None,
     preview: @preview.State::empty(),
     browser_pane: { shown: None, rect: None, geo: None, },
+    browser_annotation: None,
+    browser_annotation_generation: 0,
     notifications: [],
     notification_seq: 0,
-    notification_corner: BottomRight,
-    tree_layout: RightSidebar,
     update_ux: UpdateUnknown,
     api_setup_open: false,
+    session_search: @session_search.Model(),
+    session_search_hosts: HostSessionSearchState::empty(),
+    session_import_dialog: @session_import.Model(),
+    cloud_subagents: None,
+    cloud_subagents_generation: 0,
+    export_dialog: @export_dialog.Model(),
+    file_share_dialog: @export_dialog.Model(id_prefix="file-share"),
+    downloads: @downloads.Model(),
+    workspace_settings_dialog: None,
     api_setup_dismissed: false,
+    account: None,
+    account_epoch: 0,
+    account_controls: AccountControls::initial(),
     remote_access: None,
-    remote_connecting: false,
-    remote_error: None,
+    account_checked: false,
+    remote_access_error: None,
   }
+}
+
+///|
+/// Local host access and Cloud sign-in are independent on this page.
+fn Model::is_local_console(self : Model) -> Bool {
+  !self.is_desktop && self.console.page_device == Some("host")
+}
+
+///|
+/// The browser console served by a relay, as opposed to the desktop window
+/// or the Local Console.
+fn Model::is_relay_console(self : Model) -> Bool {
+  !self.is_desktop && self.console.page_device != Some("host")
+}
+
+///|
+fn Model::show_app_downloads(self : Model) -> Bool {
+  self.is_relay_console() && !self.is_android_app
 }
 
 ///|
@@ -2704,6 +3066,20 @@ fn Model::device_state(
   channel : @interop.ChannelId,
 ) -> DeviceState? {
   self.devices.iter().find_first(dev => dev.channel == channel)
+}
+
+///|
+/// Whether this page owns host features, including while its selected device
+/// is offline. A browser Cloud page has no device; Desktop always owns its host.
+fn Model::has_host(self : Model) -> Bool {
+  self.is_desktop || self.console.page_device is Some(_)
+}
+
+///|
+/// Whether the Work list has a device to show. A browser Cloud page holds its
+/// account's online devices before it works on any of them.
+fn Model::work_available(self : Model) -> Bool {
+  self.has_host() || !self.devices.is_empty()
 }
 
 ///|
@@ -2734,7 +3110,7 @@ fn Model::replace_device(self : Model, dev : DeviceState) -> Model {
 /// The focused channel's connection generation — the fence root-scoped
 /// fetches (host settings, session snapshots) stamp on their requests. 0
 /// when the page holds no devices; no reply ever arrives to check it there.
-fn Model::focused_connection_generation(self : Model) -> Int {
+fn Model::focused_connection_generation(self : Model) -> Int32 {
   match self.focused_device() {
     Some(dev) => dev.connection_generation
     None => 0
@@ -2762,17 +3138,23 @@ fn DeviceState::target_project(self : DeviceState) -> @common.Uri? {
 }
 
 ///|
-/// The focused device's roster name — the console banner's subject. The
-/// desktop window (no roster) is always its own local host.
+/// The focused device's roster name — the console banner's subject.
 fn Model::focused_device_name(self : Model) -> String {
-  if self.console is Some(console) && self.focused is Remote(id) {
-    for meta in console.roster {
-      if meta.id == id {
-        return meta.name
-      }
+  roster_device_name(self.focused, self.console.roster)
+}
+
+///|
+fn roster_device_name(
+  channel : @interop.ChannelId,
+  roster : Array[DeviceMeta],
+) -> String {
+  let id = channel.device_id()
+  for meta in roster {
+    if meta.id == id {
+      return meta.name
     }
   }
-  "SeekMoon"
+  "MoonBit 365"
 }
 
 ///|
@@ -2786,137 +3168,336 @@ fn Model::bridge_state(self : Model) -> BridgeState {
 }
 
 ///|
-/// What the Skills page draws against: the device it acts on, and that
-/// device's library as the root mirrors it.
+/// The signed-in account's Cloud access, as Cloud requests carry it.
+fn Model::cloud_skills_access(self : Model) -> @cloud_client.Access? {
+  self.account.map(account => { token: account.token, epoch: self.cloud.epoch, })
+}
+
+///|
+/// The management page's target is independent of conversation navigation.
+/// Navigation supplies only its initial choice. Removed devices and previous
+/// accounts are excluded by the current list of authorized libraries.
 fn Model::skills_input(self : Model) -> @skills.Input {
-  { channel: self.focused, installed: self.installed_skills, }
+  let choices = self.skills_library_choices()
+  if self.skills.selection() is Some(selected) &&
+    choices.any(choice => choice.library == selected.library) {
+    return {
+      library: selected.library,
+      installed: selected.installed,
+      choices,
+      locale: self.locale,
+    }
+  }
+  let library = if self.cloud_skills_access() is Some(access) &&
+    (!self.has_host() || self.selected_conversation is Some(CloudSelection(..))) {
+    @skills.Cloud(access)
+  } else {
+    @skills.Host(self.focused)
+  }
+  let library = if choices.any(choice => choice.library == library) {
+    library
+  } else {
+    choices.get(0).map(choice => choice.library).unwrap_or(library)
+  }
+  {
+    library,
+    installed: match library {
+      Cloud(_) => self.cloud_skills
+      Host(channel) if channel == self.focused => self.installed_skills
+      Host(_) => []
+    },
+    choices,
+    locale: self.locale,
+  }
+}
+
+///|
+/// The focused host's settings, once this connection has accepted an
+/// authoritative status.
+fn Model::host_settings(self : Model) -> HostSettings? {
+  self.focused_device().bind(dev => dev.host_settings.current)
 }
 
 ///|
 /// Whether the focused host has supplied an authoritative settings snapshot
-/// for the current bridge generation. A negative revision is the loading
-/// sentinel installed on startup, focus changes, and reconnects.
+/// for the current bridge connection.
 fn Model::host_settings_loaded(self : Model) -> Bool {
-  self.host_settings_revision >= 0
+  self.host_settings() is Some(_)
 }
 
 ///|
-/// Forget every value owned by the focused host before fetching another
-/// snapshot. The neutral values are deliberately not actionable while the
-/// revision remains negative; this prevents a failed or delayed `settings.get`
-/// from exposing one device's configuration on another device. The setup
-/// modal closes with the mirror it was rendering — an open modal over the
-/// loading sentinel would show default data with every control disabled —
-/// and the next authoritative snapshot reopens it if still warranted.
-fn Model::clear_host_settings(self : Model) -> Model {
+/// The focused host's provider. Until it reports, this is the host store's
+/// zero-config provider; the controls that edit it stay disabled meanwhile.
+fn Model::api_provider(self : Model) -> ApiProvider {
+  self.host_settings().map_or(Deepseek, settings => settings.endpoint.provider)
+}
+
+///|
+/// The focused host's follow-up behavior, defaulting like `api_provider`;
+/// device-less Cloud uses its browser preference.
+fn Model::followup_behavior(self : Model) -> FollowupBehavior {
+  if self.has_host() {
+    self
+    .host_settings()
+    .map_or(FollowupSteer, settings => settings.endpoint.followup_behavior)
+  } else {
+    self.cloud_followup_behavior
+  }
+}
+
+///|
+/// Rewrite one device's mirror. A channel this page does not hold has none.
+fn Model::map_host_settings(
+  self : Model,
+  channel : @interop.ChannelId,
+  f : (HostSettingsMirror) -> HostSettingsMirror,
+) -> Model {
+  guard self.device_state(channel) is Some(dev) else { return self }
+  self.replace_device({ ..dev, host_settings: f(dev.host_settings), })
+}
+
+///|
+/// Drop the focused host's form state before the UI acts on another host
+/// or connection: the staged key and any unsaved prompt text were typed for
+/// the old one, and the setup modal closes with the snapshot it was
+/// rendering. The next authoritative snapshot reopens it if still warranted.
+fn Model::reset_api_setup(self : Model) -> Model {
   {
     ..self,
     api_setup_open: false,
-    api_provider: Deepseek,
-    custom_api_url: "",
-    followup_behavior: FollowupSteer,
-    deepseek_key_saved: false,
-    glm_key_saved: false,
-    custom_key_saved: false,
     setup_api_key: "",
-    settings_saves: 0,
-    host_settings_revision: -1,
-    deferred_host_settings: None,
-    legacy_cleanup_pending: false,
+    api_balance: self.api_balance.forget(),
+    default_prompt: @prompt.Model::new(),
   }
 }
 
 ///|
-/// Fold one host settings payload into the mirror. Whether the result is
-/// usable — and how loudly to say so when it is not — is the update
+/// Load the focused host's committed prompt default into the Settings
+/// editor, keeping any unsaved text that still differs from it.
+fn Model::receive_default_prompt(self : Model) -> Model {
+  guard self.host_settings() is Some(settings) else { return self }
+  {
+    ..self,
+    default_prompt: self.default_prompt.receive(
+      settings.prompt_source,
+      settings.custom_prompt,
+    ),
+  }
+}
+
+///|
+/// Why the focused host's last settings read failed, until a status lands.
+fn Model::host_settings_error(self : Model) -> String? {
+  self.focused_device().bind(dev => dev.host_settings.error)
+}
+
+///|
+/// Apply the focused host's setup decision after a settings change.
+fn Model::api_setup_dialog(
+  self : Model,
+  channel : @interop.ChannelId,
+  was_open~ : Bool,
+) -> @cmd.Cmd {
+  guard channel == self.focused && self.api_setup_open != was_open else {
+    return @cmd.none
+  }
+  if self.api_setup_open {
+    @dialog.show("api-setup-dialog")
+  } else {
+    @dialog.close("api-setup-dialog")
+  }
+}
+
+///|
+/// Whether the focused host has settings writes in flight.
+fn Model::host_settings_saving(self : Model) -> Bool {
+  self.focused_device() is Some(dev) && dev.host_settings.saves > 0
+}
+
+///|
+/// Fold one authoritative status into `channel`'s mirror. Whether the result
+/// is usable — and how loudly to say so when it is not — is the update
 /// handlers' call (the API-setup modal, the Settings guide); this fold only
 /// mirrors the store, so a payload applied from a deferred flush can never
 /// yank the screen around on its own.
-fn Model::apply_host_settings(self : Model, settings : HostSettings) -> Model {
-  let next = {
-    ..self,
-    host_settings_revision: settings.revision,
-    deferred_host_settings: None,
-    api_provider: ApiProvider::parse(settings.provider),
-    custom_api_url: settings.custom_api_url,
-    followup_behavior: FollowupBehavior::parse(settings.followup_behavior),
-    deepseek_key_saved: settings.has_deepseek_key,
-    glm_key_saved: settings.has_glm_key,
-    custom_key_saved: settings.has_custom_key,
+fn Model::apply_host_settings(
+  self : Model,
+  channel : @interop.ChannelId,
+  settings : HostSettings,
+) -> Model {
+  let next = self.map_host_settings(channel, mirror => mirror.apply(settings))
+  let next = if channel == next.focused {
+    next.receive_default_prompt()
+  } else {
+    next
   }
-  next.align_fresh_conversation_with_provider()
+  let next = next.align_new_chats_with_provider(channel)
+  // A draft opened before this host's first snapshot captures its prompt
+  // now; one that already captured a prompt keeps it.
+  {
+    ..next,
+    conversations: next.conversations.map(conv => {
+      if conv.device == channel &&
+        conv.system_prompt is None &&
+        conv.durable_frontier() == 0 &&
+        !conv.is_running() {
+        {
+          ..conv,
+          system_prompt: Some(settings.prompt_text(conv.engine_model)),
+        }
+      } else {
+        conv
+      }
+    }),
+  }
 }
 
 ///|
-/// Keep a never-started chat aligned with the host endpoint. Stored and
+/// Show `behavior` as the focused host's follow-up behavior without writing
+/// it: one submission that picks its own uses this, and the caller puts the
+/// host's value back afterwards.
+fn Model::override_followup_behavior(
+  self : Model,
+  behavior : FollowupBehavior,
+) -> Model {
+  self.map_host_settings(self.focused, mirror => {
+    ..mirror,
+    current: mirror.current.map(current => {
+      ..current,
+      endpoint: { ..current.endpoint, followup_behavior: behavior, },
+    }),
+  })
+}
+
+///|
+/// Record an optimistic edit of the focused host's endpoint; the caller
+/// pushes the matching `settings.set` patch. Nothing changes before the
+/// first snapshot — the edit handlers check that first.
+fn Model::edit_host_endpoint(self : Model, endpoint : HostEndpoint) -> Model {
+  self.map_host_settings(self.focused, mirror => mirror.edit(endpoint))
+}
+
+///|
+/// The base prompt a new draft on `channel` captures, once that host's
+/// settings have arrived; until then the draft cannot be sent.
+fn Model::draft_system_prompt(
+  self : Model,
+  channel : @interop.ChannelId,
+  model : @deepseek.Model,
+) -> String? {
+  self
+  .device_state(channel)
+  .bind(dev => dev.host_settings.current)
+  .map(settings => settings.prompt_text(model))
+}
+
+///|
+fn Conversation::prompt_ready(self : Conversation) -> Bool {
+  self.system_prompt is Some(_) ||
+  self.durable_frontier() > 0 ||
+  self.is_running()
+}
+
+///|
+/// Keep `channel`'s never-started chats aligned with that host's endpoint,
+/// and the default model with it while it is focused. Stored and
 /// already-running conversations remain pinned: changing their model behind
 /// the user's back would rewrite conversation semantics, while a fresh chat
 /// has no history to preserve and otherwise begins with a known-bad
-/// provider/model mismatch.
-fn Model::align_fresh_conversation_with_provider(self : Model) -> Model {
-  let default_model = if self.default_model.matches_provider(self.api_provider) {
-    self.default_model
+/// provider/model mismatch. A retained draft on a background host is
+/// included: its cached settings arm Send as soon as it is reopened.
+fn Model::align_new_chats_with_provider(
+  self : Model,
+  channel : @interop.ChannelId,
+) -> Model {
+  guard self.device_state(channel) is Some(dev) &&
+    dev.host_settings.current
+    is Some({ endpoint: { provider, .. }, models, .. }) else {
+    return self
+  }
+  let model_aligned = (model : @deepseek.Model) => {
+    match provider {
+      // On a custom endpoint, only models configured in its saved entries are
+      // served; removed or unconfigured ones fall forward to a saved entry.
+      Custom => find_custom_model(models, model) is Some(_)
+      _ => model.matches_provider(provider)
+    }
+  }
+  let fallback = provider_default_model_for(provider, models)
+  let next = if channel == self.focused && !model_aligned(self.default_model) {
+    { ..self, default_model: fallback, }
   } else {
-    self.api_provider.default_model()
+    self
   }
-  let next = { ..self, default_model, }
-  guard next.composing_new_chat() &&
-    next.active_conversation() is Some(conv) &&
-    !conv.engine_model.matches_provider(next.api_provider) else {
-    return next
+  let new_chat_model = if model_aligned(next.default_model) {
+    next.default_model
+  } else {
+    fallback
   }
-  next.replace_conversation({ ..conv, engine_model: default_model, })
+  let conversations = next.conversations.map(conv => {
+    if conv.device == channel &&
+      !model_aligned(conv.engine_model) &&
+      next.conversation_is_new_chat(conv) {
+      { ..conv, engine_model: new_chat_model, }
+    } else {
+      conv
+    }
+  })
+  { ..next, conversations, }
 }
 
 ///|
-/// The reasoning preference for one model family. GLM's `ReasoningOff` wire
+/// The reasoning `conv`'s next operation runs with: its own when it has one,
+/// otherwise the page's preference for its model's family.
+fn Model::conversation_reasoning(
+  self : Model,
+  conv : Conversation,
+) -> @protocol.Thinking {
+  conv.reasoning.unwrap_or_else(() => self.reasoning_for(conv.engine_model))
+}
+
+///|
+/// The reasoning preference for one model family. GLM's `ThinkingOff` wire
 /// value is translated by the engine to its lowest supported effort (`low`).
 fn Model::reasoning_for(
   self : Model,
-  engine_model : EngineModel,
-) -> OpenSeekReasoning {
+  engine_model : @deepseek.Model,
+) -> @protocol.Thinking {
   match engine_model {
-    Glm53 | Glm53Flash => self.glm_reasoning
-    DsPro | DsFlash | Other(_) => self.openseek_reasoning
+    Glm(_) => self.glm_reasoning
+    Deepseek(_) | Kimi(_) | Custom(_, ..) => self.openseek_reasoning
   }
 }
 
 ///|
-/// Retain the highest host revision observed while one or more optimistic
-/// writes are outstanding. The body is applied only when the last write
-/// settles, preventing both stale rollback and mid-edit UI clobbering.
-fn Model::defer_host_settings(self : Model, settings : HostSettings) -> Model {
-  if settings.revision < self.host_settings_revision {
-    return self
+/// Apply `channel`'s newest deferred status once its optimistic writes no
+/// longer protect the form. For the focused host the settled mirror then
+/// decides the setup modal like any other snapshot — a deferred first
+/// snapshot (an optimistic write races it here) must be able to open the
+/// modal, not just retire it.
+fn Model::flush_host_settings(
+  self : Model,
+  channel : @interop.ChannelId,
+) -> Model {
+  guard self.device_state(channel) is Some(dev) else { return self }
+  let mirror = dev.host_settings
+  let next = if mirror.deferred is Some(settings) && mirror.accepts(settings) {
+    self.apply_host_settings(channel, settings)
+  } else {
+    self.map_host_settings(channel, mirror => { ..mirror, deferred: None, })
   }
-  let deferred = match self.deferred_host_settings {
-    Some(current) if current.revision > settings.revision => current
-    _ => settings
+  if channel == next.focused {
+    next.settle_api_setup()
+  } else {
+    next
   }
-  { ..self, deferred_host_settings: Some(deferred), }
-}
-
-///|
-/// Apply the newest deferred status once optimistic writes no longer protect
-/// the form. A lower revision is discarded; equal is deliberately accepted
-/// so a failed optimistic edit can be restored by an authoritative `get`.
-/// The settled mirror then decides the setup modal like any other snapshot —
-/// a deferred first snapshot (the legacy migration races it here) must be
-/// able to open the modal, not just retire it.
-fn Model::flush_host_settings(self : Model) -> Model {
-  let next = match self.deferred_host_settings {
-    Some(settings) if settings.revision >= self.host_settings_revision =>
-      self.apply_host_settings(settings)
-    _ => { ..self, deferred_host_settings: None, }
-  }
-  next.settle_api_setup()
 }
 
 ///|
 /// Whether the composer should carry the BYOK reminder — the durable surface
 /// once the setup modal was dismissed, because a greyed Send with no
 /// explanation anywhere in the UI is the state the modal exists to prevent.
-/// Gated on the loaded mirror so a reconnect's loading sentinel cannot flash
+/// Gated on the loaded mirror so a reconnect's loading mirror cannot flash
 /// it, and shown regardless of the dismissal: quiet must not mean lost.
 fn Model::api_setup_banner_visible(self : Model) -> Bool {
   self.bridge_state() is Connected &&
@@ -2925,15 +3506,26 @@ fn Model::api_setup_banner_visible(self : Model) -> Bool {
 }
 
 ///|
+/// Whether the Work composer should show the one-time privacy notice for the
+/// MoonBit 365 provider: only once the host is ready to send through MoonBit
+/// 365 and the user has not dismissed the notice on this profile.
+fn Model::moonbit365_privacy_notice_visible(self : Model) -> Bool {
+  self.bridge_state() is Connected &&
+  self.api_provider() is MoonBit365 &&
+  self.api_ready() &&
+  self.moonbit365_privacy_notice is Shown
+}
+
+///|
 /// The one rule for the API-setup modal, applied whenever the settings
 /// mirror settles: a usable endpoint retires the modal and re-arms the
 /// announcement for the next break; an explicit "Not now" holds until then;
-/// the Settings page stays modal-free (its guide already says what is
-/// missing); otherwise an unusable endpoint keeps the modal up — the key is
+/// Settings and Cloud stay modal-free; otherwise an unusable endpoint keeps
+/// the modal up — the key is
 /// the one thing SeekMoon cannot run without, so a dismissible toast is not
 /// loud enough.
 fn Model::settle_api_setup(self : Model) -> Model {
-  // The loading sentinel's neutral values are not a verdict on the endpoint;
+  // A loading mirror's neutral values are not a verdict on the endpoint;
   // a flush with nothing applied (a failed save before any snapshot) must
   // not announce them.
   guard self.host_settings_loaded() else { return self }
@@ -2943,7 +3535,9 @@ fn Model::settle_api_setup(self : Model) -> Model {
   let select_menu = if self.api_setup_open { None } else { self.select_menu }
   if self.api_ready() {
     { ..self, api_setup_open: false, api_setup_dismissed: false, select_menu, }
-  } else if self.api_setup_dismissed || self.screen is Settings {
+  } else if self.api_setup_dismissed ||
+    self.management_dialog is Some(Settings(_)) ||
+    self.cloud_selected() {
     { ..self, api_setup_open: false, select_menu, }
   } else {
     { ..self, api_setup_open: true, }
@@ -2951,15 +3545,19 @@ fn Model::settle_api_setup(self : Model) -> Model {
 }
 
 ///|
-/// Whether the configured endpoint is usable as it stands: the official
-/// endpoint needs a key stored on the host, and a custom endpoint needs a
-/// plausible URL. The credentials themselves live on the host; a start
-/// carries none.
+/// Whether the configured endpoint is usable as it stands: keyed providers
+/// need their own credential, and a custom endpoint needs a plausible URL.
+/// OpenRouter uses the same model selector as the official DeepSeek endpoint.
+/// The credentials themselves live on the host; a start carries none.
 fn Model::api_ready(self : Model) -> Bool {
-  match self.api_provider {
-    Deepseek => self.deepseek_key_saved
-    Glm => self.glm_key_saved
-    Custom => plausible_endpoint_url(self.custom_api_url)
+  self.host_settings() is Some(settings) && settings.endpoint.ready()
+}
+
+///|
+fn HostEndpoint::ready(self : HostEndpoint) -> Bool {
+  match self.provider {
+    Deepseek | MoonBit365 | Glm | OpenRouter => self.key_saved()
+    Custom => plausible_endpoint_url(self.config(Custom).api_url.unwrap_or(""))
   }
 }
 
@@ -2979,7 +3577,7 @@ fn plausible_endpoint_url(url : String) -> Bool {
 fn Model::settings_status(self : Model) -> Status {
   if self.api_ready() {
     Ready
-  } else if self.api_provider is (Deepseek | Glm) {
+  } else if self.api_provider() is (Deepseek | Glm | OpenRouter) {
     ApiKeyRequired
   } else {
     SetupRequired
@@ -2992,9 +3590,27 @@ fn Model::settings_status(self : Model) -> Status {
 /// the settings-derived readiness. Purely derived, so update handlers never
 /// have to keep a stored status in sync with settings changes.
 fn Model::display_status(self : Model) -> Status {
+  // A remote outage has one persistent composer notice; keep the topbar
+  // compact even after several retries instead of repeating a full error.
+  if !self.is_desktop &&
+    self.focused_device() is Some(device) &&
+    device.reconnect_failures > 0 {
+    return Reconnecting
+  }
   match self.bridge_state() {
     Connecting => WaitingBridge
     BridgeLost(message) => Unavailable(message)
+    HostIncompatible => {
+      let message = match self.focused {
+        Remote(id) => self.ssh_ui.host_errors.get(id)
+        Local => None
+      }
+      Unavailable(
+        message.unwrap_or_else(() => {
+          shell_text(self.locale, HostIncompatibleNotice)
+        }),
+      )
+    }
     // Onboarding has no conversation and therefore no run of its own; the
     // settings-derived readiness is the whole of what can be reported.
     Connected =>
@@ -3030,25 +3646,21 @@ fn Model::run_snapshot_frontier(
   self : Model,
   channel : @interop.ChannelId,
 ) -> Array[RunSnapshotFrontier] {
-  self.conversations
-  .filter(conv => conv.device == channel)
-  .map(conv => {
-    let state = match conv.run {
-      NoRun(..) => SnapshotIdle(last_run_id=conv.last_run_id)
-      Starting(submission_id~) => SnapshotStarting(submission_id~)
-      Open(run_id~, ..) => SnapshotOpen(run_id~)
+  [
+    for conv in self.conversations if conv.device == channel => {
+      let state = match conv.run {
+        NoRun(..) => SnapshotIdle(last_run_id=conv.last_run_id)
+        Starting(submission_id~) => SnapshotStarting(submission_id~)
+        Open(run_id~, ..) => SnapshotOpen(run_id~)
+      }
+      let initial_ids = [
+        ..if conv.pending_prompt is Some(pending) {
+          [pending.submission_id]
+        },
+      ]
+      { session: conv.session_id, state, initial_ids, }
     }
-    let initial_ids : Array[String] = []
-    if conv.pending_prompt is Some(pending) {
-      initial_ids.push(pending.submission_id)
-    }
-    {
-      session: conv.session_id,
-      state,
-      initial_ids,
-      pending_approval_id: conv.pending_approval.map(pending => pending.id),
-    }
-  })
+  ]
 }
 
 ///|
@@ -3248,9 +3860,11 @@ fn Model::with_archive_override(
   if !newly_retired {
     return model
   }
-  let composer_entry_retirements = model.composer_entry_retirements.copy()
-  composer_entry_retirements.push({ channel, session: key.session, })
-  { ..model, composer_entry_retirements, }
+  let composer_entry_changes = model.composer_entry_changes.copy()
+  composer_entry_changes.push(
+    @composer.Retire(@interop.Host({ channel, session: key.session, })),
+  )
+  { ..model, composer_entry_changes, }
 }
 
 ///|
@@ -3271,61 +3885,119 @@ fn Model::can_reload_transcript(self : Model, conv : Conversation) -> Bool {
     return true
   }
   match self.device_state(conv.device) {
-    Some(dev) => dev.sessions.iter().any(item => item.id == conv.session_id)
+    Some(dev) => dev.sessions.any(item => item.id == conv.session_id)
     None => false
   }
 }
 
 ///|
-/// The tier this conversation was last given, if the page still remembers
-/// one. `None` — never chosen, or dropped by the cap — leaves the caller to
-/// pick its own fallback: the page default usually, a live run's tier when
-/// the conversation is first seen through one.
-fn Model::remembered_model(
-  self : Model,
-  channel : @interop.ChannelId,
-  session : String,
-) -> EngineModel? {
-  let key = conversation_model_key(channel, session)
-  self.conversation_models
-  .iter()
-  .find_first(entry => entry.key == key)
-  .map(entry => entry.model)
+/// The model a stored session last ran on, as its record (`model.json`)
+/// reached this page through the sidebar listing.
+priv struct RecordedModel {
+  engine_model : @deepseek.Model
+  reasoning : @protocol.Thinking
 }
 
 ///|
-/// Remember a conversation's tier, moving it to the front so the cap drops
-/// whichever conversation the user has gone longest without choosing for.
-fn Model::remember_model(
+/// What the record of `session` in `project`'s store recorded it runs on:
+/// the live store's listing for a `LiveRecord`, the archived store's for an
+/// `ArchivedRecord`. Both qualifiers matter because one id can be listed in
+/// more than one store, and each record has its own `model.json`. `None` —
+/// a session that recorded no model, one this page has not listed, or a
+/// model name this build does not know — leaves the caller to pick its own
+/// fallback: the page default usually, a live run's tier when the
+/// conversation is first seen through one.
+fn Model::recorded_model(
   self : Model,
   channel : @interop.ChannelId,
   session : String,
-  model : EngineModel,
+  project : @common.Uri,
+  record : ConversationRecord,
+) -> RecordedModel? {
+  guard self.device_state(channel) is Some(dev) &&
+    (match record {
+      LiveRecord => dev.sessions
+      ArchivedRecord => dev.archived
+    })
+    .iter()
+    .find_first(item => item.id == session && item.workspace == project)
+    is Some({ model_settings: Some(settings), .. }) &&
+    parse_engine_model(settings.model) is Some(engine_model) else {
+    return None
+  }
+  Some({ engine_model, reasoning: settings.thinking, })
+}
+
+///|
+/// A fresh conversation for `record` of stored `session`, on the model that
+/// record recorded or else the page default.
+fn Model::stored_conversation(
+  self : Model,
+  channel : @interop.ChannelId,
+  session : String,
+  project : @common.Uri,
+  record : ConversationRecord,
+) -> Conversation {
+  let recorded = self.recorded_model(channel, session, project, record)
+  {
+    ..empty_conversation(
+      channel,
+      session,
+      project,
+      model=recorded
+        .map(recorded => recorded.engine_model)
+        .unwrap_or(self.default_model),
+      reasoning?=recorded.map(recorded => recorded.reasoning),
+    ),
+    record,
+  }
+}
+
+///|
+/// Who answers this conversation's permission questions.
+fn Model::approval_for(
+  self : Model,
+  channel : @interop.ChannelId,
+  session : String,
+) -> @protocol.OpenSeekApproval {
+  let key = conversation_storage_key(channel, session)
+  for (stored, mode) in self.conversation_approval_modes {
+    if stored == key {
+      return mode
+    }
+  }
+  ApprovalReview
+}
+
+///|
+/// Record who answers this conversation's permission questions.
+fn Model::with_approval(
+  self : Model,
+  channel : @interop.ChannelId,
+  session : String,
+  approval : @protocol.OpenSeekApproval,
 ) -> Model {
   {
     ..self,
-    conversation_models: remembered_with(
-      self.conversation_models,
-      conversation_model_key(channel, session),
-      model,
+    conversation_approval_modes: approvals_with(
+      self.conversation_approval_modes,
+      conversation_storage_key(channel, session),
+      approval,
     ),
   }
 }
 
 ///|
-/// Move one conversation to the front of a remembered list, dropping the
-/// least recently chosen once the cap is reached. Free-standing because the
-/// durable store folds the same way: a write merges into the rows already
-/// there rather than replacing them (see `save_conversation_model`).
-fn remembered_with(
-  entries : Array[StoredConversationModel],
+/// Merge one choice into the persisted list and keep the most recent choices.
+fn approvals_with(
+  rows : Array[(String, @protocol.OpenSeekApproval)],
   key : String,
-  model : EngineModel,
-) -> Array[StoredConversationModel] {
-  let merged : Array[StoredConversationModel] = [{ key, model, }]
-  for entry in entries {
-    if entry.key != key && merged.length() < ConversationModelsLimit {
-      merged.push(entry)
+  approval : @protocol.OpenSeekApproval,
+) -> Array[(String, @protocol.OpenSeekApproval)] {
+  let merged = if approval is ApprovalReview { [] } else { [(key, approval)] }
+  for row in rows {
+    if row.0 != key && merged.length() < ConversationApprovalsLimit {
+      merged.push(row)
     }
   }
   merged
@@ -3339,7 +4011,27 @@ fn remembered_with(
 /// screen has a workspace — the view forks here, and the onboarding branch is
 /// the only place with no conversation to render.
 fn Model::active_conversation(self : Model) -> Conversation? {
+  guard !self.cloud_selected() else { return None }
   self.find_conversation(self.focused, self.active_session)
+}
+
+///|
+/// The conversation the overview describes: the OpenSeek conversation on
+/// screen, while the overview is shown.
+fn Model::overview_conversation(self : Model) -> @interop.ConversationIdentity? {
+  if self.overview_open &&
+    self.screen is Chat &&
+    self.cloud_identity() is Some(owner) {
+    return Some(owner)
+  }
+  guard self.overview_open &&
+    self.screen is Chat &&
+    self.chat_column() is Transcript(conversation~, ..) else {
+    return None
+  }
+  Some(
+    Host({ channel: conversation.device, session: conversation.session_id, }),
+  )
 }
 
 ///|
@@ -3349,7 +4041,7 @@ fn Model::active_conversation(self : Model) -> Conversation? {
 /// to choose independently between `selected_conversation` and
 /// `active_session`.
 fn Model::conversation_selection(self : Model) -> ConversationSelection? {
-  match self.selected_conversation {
+  match self.host_selection() {
     Some(selected) => Some(selected)
     None =>
       self
@@ -3375,12 +4067,9 @@ fn Model::conversation_for_composer_action(
   self : Model,
   identity : ComposerActionIdentity,
 ) -> Conversation? {
-  let owner = identity.owner
-  for
-    index in identity.archive_generation..<self.composer_entry_retirements.length() {
-    if self.composer_entry_retirements[index] == owner {
-      return None
-    }
+  guard self.accepts_composer_action(identity) &&
+    identity.owner.host() is Some(owner) else {
+    return None
   }
   self.find_conversation(owner.channel, owner.session)
 }
@@ -3395,17 +4084,44 @@ fn Model::composing_new_chat(self : Model) -> Bool {
 }
 
 ///|
-/// The title switcher exists only while the visible OpenSeek draft still
+fn Model::codex_project_adoption_pending(self : Model) -> Bool {
+  self.codex_work_selected() &&
+  self.pending_project_adoption is Some(pending) &&
+  pending.channel == self.focused &&
+  pending.codex_draft is Some(id) &&
+  self.codex.active_id() == Some(id)
+}
+
+///|
+/// The title switcher exists only while the visible draft still
 /// belongs to a registered project. Keeping this predicate at the root lets
 /// rendering, event admission, and post-update menu cleanup share one rule.
 fn Model::can_choose_new_chat_project(self : Model) -> Bool {
-  guard self.screen is Chat &&
-    self.composing_new_chat() &&
-    self.active_conversation() is Some(conv) &&
+  if self.screen is Codex && self.codex.is_busy() {
+    return false
+  }
+  // The add reply and registry broadcast together own the next project.
+  // Keep this draft from starting another retarget before both have landed.
+  if self.screen is Codex && self.codex_project_adoption_pending() {
+    return false
+  }
+  guard self.new_chat_project() is Ok(Some(project)) &&
     self.focused_device() is Some(dev) else {
     return false
   }
-  dev.projects.contains(conv.project())
+  dev.projects.contains(project) && !dev.is_chat_workspace(project)
+}
+
+///|
+/// The visible unsent draft's project, independent of its execution engine.
+fn Model::new_chat_project(self : Model) -> Result[@common.Uri?, String] {
+  match self.screen {
+    Chat if self.composing_new_chat() =>
+      Ok(self.active_conversation().map(conv => conv.project()))
+    Codex if self.codex.composing_draft() =>
+      self.codex.draft_project(self.focused)
+    _ => Ok(None)
+  }
 }
 
 ///|
@@ -3415,24 +4131,35 @@ fn Model::conversation_is_new_chat(self : Model, conv : Conversation) -> Bool {
     return false
   }
   guard self.device_state(conv.device) is Some(dev) else { return true }
-  !dev.sessions
-  .iter()
-  .any(item => item.id == conv.session_id && item.workspace == conv.project())
+  !dev.sessions.any(item => {
+    item.id == conv.session_id && item.workspace == conv.project()
+  })
 }
 
 ///|
 /// Replace (or add) the entry sharing `conv`'s session id, copy-on-write —
-/// prior model snapshots keep their own conversations array.
+/// prior model snapshots keep their own conversations array. A turn that
+/// starts in the conversation on screen, from this client or another, locks
+/// its approval mode, so the approval menu closes with it.
 fn Model::replace_conversation(self : Model, conv : Conversation) -> Model {
+  let select_menu = if self.select_menu is Some(OpenSeekApprovalMenu) &&
+    conv.is_running() &&
+    self.active_conversation() is Some(active) &&
+    active.device == conv.device &&
+    active.session_id == conv.session_id {
+    None
+  } else {
+    self.select_menu
+  }
   let conversations = self.conversations.copy()
   for index, existing in conversations {
     if existing.device == conv.device && existing.session_id == conv.session_id {
       conversations[index] = conv
-      return { ..self, conversations, }
+      return { ..self, conversations, select_menu, }
     }
   }
   conversations.push(conv)
-  { ..self, conversations, }
+  { ..self, conversations, select_menu, }
 }
 
 ///|
@@ -3495,6 +4222,7 @@ fn Model::conversation_by_pending_steer(
 /// the current task supplies the identity and checkout needed by the host.
 /// Rendering and read acknowledgment must agree on whether it covers a chat.
 fn Model::file_panel_visible(self : Model) -> Bool {
+  (!self.cloud_selected() || file_ctx(self).cloud_files is Some(_)) &&
   self.right_panel_open &&
   (
     self.screen is Chat ||
@@ -3509,7 +4237,8 @@ fn Model::file_panel_visible(self : Model) -> Bool {
 ///|
 fn Model::transcript_is_visible(self : Model) -> Bool {
   self.window_focused &&
-  (self.screen is Chat || self.screen is Codex) &&
+  self.management_dialog is None &&
+  !(self.terminal_panel_visible() && self.terminal.is_maximized()) &&
   !(self.file_panel_visible() && (self.right_panel_expanded || self.narrow))
 }
 
@@ -3524,6 +4253,7 @@ fn Model::conversation_is_visible(
 ) -> Bool {
   self.transcript_is_visible() &&
   self.screen is Chat &&
+  !self.cloud_selected() &&
   channel == self.focused &&
   session_id == self.active_session
 }
@@ -3554,6 +4284,13 @@ fn Model::mark_visible_conversation_read(self : Model) -> Model {
   guard self.transcript_is_visible() else { return self }
   if self.screen is Codex {
     { ..self, codex: self.codex.mark_visible_read(), }
+  } else if self.cloud_selected() {
+    if self.cloud_identity() is Some(@interop.Cloud(account~, session~)) &&
+      self.cloud.user_id == Some(account) {
+      { ..self, cloud: self.cloud.mark_read(session), }
+    } else {
+      self
+    }
   } else {
     self.mark_conversation_read(self.focused, self.active_session)
   }
@@ -3587,16 +4324,16 @@ fn Model::activate(
     }
   }
   if !found {
-    conversations.push(
-      empty_conversation(
-        channel,
-        session_id,
-        project,
-        model=self
-          .remembered_model(channel, session_id)
-          .unwrap_or(self.default_model),
-      ),
+    let conv = self.stored_conversation(
+      channel,
+      session_id,
+      project,
+      LiveRecord,
     )
+    conversations.push({
+      ..conv,
+      system_prompt: self.draft_system_prompt(channel, conv.engine_model),
+    })
   }
   // Activating a conversation is also what moves the UI's focus to its
   // device — a no-op while the app runs a single channel.
@@ -3608,14 +4345,16 @@ fn Model::activate(
     .iter()
     .find_first(conv => conv.device == channel && conv.session_id == session_id)
     .map(conv => {
-      channel,
-      session: session_id,
-      workspace: conv.project(),
-      record: if conv.is_archived_read_only() {
-        ArchivedRecord
-      } else {
-        LiveRecord
-      },
+      HostSelection({
+        channel,
+        session: session_id,
+        workspace: conv.project(),
+        record: if conv.is_archived_read_only() {
+          ArchivedRecord
+        } else {
+          LiveRecord
+        },
+      })
     }),
     conversation_load_failure: None,
     conversations,
@@ -3646,7 +4385,7 @@ fn Model::activate(
 /// one the list cannot reach does not save the draft, it strands it — the
 /// conversation lives on in memory with no way back to it.
 fn Conversation::worth_keeping(self : Conversation) -> Bool {
-  self.has_begun() || !self.draft_empty()
+  self.has_begun() || self.draft_addressed || !self.draft_empty()
 }
 
 ///|
@@ -3675,16 +4414,19 @@ fn Conversation::is_archived_read_only(self : Conversation) -> Bool {
 fn Conversation::draft_empty(self : Conversation) -> Bool {
   self.task.is_blank() &&
   self.mentions.is_empty() &&
+  self.images.is_empty() &&
   !self.composer_draft_present &&
-  !(self.goal_edit is Some(edit) && !edit.draft.is_blank()) &&
-  self.goal_pending is None
+  self.pending_semantic_submission is None &&
+  !(self.controls.edit is Some(edit) && !edit.draft.is_blank()) &&
+  self.controls.pending is None &&
+  self.shell_commands.is_empty()
 }
 
 ///|
 /// Whether the draft can be submitted. Typed text and explicit mention chips
 /// are both prompt content; a mention-only draft sends its context envelope.
 fn Conversation::draft_sendable(self : Conversation) -> Bool {
-  !self.task.is_blank() || !self.mentions.is_empty()
+  !self.task.is_blank() || !self.mentions.is_empty() || !self.images.is_empty()
 }
 
 ///|
@@ -3699,7 +4441,7 @@ fn Conversation::draft_sendable(self : Conversation) -> Bool {
 /// commit is already in hand, so a goal marker among them sits *below* what
 /// the user just asked for — and under the watermark alone it would read as
 /// above it, and confirm the new request with an older record's answer.
-fn Conversation::durable_frontier(self : Conversation) -> Int {
+fn Conversation::durable_frontier(self : Conversation) -> Int32 {
   let mut frontier = self.watermark
   // Both buffering states, not just the live one: `begin_transcript_reload`
   // carries a failed read's buffer forward, so a marker held there is just as
@@ -3719,8 +4461,10 @@ fn Conversation::durable_frontier(self : Conversation) -> Int {
 ///|
 fn Conversation::has_begun(self : Conversation) -> Bool {
   self.is_running() ||
-  self.messages.length() > 0 ||
-  !self.pending_steers.is_empty()
+  !self.messages.is_empty() ||
+  !self.pending_steers.is_empty() ||
+  // A `!` command in flight is about to become transcript.
+  !self.shell_commands.is_empty()
 }
 
 ///|
@@ -3741,29 +4485,20 @@ fn Conversation::visible_subruns(self : Conversation) -> Array[@subrun.Lane] {
 }
 
 ///|
-/// What the run is doing right now, as one line docked above the composer.
-/// `None` between runs — an idle conversation reports nothing.
-///
-/// Purely derived from the run phase, like `display_status`, so no handler
-/// has to keep a stored line in sync. Before the first reasoning delta this
-/// only knows the current step. Once reasoning arrives, the transcript itself
-/// becomes the progress indicator while this heartbeat continues to report
-/// elapsed time.
-/// The open turn as the composer's heartbeat row needs it: facts only. The
-/// wording, the clock, and the tick that advances it belong to the composer,
-/// so a span that changes every second costs one component's render instead
-/// of reprojecting every component's input once a second.
-fn Conversation::run_heartbeat(self : Conversation) -> @composer.RunHeartbeat? {
-  let stage : @composer.RunStage = match self.run {
+/// Baseline progress from the run phase and its reported step. Neither an
+/// open run nor a step event is evidence of a live reasoning stream.
+fn Conversation::run_heartbeat(
+  self : Conversation,
+) -> @transcript.RunHeartbeat? {
+  let (stage, step) : (@transcript.RunStage, Int32?) = match self.run {
     NoRun(..) => return None
-    Starting(..) => Starting
-    Open(stage=Opened, ..) => Thinking
-    Open(stage=AtStep(Some(step)), ..) => AtStep(step)
-    Open(stage=AtStep(None), ..) => Working
-    Open(stage=Cancelling, ..) => Stopping
+    Starting(..) => (Starting, None)
+    Open(stage=Opened, ..) => (Working, None)
+    Open(stage=AtStep(step), ..) => (Working, step)
+    Open(stage=Cancelling, ..) => (Stopping, None)
   }
   // A pending retry replaces the step wording; a Stop already sent still wins.
-  let stage : @composer.RunStage = if self.turn.retrying is Some(retrying) &&
+  let stage : @transcript.RunStage = if self.turn.retrying is Some(retrying) &&
     !(stage is Stopping) {
     Retrying(
       attempt=retrying.attempt,
@@ -3775,6 +4510,7 @@ fn Conversation::run_heartbeat(self : Conversation) -> @composer.RunHeartbeat? {
   }
   Some({
     stage,
+    step,
     started_ms: self.run_started_ms,
     tokens: self.turn.usage_tokens,
   })
@@ -3786,30 +4522,9 @@ fn Conversation::clear_streams(self : Conversation) -> Conversation {
     ..self,
     turn: {
       ..self.turn,
-      streaming_response: None,
-      live_reasoning: None,
+      live: @engine_session.Stream::empty(),
       retrying: None,
     },
-  }
-}
-
-///|
-fn Conversation::clear_response(self : Conversation) -> Conversation {
-  { ..self, turn: { ..self.turn, streaming_response: None, }, }
-}
-
-///|
-fn Conversation::complete_reasoning(self : Conversation) -> Conversation {
-  match self.turn.live_reasoning {
-    Some(reasoning) if !reasoning.complete =>
-      {
-        ..self,
-        turn: {
-          ..self.turn,
-          live_reasoning: Some({ ..reasoning, complete: true, }),
-        },
-      }
-    _ => self
   }
 }
 
@@ -3818,7 +4533,7 @@ fn Model::allocate_submission_id(self : Model) -> (Model, String) {
   let sequence = self.submission_sequence + 1
   (
     { ..self, submission_sequence: sequence, },
-    self.page_namespace + "-submission-" + sequence.to_string(),
+    "\{self.page_namespace}-submission-\{sequence}",
   )
 }
 
@@ -3831,6 +4546,7 @@ fn Conversation::enqueue_steer(
   draft : String,
   mentions : Array[Mention],
   behavior : FollowupBehavior,
+  images~ : Array[@composer.Image] = [],
 ) -> Conversation {
   let pending_steers = self.pending_steers.copy()
   pending_steers.push({
@@ -3839,16 +4555,41 @@ fn Conversation::enqueue_steer(
     content,
     draft,
     mentions: mentions.copy(),
+    images,
     behavior,
   })
   let queued_inputs = if behavior is FollowupQueue {
     let queued_inputs = self.queued_inputs.copy()
-    queued_inputs.push({ id: submission_id, content, })
+    queued_inputs.push({ id: submission_id, content, images, })
     queued_inputs
   } else {
     self.queued_inputs
   }
   { ..self, pending_steers, queued_inputs, }
+}
+
+///|
+/// A queued draft stays locked until its save RPC settles, even if the run
+/// consumes the queued item in the meantime.
+#derive(Eq)
+priv enum QueueEdit {
+  Editing(id~ : String)
+  Saving(id~ : String, run_id~ : String, mentions~ : Array[Mention])
+  // Shell output replaced the editable draft, but the request still owns
+  // the save lock until its response arrives.
+  SavingDetached(id~ : String, run_id~ : String)
+}
+
+///|
+fn QueueEdit::id(self : QueueEdit) -> String {
+  match self {
+    Editing(id~) | Saving(id~, ..) | SavingDetached(id~, ..) => id
+  }
+}
+
+///|
+fn Conversation::saving_queue_edit(self : Conversation) -> Bool {
+  self.queue_edit is Some(Saving(..) | SavingDetached(..))
 }
 
 ///|
@@ -3864,10 +4605,11 @@ fn Conversation::remove_queued_input(
         {
           ..self,
           queued_inputs,
-          queue_edit_id: if self.queue_edit_id == Some(id) {
+          queue_edit: if self.queue_edit is Some(Editing(id=edit_id)) &&
+            edit_id == id {
             None
           } else {
-            self.queue_edit_id
+            self.queue_edit
           },
         },
         true,
@@ -3884,13 +4626,7 @@ fn Conversation::remove_queued_input(
 /// that window continues what was sent rather than reverting to what it was
 /// about to replace.
 fn Conversation::goal_draft_seed(self : Conversation) -> String {
-  match (self.goal_pending.map(pending => pending.request), self.goal) {
-    (Some(Setting(text)), _) => text
-    // A clear in flight is asking for nothing to stand, so it seeds nothing.
-    (Some(Clearing), _) => ""
-    (None, Some(goal)) => goal.text
-    (None, None) => ""
-  }
+  self.controls.seed()
 }
 
 ///|
@@ -3900,7 +4636,7 @@ fn Conversation::goal_draft_seed(self : Conversation) -> String {
 /// outcome appears. Prompts are not here — a prompt is sent once and the
 /// transcript shows what became of it.
 fn Conversation::awaits_durable_proof(self : Conversation) -> Bool {
-  self.goal_pending is Some(_)
+  self.controls.pending is Some(_)
 }
 
 ///|
@@ -3951,6 +4687,7 @@ fn Conversation::restore_submission(
   self : Conversation,
   draft : String,
   submitted_mentions : Array[Mention],
+  submitted_images : Array[@composer.Image],
 ) -> Conversation {
   let task = if self.task.is_empty() {
     draft
@@ -3959,11 +4696,8 @@ fn Conversation::restore_submission(
   } else {
     draft + "\n\n" + self.task
   }
-  let mentions = submitted_mentions.copy()
-  for mention in self.mentions {
-    mentions.push(mention)
-  }
-  { ..self, task, mentions, }
+  let mentions = [..submitted_mentions, ..self.mentions]
+  { ..self, task, mentions, images: [..submitted_images, ..self.images], }
 }
 
 ///|
@@ -3981,7 +4715,10 @@ fn Conversation::reject_steer(
       let pending_steers = self.pending_steers.copy()
       let _ = pending_steers.remove(index)
       let next = { ..self, pending_steers, }
-      return (next.restore_submission(input.draft, input.mentions), true)
+      return (
+        next.restore_submission(input.draft, input.mentions, input.images),
+        true,
+      )
     }
   }
   (self, false)
@@ -4003,6 +4740,7 @@ fn Conversation::reject_pending_prompt(
     { ..self, pending_prompt: None, }.restore_submission(
       pending.draft,
       pending.mentions,
+      pending.images,
     ),
     true,
   )
@@ -4062,7 +4800,7 @@ fn Conversation::forget_steers_for_run(
 /// an existing call row without increasing the array length.
 fn Conversation::apply_commit(
   self : Conversation,
-  sequence : Int,
+  sequence : Int32,
   item : @protocol.SessionItem,
   ts? : Double,
 ) -> (Bool, Conversation) {
@@ -4077,25 +4815,15 @@ fn Conversation::apply_commit(
   } else {
     None
   }
-  let goal = if goal_marker is Some(marker) {
-    @transcript.apply_goal_marker(self.goal, marker)
+  let controls = if goal_marker is Some(marker) {
+    self.controls.restore_goal(
+      @transcript.apply_goal_marker(self.controls.goal, marker),
+      [(sequence, marker)],
+    )
   } else {
-    self.goal
+    self.controls
   }
-  let conv = {
-    ..self,
-    messages,
-    goal,
-    // Settled by what this commit made the record say, not by whose command
-    // it was — see `GoalRequest::settled_by`.
-    goal_pending: if self.goal_pending is Some(pending) &&
-      goal_marker is Some(marker) &&
-      pending.request.settled_by(pending.since, [(sequence, marker)]) {
-      None
-    } else {
-      self.goal_pending
-    },
-  }
+  let conv = { ..self, controls, messages, }
   (changed, conv)
 }
 
@@ -4108,7 +4836,7 @@ fn Conversation::apply_commit(
 fn Model::begin_transcript_reload(
   self : Model,
   conv : Conversation,
-) -> (Model, Int?) {
+) -> (Model, Int32?) {
   let buffered : Array[BufferedCommit] = match conv.sync {
     Reloading(..) => return (self.replace_conversation(conv), None)
     Synced => []
@@ -4139,7 +4867,7 @@ fn Model::begin_transcript_reload(
 fn Model::ensure_transcript_reload_after_current(
   self : Model,
   conv : Conversation,
-) -> (Model, Int?) {
+) -> (Model, Int32?) {
   match conv.sync {
     Reloading(generation~, attempt~, buffered~, reload_after_current=false) =>
       (
@@ -4195,14 +4923,14 @@ fn Conversation::buffer_commit(
 /// unresolved snapshot buffer.
 fn Conversation::has_seen_durable_sequence(
   self : Conversation,
-  sequence : Int,
+  sequence : Int32,
 ) -> Bool {
   if sequence <= self.watermark {
     return true
   }
   match self.sync {
     Reloading(buffered~, ..) | ReloadFailed(buffered~, ..) =>
-      buffered.iter().any(commit => commit.sequence == sequence)
+      buffered.any(commit => commit.sequence == sequence)
     Synced => false
   }
 }
@@ -4216,9 +4944,9 @@ fn Conversation::has_seen_durable_sequence(
 fn Conversation::adopt_snapshot(
   self : Conversation,
   items : Array[@transcript.TranscriptItem],
-  watermark : Int,
+  watermark : Int32,
   goal~ : @transcript.GoalStanding?,
-  goal_markers~ : Array[(Int, @transcript.GoalMarker)],
+  goal_markers~ : Array[(Int32, @transcript.GoalMarker)],
 ) -> (Conversation, Bool) {
   let (generation, pending) = match self.sync {
     Reloading(generation~, buffered~, ..) => (generation, buffered.copy())
@@ -4227,25 +4955,8 @@ fn Conversation::adopt_snapshot(
   // Sequence order, whatever the arrival order was.
   pending.sort_by((a, b) => a.sequence - b.sequence)
   let reconciled = {
-    ..self
-    // The snapshot's reduced standing goal replaces the mirror wholesale;
-    // buffered commits newer than the snapshot fold on top below through
-    // `apply_commit`.
-    ,
-    goal,
-    // A complete durable read is as good a settling point as a marker: if
-    // the goal it reduces to is already what a request in flight asked
-    // for, that request has nothing left to wait for. This is what ends
-    // the wait after a delivery whose reply never came back — the reload
-    // that follows a reconnect answers the question the transport could
-    // not. A snapshot that does *not* show it settles nothing: the append
-    // may still be queued behind this read.
-    goal_pending: if self.goal_pending is Some(pending) &&
-      pending.request.settled_by(pending.since, goal_markers) {
-      None
-    } else {
-      self.goal_pending
-    },
+    ..self,
+    controls: self.controls.restore_goal(goal, goal_markers),
   }
   let mut conv : Conversation = {
     ..reconciled,
@@ -4299,6 +5010,7 @@ fn StatusKind::css(self : StatusKind) -> String {
 /// How a run ended, parsed from the engine's wire status. An unrecognized
 /// wire value survives as `Unknown` — a newer engine's statuses still get a
 /// label, they just fall on the cautious side of every typed split.
+#derive(Eq)
 priv enum RunOutcome {
   Completed
   ContextYield
@@ -4306,7 +5018,7 @@ priv enum RunOutcome {
   RunFailed
   MaxStepsExhausted
   Unknown(String)
-} derive(Eq)
+}
 
 ///|
 fn RunOutcome::parse(wire : String) -> RunOutcome {
@@ -4321,7 +5033,49 @@ fn RunOutcome::parse(wire : String) -> RunOutcome {
 }
 
 ///|
-fn RunOutcome::label(self : RunOutcome) -> String {
+fn RunOutcome::label(
+  self : RunOutcome,
+  locale~ : @i18n.Locale = English,
+) -> String {
+  match locale {
+    SimplifiedChinese =>
+      return match self {
+        Completed => "已完成"
+        ContextYield => "已达上下文上限"
+        Aborted => "已中止"
+        RunFailed => "失败"
+        MaxStepsExhausted => "已达最大步数"
+        Unknown(wire) => if wire.is_blank() { "已结束" } else { wire }
+      }
+    TraditionalChinese =>
+      return match self {
+        Completed => "已完成"
+        ContextYield => "已達上下文上限"
+        Aborted => "已中止"
+        RunFailed => "失敗"
+        MaxStepsExhausted => "已達最大步數"
+        Unknown(wire) => if wire.is_blank() { "已結束" } else { wire }
+      }
+    Japanese =>
+      return match self {
+        Completed => "完了"
+        ContextYield => "コンテキスト上限に到達"
+        Aborted => "中止済み"
+        RunFailed => "失敗"
+        MaxStepsExhausted => "最大ステップ数に到達"
+        Unknown(wire) => if wire.is_blank() { "終了済み" } else { wire }
+      }
+    English => ()
+    Spanish =>
+      return match self {
+        Completed => "Finalizado"
+        ContextYield => "Límite de contexto alcanzado"
+        Aborted => "Cancelado"
+        RunFailed => "Falló"
+        MaxStepsExhausted => "Máximo de pasos alcanzado"
+        Unknown(wire) => if wire.is_blank() { "Terminado" } else { wire }
+      }
+  }
   match self {
     Completed => "Finished"
     ContextYield => "Context limit reached"
@@ -4340,7 +5094,10 @@ fn RunOutcome::label(self : RunOutcome) -> String {
 /// its severity cannot drift from the state they describe.
 priv enum Status {
   WaitingBridge
+  Reconnecting
   Ready
+  Loading
+  ReadOnly
   SetupRequired
   ApiKeyRequired
   Starting
@@ -4348,7 +5105,7 @@ priv enum Status {
   Cancelling
   // The engine's 1-based step counter; `None` for an engine build that does
   // not number its steps.
-  Step(Int?)
+  Step(Int32?)
   Failed
   Errored
   Finished(RunOutcome)
@@ -4356,19 +5113,22 @@ priv enum Status {
 }
 
 ///|
-fn Status::label(self : Status) -> String {
+fn Status::label(self : Status, locale~ : @i18n.Locale = English) -> String {
   match self {
-    WaitingBridge => "Waiting for bridge"
-    Ready => "Ready"
-    SetupRequired => "Setup required"
-    ApiKeyRequired => "API key required"
-    Starting => "Starting"
-    Running => "Running"
-    Cancelling => "Cancelling"
-    Step(step) => if step is Some(step) { "Step \{step}" } else { "Step" }
-    Failed => "Failed"
-    Errored => "Error"
-    Finished(outcome) => outcome.label()
+    WaitingBridge => shell_text(locale, StatusWaitingBridge)
+    Reconnecting => shell_text(locale, StatusReconnecting)
+    Ready => shell_text(locale, StatusReady)
+    Loading => shell_text(locale, LoadingConversation)
+    ReadOnly => shell_text(locale, ArchivedReadOnly)
+    SetupRequired => shell_text(locale, StatusSetupRequired)
+    ApiKeyRequired => shell_text(locale, StatusApiKeyRequired)
+    Starting => shell_text(locale, StatusStarting)
+    Running => shell_text(locale, StatusRunning)
+    Cancelling => shell_text(locale, StatusCancelling)
+    Step(step) => shell_text(locale, StatusStep(step))
+    Failed => shell_text(locale, StatusFailed)
+    Errored => shell_text(locale, StatusErrored)
+    Finished(outcome) => outcome.label(locale~)
     Unavailable(message) => message
   }
 }
@@ -4376,7 +5136,7 @@ fn Status::label(self : Status) -> String {
 ///|
 fn Status::kind(self : Status) -> StatusKind {
   match self {
-    WaitingBridge => Neutral
+    WaitingBridge | Reconnecting | Loading | ReadOnly => Neutral
     Ready => Ok
     SetupRequired
     | ApiKeyRequired

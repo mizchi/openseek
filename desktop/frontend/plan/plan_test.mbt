@@ -6,15 +6,16 @@
 fn plan_call(
   id : String,
   arguments : String,
-  is_error? : Bool = false,
-  has_result? : Bool = true,
+  is_error~ : Bool = false,
+  has_result~ : Bool = true,
 ) -> @transcript.ToolCall {
   {
     call_id: id,
+    children: [],
     name: "plan",
     arguments: Some(arguments),
     outcome: if has_result {
-      Done(content="", is_error~, brief=None)
+      Done(content=Content([Text("")]), is_error~, brief=None)
     } else {
       Pending(output=None)
     },
@@ -27,9 +28,14 @@ fn plan_call(
 fn unpaired_result() -> @transcript.ToolCall {
   {
     call_id: "c9",
+    children: [],
     name: "plan",
     arguments: None,
-    outcome: Done(content="Plan updated.", is_error=false, brief=None),
+    outcome: Done(
+      content=Content([Text("Plan updated.")]),
+      is_error=false,
+      brief=None,
+    ),
   }
 }
 
@@ -125,9 +131,10 @@ test "classify names every state a plan call can be observed in" {
   assert_true(
     @plan.classify({
       call_id: "c1",
+      children: [],
       name: "shell",
       arguments: Some("{}"),
-      outcome: Done(content="", is_error=false, brief=None),
+      outcome: Done(content=Content([Text("")]), is_error=false, brief=None),
     })
     is None,
   )

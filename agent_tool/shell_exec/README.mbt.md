@@ -1,12 +1,12 @@
 # Shell Execution Model
 
-`bobzhang/openseek/agent_tool/shell_exec` is the shared execution model behind
-every shell command the agent runs: one process, one output owner, one status
-flag. It is the foundation the `shell`, `shell_output`, and `shell_stop` tools
-(and the `bgjobs` registry) are built on.
+`moonbitlang/openseek/agent_tool/shell_exec` is the shared execution model behind
+the agent's `mbtx` runs and background jobs: one process, one output owner, one
+status flag. `mbtx` starts a program directly; `job_output`, `job_stop`, and
+`job_wait` observe it through the `bgjobs` registry.
 
 The package deliberately contains no tool definitions and no policy about what
-commands may run — it only answers "what is a running shell command, who owns
+commands may run — it only answers "what is a running process, who owns
 its output, and how does it end".
 
 ## The One Idea
@@ -62,8 +62,9 @@ teardown cancels it) and starts a monitor task. The monitor's design point:
 **draining the pipe and awaiting the exit are decoupled.** Coupling them (read
 to EOF, then wait) hangs forever when the child exits but a descendant it
 spawned still holds the pipe open — so a concurrent reader drains bytes while
-`process.wait()` is the authoritative exit signal, followed by a short drain
-grace and a forced close.
+`process.wait()` observes the direct child's exit. After exit, an idle timeout
+bounds each pipe read. Spill-file writes complete outside that timeout. The
+monitor joins the reader before finalizing the output and publishing the result.
 
 Two output-limit watchdogs, two thresholds (plus a wall-clock lifetime kill:
 `kill_for_time_limit`, driven by the bgjobs reaper, records
@@ -88,7 +89,7 @@ so a command that daemonizes children can leave descendants running.
 
 ```mermaid
 flowchart TD
-  shell["agent_tool/shell\nforeground + detach-on-timeout"] --> exec
+  mbtx["agent_tool/mbtx\nforeground + automatic background handoff"] --> bgjobs
   bgjobs["agent_tool/bgjobs\nsession job registry"] --> exec
   exec["shell_exec.ShellExecution\n(process + status)"] --> sink["shell_exec.ShellOutputSink\n(memory head + spill file)"]
 ```

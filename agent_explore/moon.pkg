@@ -1,17 +1,17 @@
 import {
-  "bobzhang/openseek/agent_session",
-  "bobzhang/openseek/agent_kind",
-  "bobzhang/openseek/agent_tool",
-  "bobzhang/openseek/agent_tool/read",
-  "bobzhang/openseek/agent_tool/mbtx",
-  "bobzhang/openseek/deepseek",
+  "moonbitlang/openseek/agent_runtime",
+  "moonbitlang/openseek/agent_session",
+  "moonbitlang/openseek/agent_kind",
+  "moonbitlang/openseek/agent_tool",
+  "moonbitlang/openseek/agent_tool/mbtx",
+  "moonbitlang/openseek/deepseek",
   "moonbitlang/core/json",
 }
 
 import {
-  "moonbitlang/async",
-  "moonbitlang/async/http",
-  "moonbitlang/async/socket",
+  "moonbitlang/core/async",
+  "moonbitlang/core/async/http",
+  "moonbitlang/core/async/socket",
   "moonbitlang/core/json",
 } for "test"
 
@@ -22,3 +22,11 @@ dev_build(
 )
 
 supported_targets = "+wasm+native"
+
+options(
+  "allow-experimental-packages": [
+    "moonbitlang/core/async",
+    "moonbitlang/core/async/http",
+    "moonbitlang/core/async/socket",
+  ],
+)

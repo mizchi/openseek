@@ -95,14 +95,14 @@ struct CodeEditorWidget {
   /// Monotonic paint generation used by the internal `after_next_render`
   /// primitive. A waiter captures `render_generation + 1`, so a callback from
   /// an older layout transaction can never satisfy a newer render fence.
-  mut render_generation : Int
-  did_render : @base_common.Emitter[Int]
+  mut render_generation : Int32
+  did_render : @base_common.Emitter[Int32]
   mut pending_rendered : PendingRendered?
   mut scroll_dirty : Bool
   /// This editor's decoration `ownerId` (Monaco's per-widget editor id): the
   /// filter handed to `ViewModelDecorations` and the ownerId of the public
   /// `delta_decorations` API.
-  editor_id : Int
+  editor_id : Int32
   /// The per-editor contribution owner around the registry's sole concrete
   /// instance map, including its two-phase disposal lifecycle.
   contributions : EditorContributions
@@ -119,28 +119,30 @@ priv struct PendingRendered {
 /// the 1-based view line/columns to measure once rendered, plus the scroll-top
 /// band (`[start_scroll_top, stop_scroll_top]`) outside which an intervening
 /// vertical scroll cancels the request.
+#derive(Eq)
 priv enum CursorRevealScrollType {
   Smooth
   Immediate
-} derive(Eq)
+}
 
 ///|
 priv struct HorizontalRevealRangeRequest {
   minimal_reveal : Bool
-  view_line_number : Int
-  start_column : Int
-  end_column : Int
+  view_line_number : Int32
+  start_column : Int32
+  end_column : Int32
   start_scroll_top : Double
   stop_scroll_top : Double
   scroll_type : CursorRevealScrollType
 }
 
 ///|
+#derive(Debug)
 struct CodeEditorViewState {
   scroll_top : Double
   scroll_left : Double
   folding_state : @folding_browser.FoldingStateMemento?
-} derive(Debug)
+}
 
 ///|
 /// Creates a viewer instance. An omitted service bundle is created and owned
@@ -149,9 +151,9 @@ struct CodeEditorViewState {
 /// measure and patch.
 fn CodeEditorWidget::CodeEditorWidget(
   services? : CodeEditorServices,
-  options? : CodeEditorOptions = CodeEditorOptions::default(),
+  options~ : CodeEditorOptions = CodeEditorOptions::default(),
   initial_container? : @rdom.Element,
-  contributions? : CodeEditorContributionDescriptors = CodeEditorContributionDescriptors::standalone(),
+  contributions~ : CodeEditorContributionDescriptors = CodeEditorContributionDescriptors::standalone(),
 ) -> CodeEditorWidget {
   let (services, owns_services) = match services {
     Some(services) => (services, false)
@@ -221,6 +223,18 @@ fn CodeEditorWidget::CodeEditorWidget(
   // (`codeEditorWidget.ts:344` `this._contributions.initialize(...)`);
   // they live until `dispose` — `set_model` does not re-create them.
   editor_registry().instantiate_enabled(viewer, contributions)
+  viewer.add_lifetime_disposable(
+    services.localization.bind(_ => {
+      viewer.hide_context_menu()
+      viewer.hide_content_hover()
+      viewer.close_references_peek(restore_focus=false)
+      if viewer.agent_feedback_input_contribution().bind(c => c.widget)
+        is Some(widget) {
+        widget.refresh_labels()
+      }
+      viewer.rebuild_agent_feedback_widgets()
+    }),
+  )
   viewer.testing_registration = Some(
     @viewer_testing.register_viewer(viewer.get_id(), set_hidden_areas=(
       ranges,
@@ -236,7 +250,7 @@ fn CodeEditorWidget::CodeEditorWidget(
 /// production constructor always installs the clearable browser timeout.
 fn CodeEditorWidget::set_hover_host_for_test(
   self : CodeEditorWidget,
-  schedule : (() -> Unit, Int) -> @base_common.Disposable,
+  schedule : (() -> Unit, Int32) -> @base_common.Disposable,
   test_launch_async_task : (async () -> Unit noraise) -> Unit,
 ) -> Unit {
   match self.content_hover_contribution() {
@@ -306,14 +320,14 @@ fn CodeEditorWidget::cancel_render_frame(self : CodeEditorWidget) -> Unit {
 ///|
 /// Process-wide editor id counter (Monaco's per-widget editor id).
 priv struct EditorIdCounter {
-  mut value : Int
+  mut value : Int32
 }
 
 ///|
 let editor_id_counter : EditorIdCounter = { value: 0, }
 
 ///|
-fn next_editor_id() -> Int {
+fn next_editor_id() -> Int32 {
   editor_id_counter.value += 1
   editor_id_counter.value
 }
@@ -324,7 +338,7 @@ fn next_editor_id() -> Int {
 pub fn CodeEditorWidget::create(
   host : @rdom.Element,
   services? : CodeEditorServices,
-  options? : CodeEditorOptions = CodeEditorOptions::default(),
+  options~ : CodeEditorOptions = CodeEditorOptions::default(),
   contributions~ : CodeEditorContributionDescriptors,
 ) -> CodeEditorWidget {
   // `EditorConfiguration` constructs its `ElementSizeObserver` before model
@@ -507,6 +521,7 @@ pub fn CodeEditorWidget::update_options(
   end_view_event_batch(event_batch)
   self.emit_layout_change_if_needed(previous_configuration.layout)
   self.refresh_managed_overview_rulers()
+  self.code_lens_on_configuration_changed(previous)
   self.schedule_render()
 }
 
@@ -548,6 +563,7 @@ fn CodeEditorWidget::attach(
   let placeholder = PlaceholderDom(self.configuration.snapshot().options.theme)
   host.append_child(placeholder.root.as_node())
   self.mount = Mounted(MountedViewer(host, placeholder))
+  self.apply_code_lens_style_and_height()
   // Public construction is synchronous: the returned CodeEditorWidget already reports
   // the host client box even when it has no model and before any animation
   // frame. The constructor supplied the same fact before contributions; this
@@ -675,6 +691,7 @@ pub fn CodeEditorWidget::handle_initialized(self : CodeEditorWidget) -> Unit {
 /// and hand back the outgoing model for the owner-id decoration sweep.
 fn CodeEditorWidget::detach_model(self : CodeEditorWidget) -> @model.TextModel? {
   guard self.model_slot.current is Some(_) else { return None }
+  self.clear_code_lens_model_state()
   self.close_definition_peek(restore_focus=false)
   guard self.model_slot.invalidate_current_for_detach() is Some(model_data) else {
     return None

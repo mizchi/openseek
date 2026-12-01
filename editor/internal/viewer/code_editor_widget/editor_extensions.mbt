@@ -45,16 +45,17 @@ priv enum EditorContributionInstance {
   ContentHover(ContentHoverContributionState)
   Folding(@folding_browser.FoldingController)
   AgentFeedbackInput(
-    @agent_feedback_browser.AgentFeedbackEditorInputContribution
+    @agent_feedback_browser.AgentFeedbackEditorInputContribution,
   )
   AgentFeedbackWidget(
-    @agent_feedback_browser.AgentFeedbackEditorWidgetContribution
+    @agent_feedback_browser.AgentFeedbackEditorWidgetContribution,
   )
   QuickDiff(QuickDiffContributionState)
   MarkdownComments(MarkdownCommentContributionState)
   ContextMenu(ContextMenuContributionState)
   Definition(DefinitionContributionState)
   References(ReferencesContributionState)
+  CodeLens(CodeLensContributionState)
 }
 
 ///|
@@ -65,7 +66,7 @@ priv struct ContentHoverContributionState {
   controller : @hover_browser.ContentHoverController
   mut widget : @hover_browser.ContentHoverWidget?
   mut widget_view : @hover.HoverWidgetView?
-  mut schedule_timeout : (() -> Unit, Int) -> @base_common.Disposable
+  mut schedule_timeout : (() -> Unit, Int32) -> @base_common.Disposable
   mut launch_async_task : (async () -> Unit noraise) -> Unit
 }
 
@@ -125,11 +126,12 @@ fn QuickDiffContributionState::QuickDiffContributionState(
 /// makes typed lookup unavailable after teardown. `ContributionDisposing`
 /// remains readable so synchronous feature cleanup can use central accessors
 /// while the complete map is still installed.
+#derive(Eq)
 priv enum EditorContributionLifecycle {
   ContributionLive
   ContributionDisposing
   ContributionDisposed
-} derive(Eq)
+}
 
 ///|
 /// One live row in Monaco `CodeEditorContributions._instances`. `listeners`
@@ -219,6 +221,13 @@ fn EditorContributionEntry::dispose(
       }
       self.listeners.clear()
     }
+    CodeLens(state) => {
+      state.dispose(viewer)
+      for listener in self.listeners {
+        listener.dispose()
+      }
+      self.listeners.clear()
+    }
   }
   self.lifecycle = ContributionDisposed
 }
@@ -227,11 +236,12 @@ fn EditorContributionEntry::dispose(
 /// Wrapper lifecycle separates ordered contribution behavior disposal from
 /// the later retained browser-resource cleanup. The sole instance map remains
 /// allocated but is not lookuppable while disposal is between those phases.
+#derive(Eq)
 priv enum EditorContributionsLifecycle {
   ContributionsLive
   ContributionsDisposing
   ContributionsDisposed
-} derive(Eq)
+}
 
 ///|
 /// Monaco `CodeEditorContributions._instances`: the sole per-CodeEditorWidget concrete
@@ -346,9 +356,10 @@ fn EditorContributionDescription::EditorContributionDescription(
 
 ///|
 /// The closed editor-context menu id supported by the command registry.
+#derive(Eq)
 priv enum EditorMenuId {
   EditorContext
-} derive(Eq)
+}
 
 ///|
 /// One command placement in a menu group. The live command precondition is
@@ -364,7 +375,7 @@ priv struct EditorMenuPlacement {
 priv struct ResolvedEditorMenuCandidate {
   group : String
   order : Double
-  registration_order : Int
+  registration_order : Int32
   entry : @contextmenu_browser.ContextMenuEntry
 }
 
@@ -378,7 +389,7 @@ priv struct EditorCommand {
   title : String
   menu_keybinding_label : String?
   menu_placements : Array[EditorMenuPlacement]
-  registration_order : Int
+  registration_order : Int32
   precondition : (CodeEditorWidget) -> Bool
   run : (CodeEditorWidget) -> Unit
 }
@@ -466,10 +477,10 @@ fn EditorContributionRegistry::register_editor_command(
   precondition : (CodeEditorWidget) -> Bool,
   run : (CodeEditorWidget) -> Unit,
   keybindings : Array[(String, Bool, Bool)],
-  shift_keybindings? : Array[(String, Bool, Bool)] = [],
+  shift_keybindings~ : Array[(String, Bool, Bool)] = [],
   title? : String,
   menu_keybinding_label? : String,
-  menu_placements? : Array[EditorMenuPlacement] = [],
+  menu_placements~ : Array[EditorMenuPlacement] = [],
 ) -> Unit {
   let command : EditorCommand = {
     id,
@@ -481,8 +492,7 @@ fn EditorContributionRegistry::register_editor_command(
     run,
   }
   self.commands.set(command.id, RegisteredEditor(command))
-  for binding in keybindings {
-    let (key, alt, ctrl_cmd) = binding
+  for (key, alt, ctrl_cmd) in keybindings {
     self.keybindings.push({
       key,
       alt,
@@ -492,8 +502,7 @@ fn EditorContributionRegistry::register_editor_command(
       when: precondition,
     })
   }
-  for binding in shift_keybindings {
-    let (key, alt, ctrl_cmd) = binding
+  for (key, alt, ctrl_cmd) in shift_keybindings {
     self.keybindings.push({
       key,
       alt,
@@ -525,7 +534,19 @@ fn EditorContributionRegistry::resolve_editor_menu(
               registration_order: command.registration_order,
               entry: ContextMenuAction(
                 id=command.id,
-                label=command.title,
+                label=match command.id {
+                  "editor.action.revealDefinition" =>
+                    viewer.services.localization.text(GoDefinition)
+                  "editor.action.peekDefinition" =>
+                    viewer.services.localization.text(PeekDefinition)
+                  "editor.action.goToReferences" =>
+                    viewer.services.localization.text(GoReferences)
+                  "editor.action.referenceSearch.trigger" =>
+                    viewer.services.localization.text(PeekReferences)
+                  "editor.action.showContextMenu" =>
+                    viewer.services.localization.text(ShowContextMenu)
+                  _ => command.title
+                },
                 keybinding_label=command.menu_keybinding_label,
               ),
             })
@@ -553,7 +574,7 @@ fn EditorContributionRegistry::resolve_editor_menu(
 fn compare_resolved_editor_menu_candidate(
   left : ResolvedEditorMenuCandidate,
   right : ResolvedEditorMenuCandidate,
-) -> Int {
+) -> Int32 {
   let group_order = @base_common.compare(left.group, right.group)
   if group_order != 0 {
     group_order
@@ -576,11 +597,10 @@ fn EditorContributionRegistry::register_core_editor_command(
   command : CoreEditorCommand,
   keybinding_when : (CodeEditorWidget) -> Bool,
   keybindings : Array[(String, Bool, Bool)],
-  shift_keybindings? : Array[(String, Bool, Bool)] = [],
+  shift_keybindings~ : Array[(String, Bool, Bool)] = [],
 ) -> Unit {
   self.commands.set(command.id, RegisteredCore(command))
-  for binding in keybindings {
-    let (key, alt, ctrl_cmd) = binding
+  for (key, alt, ctrl_cmd) in keybindings {
     self.keybindings.push({
       key,
       alt,
@@ -590,8 +610,7 @@ fn EditorContributionRegistry::register_core_editor_command(
       when: keybinding_when,
     })
   }
-  for binding in shift_keybindings {
-    let (key, alt, ctrl_cmd) = binding
+  for (key, alt, ctrl_cmd) in shift_keybindings {
     self.keybindings.push({
       key,
       alt,
@@ -761,6 +780,7 @@ fn editor_registry() -> EditorContributionRegistry {
       register_context_menu_contribution(registry)
       register_definition_contribution(registry)
       register_references_contribution(registry)
+      register_code_lens_contribution(registry)
       register_cursor_navigation_commands(registry)
       editor_registry_holder.registry = Some(registry)
       registry

@@ -19,23 +19,32 @@ pub(all) struct Actions {
 ///|
 /// The panel body. Always rendered — CSS shows it only while its tab is
 /// active — so the right panel's child order stays structural.
-pub fn panel(runs : Array[Run], actions : Actions) -> @html.Html {
+pub fn panel(
+  locale~ : @i18n.Locale = English,
+  runs : Array[Run],
+  actions : Actions,
+) -> @html.Html {
   if runs.is_empty() {
     return @html.div(class="workflow-panel workflow-panel-empty", [
-      @html.p(
-        class="workflow-empty",
-        "No workflows in this conversation yet. A snippet that sets `subrun: true` and runs a workflow will appear here, with a row per subagent.",
-      ),
+      @html.p(class="workflow-empty", ui(locale, EmptyWorkflows)),
     ])
   }
   // Newest run first: the one a reader is most likely watching.
   let ordered = runs.copy()
   ordered.rev_in_place()
-  @html.div(class="workflow-panel", ordered.map(run => run_view(run, actions)))
+  @html.div(
+    class="workflow-panel",
+    attrs=@action_menu.content_attrs("workflow"),
+    ordered.map(run => run_view(locale~, run, actions)),
+  )
 }
 
 ///|
-fn run_view(run : Run, actions : Actions) -> @html.Html {
+fn run_view(
+  locale~ : @i18n.Locale = English,
+  run : Run,
+  actions : Actions,
+) -> @html.Html {
   let rows = run.ordered_rows()
   let running = run.running()
   let state = if run.closed {
@@ -47,48 +56,150 @@ fn run_view(run : Run, actions : Actions) -> @html.Html {
   }
   let summary : Array[@html.Html] = [
     @html.span(class="workflow-run-id", run.id),
-    @html.span(class="workflow-run-state workflow-run-state-\{state}", state),
+    @html.span(
+      class="workflow-run-state workflow-run-state-\{state}",
+      match locale {
+        SimplifiedChinese =>
+          if run.closed {
+            "已结束"
+          } else if running > 0 {
+            "运行中"
+          } else {
+            "未结束"
+          }
+        TraditionalChinese =>
+          if run.closed {
+            "已結束"
+          } else if running > 0 {
+            "執行中"
+          } else {
+            "未結束"
+          }
+        Japanese =>
+          if run.closed {
+            "終了済み"
+          } else if running > 0 {
+            "実行中"
+          } else {
+            "未終了"
+          }
+        English => state
+        Spanish =>
+          if run.closed {
+            "finalizado"
+          } else if running > 0 {
+            "en ejecución"
+          } else {
+            "abierto"
+          }
+      },
+    ),
     @html.span(
       class="workflow-run-count",
-      "\{rows.length()} of \{run.child_count} subagent\{plural(rows.length())}",
+      match locale {
+        SimplifiedChinese => "子智能体 \{rows.length()}/\{run.child_count}"
+        TraditionalChinese =>
+          "子代理程式 \{rows.length()}/\{run.child_count}"
+        Japanese =>
+          "サブエージェント \{rows.length()}/\{run.child_count}"
+        English =>
+          "\{rows.length()} of \{run.child_count} subagent\{plural(rows.length())}"
+        Spanish =>
+          if run.child_count == 1 {
+            "\{rows.length()} de \{run.child_count} subagente"
+          } else {
+            "\{rows.length()} de \{run.child_count} subagentes"
+          }
+      },
     ),
   ]
+  // With a child's spend unknown, the totals are a floor, and say so.
+  let unaccounted = run.unaccounted()
+  let floor = if unaccounted > 0 { "≥ " } else { "" }
   if run.tokens() > 0 {
     summary.push(
       @html.span(
         class="workflow-run-tokens",
-        "\{@labels.compact_count(run.tokens())} tok",
+        "\{floor}\{@labels.compact_count(run.tokens())} tok",
       ),
     )
   }
   if run.cost_usd() is Some(cost) {
-    summary.push(@html.span(class="workflow-run-cost", money(cost)))
+    summary.push(
+      @html.span(class="workflow-run-cost", "\{floor}\{money(cost)}"),
+    )
+  }
+  if unaccounted > 0 {
+    summary.push(
+      @html.span(
+        class="workflow-run-unaccounted",
+        match locale {
+          SimplifiedChinese => "\{unaccounted} 个用量未知"
+          TraditionalChinese => "\{unaccounted} 個用量未知"
+          Japanese => "使用量不明 \{unaccounted} 件"
+          English => "\{unaccounted} with usage unknown"
+          Spanish => "\{unaccounted} con uso desconocido"
+        },
+      ),
+    )
   }
   @html.section(class="workflow-run workflow-run-\{state}", [
     @html.header(class="workflow-run-head", summary),
     @html.div(
       class="workflow-rows",
-      rows.map(row => row_view(row, closed=run.closed, actions)),
+      rows.map(row => row_view(locale~, row, closed=run.closed, actions)),
     ),
   ])
 }
 
 ///|
-fn row_view(row : Row, closed~ : Bool, actions : Actions) -> @html.Html {
-  let (status, status_class) = row_status(row, closed~)
+fn row_view(
+  locale~ : @i18n.Locale = English,
+  row : Row,
+  closed~ : Bool,
+  actions : Actions,
+) -> @html.Html {
+  let (status, status_class) = row_status(locale~, row, closed~)
   let detail : Array[@html.Html] = []
   if row.phase is Some(phase) {
     detail.push(@html.span(class="workflow-row-phase", phase))
   }
-  if row.steps > 0 {
+  // Counts that are not the child's own account are not shown as if they
+  // were: its row says the usage is unknown, and why on hover.
+  if row.unaccounted is Some(reason) {
+    detail.push(
+      @html.span(
+        class="workflow-row-unaccounted",
+        title=reason,
+        match locale {
+          SimplifiedChinese => "用量未知"
+          TraditionalChinese => "用量未知"
+          Japanese => "使用量不明"
+          English => "usage unknown"
+          Spanish => "uso desconocido"
+        },
+      ),
+    )
+  } else if row.steps > 0 {
     detail.push(
       @html.span(
         class="workflow-row-steps",
-        "\{row.steps} step\{plural(row.steps)}",
+        match locale {
+          SimplifiedChinese => "\{row.steps} 步"
+          TraditionalChinese => "\{row.steps} 步"
+          Japanese => "\{row.steps} ステップ"
+          English => "\{row.steps} step\{plural(row.steps)}"
+          Spanish =>
+            if row.steps == 1 {
+              "\{row.steps} paso"
+            } else {
+              "\{row.steps} pasos"
+            }
+        },
       ),
     )
   }
-  if row.tokens > 0 {
+  if row.unaccounted is None && row.tokens > 0 {
     detail.push(
       @html.span(
         class="workflow-row-tokens",
@@ -101,13 +212,22 @@ fn row_view(row : Row, closed~ : Bool, actions : Actions) -> @html.Html {
   }
   if row.started_at is Some(started) && row.finished_at is Some(finished) {
     detail.push(
-      @html.span(class="workflow-row-duration", duration(finished - started)),
+      @html.span(
+        class="workflow-row-duration",
+        @labels.duration(finished - started),
+      ),
     )
   }
   let label = if row.label.is_empty() { row.child } else { row.label }
   @html.button(
     class="workflow-row workflow-row-\{status_class}",
-    title="Open \{row.child}",
+    title=match locale {
+      SimplifiedChinese => "打开 \{row.child}"
+      TraditionalChinese => "開啟 \{row.child}"
+      Japanese => "\{row.child} を開く"
+      English => "Open \{row.child}"
+      Spanish => "Abrir \{row.child}"
+    },
     on_click=(actions.open_child)(row.child),
     [
       @html.span(class="workflow-row-mark", ""),
@@ -120,7 +240,7 @@ fn row_view(row : Row, closed~ : Bool, actions : Actions) -> @html.Html {
 }
 
 ///|
-fn plural(n : Int) -> String {
+fn plural(n : Int32) -> String {
   if n == 1 {
     ""
   } else {
@@ -138,17 +258,4 @@ fn money(cost : Double) -> String {
   let rest = cents % 100
   let rest = if rest < 10 { "0\{rest}" } else { "\{rest}" }
   "$\{dollars}.\{rest}"
-}
-
-///|
-/// A wall-clock span in the unit a reader thinks in.
-fn duration(ms : Double) -> String {
-  let seconds = (ms / 1000.0).to_int()
-  if seconds < 60 {
-    "\{seconds}s"
-  } else if seconds < 3600 {
-    "\{seconds / 60}m \{seconds % 60}s"
-  } else {
-    "\{seconds / 3600}h \{seconds % 3600 / 60}m"
-  }
 }

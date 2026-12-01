@@ -30,9 +30,9 @@ export default defineConfig({
     viewport: { width: 1440, height: 900 },
   },
   webServer: {
-    // The shell lives at the repository root because viz_server serves it
+    // The shell lives at the repository root because the inspect server serves it
     // directly. The test still builds and owns the cmd/viz_app bundle here.
-    command: `python3 -m http.server ${serverPort} --bind 127.0.0.1 --directory ../../..`,
+    command: `moon run ../../../scripts/serve-static.mbtx ../../.. ${serverPort}`,
     url: `${baseURL}/web/index.html`,
     reuseExistingServer: Boolean(configuredBaseURL) || !isCI,
     timeout: 60_000,

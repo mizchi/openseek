@@ -1,56 +1,61 @@
 ///|
 /// One rendered code line and its exact relationship to the original Markdown
 /// snapshot. Ranges and mapped offsets are zero-based UTF-16 coordinates.
+#derive(Eq, Debug)
 pub struct MarkdownCodeLine {
   displayed_text : String
-  source_line_number : Int
+  source_line_number : Int32
   source_range : @common.OffsetRange
-  priv displayed_boundary_to_source_offset : Array[Int?]
-} derive(Eq, Debug)
+  priv displayed_boundary_to_source_offset : Array[Int32?]
+}
 
 ///|
 /// One line-local displayed range produced by projecting an original source
 /// range into a Markdown code block.
+#derive(Eq, Debug)
 pub struct MarkdownProjectedCodeRange {
-  line_index : Int
+  line_index : Int32
   displayed_range : @common.OffsetRange
-} derive(Eq, Debug)
+}
 
 ///|
 /// One source-bearing Markdown block in document order. Container and child
 /// anchors may overlap; the stable index distinguishes equal-looking blocks.
-/// A rendered ordinal assumes each code override follows the current
-/// package-owned contract of producing exactly one root element.
+/// Parse-local IDs are used only while collecting and rendering the blocks.
+/// A container and its only child may share an ID and the same source range.
+/// Root elements are retained separately for section folding.
+#derive(Eq, Debug)
 pub struct MarkdownBlockAnchor {
-  index : Int
+  index : Int32
   source_range : @common.OffsetRange
-  rendered_element_index : Int?
+  is_root_element : Bool
   /// The ATX or setext heading level for a heading anchor, otherwise `None`.
   /// Retained during the one parse that produces the HTML and this projection,
   /// so section structure cannot describe a different parse than the document.
-  priv heading_level : Int?
+  priv heading_level : Int32?
   /// The heading's rendered plain text, taken from the parsed inline tree in
   /// that same pass. This is the identity fold-state reconciliation compares,
   /// so `# *Title*` and `# Title` are the same heading and a multi-line setext
   /// heading keeps all of its words. Reading it back out of the source string
   /// instead would re-derive markup rules the parser already applied.
   priv heading_text : String?
-} derive(Eq, Debug)
+}
 
 ///|
 /// DOM-free source projection for one parsed Markdown document.
+#derive(Eq, Debug)
 pub struct MarkdownDocumentProjection {
   block_anchors : Array[MarkdownBlockAnchor]
   code_blocks : Array[MarkdownCodeBlock]
-} derive(Eq, Debug)
+}
 
 ///|
 /// Returns the original snapshot offset at one displayed UTF-16 boundary.
 /// Synthetic cmark padding and out-of-range boundaries return `None`.
 pub fn MarkdownCodeLine::source_offset_at_displayed_boundary(
   self : MarkdownCodeLine,
-  displayed_boundary : Int,
-) -> Int? {
+  displayed_boundary : Int32,
+) -> Int32? {
   guard displayed_boundary >= 0 &&
     displayed_boundary < self.displayed_boundary_to_source_offset.length() else {
     return None
@@ -63,10 +68,10 @@ pub fn MarkdownCodeLine::source_offset_at_displayed_boundary(
 /// offset, including the boundary after the final source code unit.
 fn MarkdownCodeLine::displayed_boundary_at_source_offset(
   self : MarkdownCodeLine,
-  source_offset : Int,
-) -> Int? {
+  source_offset : Int32,
+) -> Int32? {
   for displayed_boundary, mapped in self.displayed_boundary_to_source_offset {
-    if mapped == Some(source_offset) {
+    if mapped is Some(offset) && offset == source_offset {
       return Some(displayed_boundary)
     }
   }
@@ -125,15 +130,22 @@ fn empty_markdown_document_projection() -> MarkdownDocumentProjection {
 priv struct MarkdownProjectionBuilder {
   block_anchors : Array[MarkdownBlockAnchor]
   code_blocks : Array[MarkdownCodeBlock]
+  code_blocks_by_id : Map[Int32, MarkdownCodeBlock]
 }
 
 ///|
-fn markdown_document_projection(doc : @cmark.Doc) -> MarkdownDocumentProjection {
+/// Collects source facts and identities for the same parsed document that the
+/// renderer consumes.
+fn markdown_document_projection(
+  doc : @cmark.Doc,
+  source_mapping~ : Bool,
+) -> (MarkdownDocumentProjection, Map[Int32, MarkdownCodeBlock]) {
   let builder : MarkdownProjectionBuilder = {
     block_anchors: [],
     code_blocks: [],
+    code_blocks_by_id: Map([]),
   }
-  let rendered_element_indices = markdown_rendered_element_indices(doc)
+  let root_element_ids = markdown_root_element_ids(doc, source_mapping~)
   let folder = @cmark.Folder::new(block=fn(
     folder,
     builder : MarkdownProjectionBuilder,
@@ -141,13 +153,14 @@ fn markdown_document_projection(doc : @cmark.Doc) -> MarkdownDocumentProjection 
   ) {
     if markdown_block_has_anchor(block) &&
       markdown_offset_range(block.meta().loc) is Some(source_range) {
+      // cmark may share one Meta between a container and its only child.
+      // Only the outer occurrence is a root element for section folding.
+      let is_root_element = root_element_ids.contains(block.meta().id)
+      root_element_ids.remove(block.meta().id)
       builder.block_anchors.push({
         index: builder.block_anchors.length(),
         source_range,
-        rendered_element_index: markdown_take_rendered_element_index(
-          rendered_element_indices,
-          block.meta().id,
-        ),
+        is_root_element,
         heading_level: markdown_block_heading_level(block),
         heading_text: markdown_block_heading_text(block),
       })
@@ -157,26 +170,32 @@ fn markdown_document_projection(doc : @cmark.Doc) -> MarkdownDocumentProjection 
         node.v,
         node.meta.loc,
         builder.code_blocks.length(),
+        node_id=if source_mapping { Some(node.meta.id) } else { None },
       )
       is Some(code_block) {
       builder.code_blocks.push(code_block)
+      builder.code_blocks_by_id[node.meta.id] = code_block
     }
     @cmark.Folder::none(folder, builder, block)
   })
   let _ = folder.fold_doc(builder, doc) catch {
-    _ => return empty_markdown_document_projection()
+    _ => return (empty_markdown_document_projection(), Map([]))
   }
-  { block_anchors: builder.block_anchors, code_blocks: builder.code_blocks, }
+  (
+    { block_anchors: builder.block_anchors, code_blocks: builder.code_blocks, },
+    builder.code_blocks_by_id,
+  )
 }
 
 ///|
-fn markdown_rendered_element_indices(doc : @cmark.Doc) -> Array[(Int, Int)] {
-  let result : Array[(Int, Int)] = []
-  let mut rendered_element_index = 0
+fn markdown_root_element_ids(
+  doc : @cmark.Doc,
+  source_mapping~ : Bool,
+) -> Set[Int32] {
+  let result : Set[Int32] = Set([])
   let add = fn(block : @cmark.Block) {
-    if markdown_block_renders_one_root_element(block) {
-      result.push((block.meta().id, rendered_element_index))
-      rendered_element_index += 1
+    if markdown_block_renders_one_root_element(block, source_mapping~) {
+      result.insert(block.meta().id)
     }
   }
   match doc.block {
@@ -193,7 +212,7 @@ fn markdown_rendered_element_indices(doc : @cmark.Doc) -> Array[(Int, Int)] {
 /// The heading level for a heading block, otherwise `None`. ATX and setext
 /// headings are indistinguishable here on purpose: section structure depends on
 /// the level, not on how the level was spelled.
-fn markdown_block_heading_level(block : @cmark.Block) -> Int? {
+fn markdown_block_heading_level(block : @cmark.Block) -> Int32? {
   match block {
     Heading(node) => Some(node.v.level)
     _ => None
@@ -230,7 +249,10 @@ fn markdown_block_heading_text(block : @cmark.Block) -> String? {
 }
 
 ///|
-fn markdown_block_renders_one_root_element(block : @cmark.Block) -> Bool {
+fn markdown_block_renders_one_root_element(
+  block : @cmark.Block,
+  source_mapping~ : Bool,
+) -> Bool {
   match block {
     BlockQuote(_)
     | CodeBlock(_)
@@ -239,30 +261,15 @@ fn markdown_block_renders_one_root_element(block : @cmark.Block) -> Bool {
     | Paragraph(_)
     | ThematicBreak(_)
     | ExtTable(_) => true
-    // The safe HTML renderer emits a comment for HtmlBlock, plain text for
-    // ExtMathBlock, and no in-place output for these remaining source nodes.
+    ExtMathBlock(_) => source_mapping
+    // The safe HTML renderer emits a comment for HtmlBlock and no in-place
+    // output for these remaining source nodes.
     Blocks(_)
     | BlankLine(_)
     | HtmlBlock(_)
     | LinkRefDefinition(_)
-    | ExtMathBlock(_)
     | ExtFootnoteDefinition(_) => false
   }
-}
-
-///|
-fn markdown_take_rendered_element_index(
-  indices : Array[(Int, Int)],
-  meta_id : Int,
-) -> Int? {
-  for index, pair in indices {
-    let (candidate_id, rendered_element_index) = pair
-    if candidate_id == meta_id {
-      indices.remove(index) |> ignore
-      return Some(rendered_element_index)
-    }
-  }
-  None
 }
 
 ///|
@@ -289,7 +296,8 @@ fn markdown_offset_range(loc : @cmark_base.TextLoc) -> @common.OffsetRange? {
 fn markdown_code_block_from_cmark(
   block : @cmark.CodeBlock,
   block_loc : @cmark_base.TextLoc,
-  block_index : Int,
+  block_index : Int32,
+  node_id~ : Int32?,
 ) -> MarkdownCodeBlock? {
   guard markdown_offset_range(block_loc) is Some(block_source_range) else {
     return None
@@ -307,6 +315,7 @@ fn markdown_code_block_from_cmark(
   }
   Some({
     block_index,
+    node_id,
     code: markdown_code_block_text(block),
     language_id: language_and_remainder.map(pair => pair.0),
     full_info_string,
@@ -337,13 +346,13 @@ fn markdown_code_line_from_cmark(
 ///|
 fn markdown_code_line_from_source_facts(
   displayed_text : String,
-  source_line_number : Int,
+  source_line_number : Int32,
   source_range : @common.OffsetRange,
 ) -> MarkdownCodeLine {
   let displayed_length = displayed_text.length()
   let source_length = source_range.length()
   let padding = displayed_length - source_length
-  let boundary_map : Array[Int?] = []
+  let boundary_map : Array[Int32?] = []
   let representable = if padding < 0 {
     false
   } else {
@@ -373,19 +382,6 @@ fn markdown_code_line_from_source_facts(
     source_range,
     displayed_boundary_to_source_offset: boundary_map,
   }
-}
-
-///|
-fn markdown_code_block_index(
-  projection : MarkdownDocumentProjection,
-  source_range : @common.OffsetRange,
-) -> Int? {
-  for code_block in projection.code_blocks {
-    if code_block.block_source_range.equals(source_range) {
-      return Some(code_block.block_index)
-    }
-  }
-  None
 }
 
 ///|

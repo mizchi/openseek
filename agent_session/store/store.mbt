@@ -16,7 +16,7 @@ fn session_file_name(id : @agent_session.SessionId) -> String {
 let lock_file_name : String = "session.lock"
 
 ///|
-/// User-authored display titles live beside the append-only transcript. A
+/// Display titles live beside the append-only transcript. A
 /// separate file lets a running session be renamed without rewriting history
 /// or replacing the inode its engine is still appending to.
 let title_file_name : String = "session-title"
@@ -30,6 +30,7 @@ let title_file_name : String = "session-title"
 /// lines) and `session.lock`. The store is not a handle to one current
 /// session; APIs that operate on a session either take a `SessionId` or a
 /// `Session` carrying its id.
+#derive(Debug)
 struct SessionStore {
   root : String
   // The last session value this store instance loaded from or persisted to
@@ -38,13 +39,14 @@ struct SessionStore {
   // file on the common append path. Never required for correctness — a
   // missing or mismatching mark falls back to the full comparison.
   marks : Map[String, DurableMark]
-} derive(Debug)
+}
 
 ///|
+#derive(Debug)
 priv struct DurableMark {
   session : @agent_session.Session
   fingerprint : FileFingerprint
-} derive(Debug)
+}
 
 ///|
 /// Metadata that changes whenever the session file is visibly touched. Size
@@ -53,13 +55,14 @@ priv struct DurableMark {
 /// data write and is freshly stamped by the kernel on the inode a rename
 /// installs, so even a rewrite forged to preserve size and mtime does not
 /// reproduce it.
+#derive(Debug, Eq)
 priv struct FileFingerprint {
   size : Int64
   mtime_seconds : Int64
-  mtime_nanoseconds : Int
+  mtime_nanoseconds : Int32
   ctime_seconds : Int64
-  ctime_nanoseconds : Int
-} derive(Debug, Eq)
+  ctime_nanoseconds : Int32
+}
 
 ///|
 /// Construct a store rooted at `root`.
@@ -132,7 +135,7 @@ fn header_line(session : @agent_session.Session) -> String {
     id: session.id().value(),
     system_prompt: session.system_prompt(),
   }
-  "\{header.to_json().stringify()}\n"
+  "\{Json(header).stringify()}\n"
 }
 
 ///|
@@ -195,7 +198,7 @@ fn parse_session_file(
   text : String,
 ) -> ParsedSessionFile raise {
   let (first, rest) = match text.split_once("\n") {
-    Some((first, rest)) => (first.to_owned(), rest.to_owned())
+    Some((first, rest)) => (first, rest)
     None => (text, "")
   }
   let header_json = @json.parse(first) catch {
@@ -221,7 +224,7 @@ fn parse_session_file(
     )
   }
   let ends_with_newline = text.has_suffix("\n")
-  let segments = rest.split("\n").map(line => line.to_owned()).collect()
+  let segments = rest.split("\n").collect()
   let decoded : Array[@agent_session.SessionEvent] = []
   for index, line in segments {
     if line.is_blank() {
@@ -250,7 +253,7 @@ async fn read_session_file(
   store : SessionStore,
   id : @agent_session.SessionId,
 ) -> ParsedSessionFile {
-  parse_session_file(id, @fs.read_file(store.session_file_path(id)).text())
+  parse_session_file(id, @fs.read_text(store.session_file_path(id)))
 }
 
 ///|
@@ -261,12 +264,12 @@ async fn file_fingerprint(path : String) -> FileFingerprint? {
   let file = @fs.open(path, mode=ReadOnly) catch { _ => return None }
   defer file.close()
   let size = file.size() catch { _ => return None }
-  let (mtime_seconds, mtime_nanoseconds) = file.mtime() catch {
-    _ => return None
-  }
-  let (ctime_seconds, ctime_nanoseconds) = file.ctime() catch {
-    _ => return None
-  }
+  let mtime = file.mtime() catch { _ => return None }
+  let mtime_seconds = mtime.sec()
+  let mtime_nanoseconds = mtime.subsec_nanos()
+  let ctime = file.ctime() catch { _ => return None }
+  let ctime_seconds = ctime.sec()
+  let ctime_nanoseconds = ctime.subsec_nanos()
   Some({
     size,
     mtime_seconds,
@@ -308,21 +311,16 @@ async fn ensure_session_is_current(
   store : SessionStore,
   session : @agent_session.Session,
 ) -> Bool {
-  match store.marks.get(session.id().value()) {
-    Some(mark) if physical_equal(mark.session, session) =>
-      match file_fingerprint(store.session_file_path(session.id())) {
-        Some(fingerprint) =>
-          if fingerprint == mark.fingerprint {
-            // The store only ever syncs newline-terminated text, so an
-            // unchanged file needs no tail repair.
-            return false
-          }
-        None => ()
-      }
-    _ => ()
+  if store.marks.get(session.id().value()) is Some(mark) &&
+    physical_equal(mark.session, session) &&
+    file_fingerprint(store.session_file_path(session.id())) is Some(fingerprint) &&
+    fingerprint == mark.fingerprint {
+    // The store only ever syncs newline-terminated text, so an unchanged file
+    // needs no tail repair.
+    return false
   }
   let parsed = read_session_file(store, session.id()) catch {
-    @os_error.OSError(_) as error if error.is_ENOENT() => {
+    @os_error.OsError(NotFound, ..) => {
       if session.last_sequence() != 0 {
         fail(
           "stale session snapshot for \{session.id().value()}: no durable session file, in-memory last sequence \{session.last_sequence()}",
@@ -361,9 +359,9 @@ async fn persist_event(
   if !repair_tail && @fs.exists(path) {
     // `sync=Data` (fdatasync) is the durability policy for event appends: a
     // returned append survives an OS crash, not just a process crash. It is
-    // also the `write_file` default today — stated explicitly so the policy
+    // also the `write_text` default today — stated explicitly so the policy
     // does not silently follow an upstream default change.
-    @fs.write_file(
+    @fs.write_text(
       path,
       ToJson::to_json(event).stringify() + "\n",
       create_mode=OpenOrCreate,
@@ -398,7 +396,7 @@ async fn write_text_atomic(
   dirs~ : Array[String],
 ) -> Unit {
   let tmp_path = "\{path}.tmp"
-  @fs.write_file(tmp_path, text, create_mode=CreateOrTruncate, sync=Data)
+  @fs.write_text(tmp_path, text, create_mode=CreateOrTruncate, sync=Data)
   @fs.rename(tmp_path, path, replace=true)
   for dir in dirs {
     sync_dir_best_effort(dir)
@@ -427,12 +425,12 @@ async fn sync_dir_best_effort(dir : String) -> Unit {
 }
 
 ///|
-async fn ensure_dir_exists(dir : String, attempts? : Int = 4) -> Unit {
+async fn ensure_dir_exists(dir : String, attempts~ : Int32 = 4) -> Unit {
   if @fs.exists(dir) {
     return
   }
   @fs.mkdir(dir, recursive=true) catch {
-    @os_error.OSError(_) as error if error.is_EEXIST() && attempts > 0 =>
+    @os_error.OsError(AlreadyExists, ..) if attempts > 0 =>
       ensure_dir_exists(dir, attempts=attempts - 1)
     error => if @fs.exists(dir) { () } else { raise error }
   }
@@ -508,18 +506,135 @@ pub fn SessionStore::session_file(
 }
 
 ///|
+/// The saved base prompt, before adding the session's runtime context.
+pub fn SessionStore::base_prompt_file(
+  self : SessionStore,
+  id : @agent_session.SessionId,
+) -> String raise {
+  "\{self.session_dir(id)}/system-prompt.md"
+}
+
+///|
+/// Older sessions may have no saved base prompt.
+pub async fn SessionStore::read_base_prompt(
+  self : SessionStore,
+  id : @agent_session.SessionId,
+) -> String? {
+  Some(@fs.read_text(self.base_prompt_file(id))) catch {
+    @os_error.OsError(NotFound, ..) => None
+    error => raise error
+  }
+}
+
+///|
+/// Copy the session `source` into the new session `fork` and return it.
+///
+/// The copy is `Session::fork` of the source as it is durably recorded now —
+/// read under the source's shared lock, so it is one consistent log even
+/// while another process appends to it — and carries the source's display
+/// title and model. The scratch/artifact subtree is copied so inherited file references
+/// resolve to independent files. Predictions, job logs, and other scratch
+/// files are the source's own working state and are not copied.
+/// Sub-run sessions are not copied either, and nothing
+/// records which session the fork came from: a sub-run the copied history
+/// names as `sr-N` is looked up under the fork's id by every reader, where it
+/// is missing — or, once the fork has run its own `sr-N`, a different run.
+///
+/// `system_prompt` is the fork's own. A prompt names the session's scratch
+/// directory, which is a different directory for the fork, so the source's
+/// prompt is never inherited: the caller builds the one a new session in the
+/// fork's environment would get. If supplied, `base_prompt` is saved alongside
+/// the transcript so future forks can build their own prompts from it.
+///
+/// `notice`, when given, is appended after the copied history as a runtime
+/// notice: the model reads it before the fork's first prompt.
+///
+/// `fork` must not exist, in the sense `exists` and `list` give the word: no
+/// directory for the id, with or without a session file in it. A directory
+/// left by an interrupted creation may hold a title, scratch files, or job
+/// logs, and a fork written into it would silently adopt them. Creating the
+/// directory is what claims the id: of two callers naming the same new id
+/// one creates it and the other is refused, whatever the first then does.
+/// The session file is still checked under the fork's exclusive lock, for a
+/// writer that adopts an existing directory — a session started under this
+/// id — and got there first. The call raises for a source that does not
+/// load, for the reasons `Session::fork` raises, on invalid ids, and on
+/// filesystem or lock failures.
+///
+/// The session file is the last thing written, so a fork that raises midway
+/// never leaves a loadable session behind; the directory it leaves holds the
+/// id, and a retry needs another one.
+pub async fn SessionStore::fork(
+  self : SessionStore,
+  source : @agent_session.SessionId,
+  fork : @agent_session.SessionId,
+  through? : Int32,
+  system_prompt~ : String,
+  base_prompt? : String,
+  notice? : String,
+) -> @agent_session.Session {
+  let copy = self.load(source).fork(fork, system_prompt~, through?)
+  let copy = match notice {
+    Some(notice) =>
+      copy.append(
+        Runtime(RuntimeNotice(notice)),
+        unix_ms=@env.now().reinterpret_as_int64(),
+      )
+    None => copy
+  }
+  let title = self.title(source)
+  let model = self.model(source)
+  @fs.mkdir(self.session_dir(fork), recursive=true) catch {
+    @os_error.OsError(AlreadyExists, ..) =>
+      fail("session \{fork.value()} already exists")
+    error => raise error
+  }
+  let source_files = self.artifact_dir(source)
+  if @fs.exists(source_files) {
+    validate_artifact_directory(self.scratch_dir(source), source_files)
+    let destination = self.artifact_dir(fork)
+    @fs.mkdir(destination, recursive=true, permission=0o700)
+    copy_artifact_tree(source_files, destination)
+  }
+  with_session_lock(self, fork, Exclusive, () => {
+    let path = self.session_file_path(fork)
+    guard !@fs.exists(path) else {
+      fail("session \{fork.value()} already exists")
+    }
+    let dirs = self.session_dir_chain(fork)
+    // The session file goes last: it is what makes the id a session, so a
+    // write that fails before it leaves a directory nothing loads rather
+    // than a fork that exists without its title.
+    let title = title.unwrap_or_else(() => snapshot_default_title(copy))
+    if !title.is_empty() {
+      write_text_atomic(self.title_path(fork), title, dirs~)
+    }
+    if model is Some(model) {
+      write_text_atomic(self.model_path(fork), session_model_text(model), dirs~)
+    }
+    if base_prompt is Some(text) {
+      write_text_atomic(self.base_prompt_file(fork), text, dirs~)
+    }
+    write_text_atomic(path, session_file_text(copy), dirs~)
+    record_mark(self, copy)
+  })
+  copy
+}
+
+///|
 /// Human-facing metadata for one session directory.
 ///
 /// A listing row is intentionally lighter than a loaded session. It can be
 /// built without replaying the full event log, so it is suitable for pickers
 /// and `--session-list`. A row can also represent a damaged directory: in that
 /// case timestamp may be `None` and first prompt may be empty.
+#derive(Debug)
 struct SessionListing {
   id : @agent_session.SessionId
   last_active_unix_seconds : Int64?
   first_prompt : String
   title : String?
-} derive(Debug)
+}
 
 ///|
 /// Return the listed session id.
@@ -554,22 +669,20 @@ pub fn SessionListing::first_prompt(self : SessionListing) -> String {
 }
 
 ///|
-/// Return the explicit user-authored title, or `None` when this session still
-/// uses its first prompt as the display label.
+/// Return the saved title, or `None` when no title has been initialized.
 pub fn SessionListing::title(self : SessionListing) -> String? {
   self.title
 }
 
 ///|
-/// Read a session's explicit display title. A missing sidecar means the title
-/// still derives from the first user prompt; malformed or unreadable metadata
-/// remains an error rather than masquerading as absence.
+/// Read a session's saved display title. A missing sidecar means the title
+/// has yet to be initialized. Malformed or unreadable metadata raises.
 pub async fn SessionStore::title(
   self : SessionStore,
   id : @agent_session.SessionId,
 ) -> String? {
-  let text = @fs.read_file(self.title_path(id)).text() catch {
-    @os_error.OSError(_) as error if error.is_ENOENT() => return None
+  let text = @fs.read_text(self.title_path(id)) catch {
+    @os_error.OsError(NotFound, ..) => return None
     error => raise error
   }
   let title = text.trim().to_owned()
@@ -606,7 +719,7 @@ pub async fn SessionStore::set_title(
 /// user prompt, not counting the header line. The agent appends the user turn
 /// as a session's first event, so this is normally one line; the cap keeps a
 /// pathological log from turning a listing into a full read.
-let first_prompt_scan_limit : Int = 50
+let first_prompt_scan_limit : Int32 = 50
 
 ///|
 /// The first user prompt recorded in the session file at `path`, or `""` when
@@ -618,9 +731,9 @@ async fn first_prompt_in_log(path : String) -> String {
   let file = @fs.open(path, mode=ReadOnly) catch { _ => return "" }
   defer file.close()
   // The first line is the session header; the prompt scan starts after it.
-  let _ = file.read_until("\n") catch { _ => return "" }
+  let _ = file.text.read_until("\n") catch { _ => return "" }
   for _ in 0..<first_prompt_scan_limit {
-    let next = file.read_until("\n") catch { _ => return "" }
+    let next = file.text.read_until("\n") catch { _ => return "" }
     guard next is Some(line) else { break }
     if line.is_blank() {
       continue
@@ -629,7 +742,13 @@ async fn first_prompt_in_log(path : String) -> String {
       _ => return ""
     }
     if event.item() is User(message) {
-      return message.content()
+      let content = message.content()
+      let text = content.text()
+      return if text.is_blank() && !content.is_text_only() {
+        "[Image]"
+      } else {
+        text
+      }
     }
   }
   ""
@@ -638,7 +757,10 @@ async fn first_prompt_in_log(path : String) -> String {
 ///|
 /// Order stamped rows newest-first by `(seconds, nanoseconds)`, ignoring the
 /// row payload in tuple position 0.
-fn[T] stamped_newest_first(a : (T, Int64, Int), b : (T, Int64, Int)) -> Int {
+fn[T] stamped_newest_first(
+  a : (T, Int64, Int32),
+  b : (T, Int64, Int32),
+) -> Int32 {
   let (_, a_seconds, a_nanoseconds) = a
   let (_, b_seconds, b_nanoseconds) = b
   // Compared field by field rather than as a tuple: this is a `sort_by`
@@ -662,11 +784,14 @@ fn[T] stamped_newest_first(a : (T, Int64, Int), b : (T, Int64, Int)) -> Int {
 pub async fn SessionStore::listings(
   self : SessionStore,
 ) -> Array[SessionListing] {
-  let stamped : Array[(SessionListing, Int64, Int)] = []
+  let stamped : Array[(SessionListing, Int64, Int32)] = []
   let unreadable : Array[SessionListing] = []
   for id in self.list() {
     let path = self.session_file_path(id) catch { _ => continue }
     let stamp = @fs.mtime(path) catch {
+      // A child's session claimed for it but not yet recorded is a
+      // reserved id, not a session.
+      @os_error.OsError(NotFound, ..) if self.only_claimed(id) => continue
       _ => {
         unreadable.push({
           id,
@@ -677,7 +802,8 @@ pub async fn SessionStore::listings(
         continue
       }
     }
-    let (seconds, nanoseconds) = stamp
+    let seconds = stamp.sec()
+    let nanoseconds = stamp.subsec_nanos()
     stamped.push(
       (
         {
@@ -709,16 +835,16 @@ pub async fn SessionStore::listings(
 pub async fn SessionStore::latest(
   self : SessionStore,
 ) -> @agent_session.SessionId? {
-  let stamped : Array[(@agent_session.SessionId, Int64, Int)] = []
+  let stamped : Array[(@agent_session.SessionId, Int64, Int32)] = []
   for id in self.list() {
     let stamp = @fs.mtime(self.session_file_path(id)) catch { _ => continue }
-    let (seconds, nanoseconds) = stamp
+    let seconds = stamp.sec()
+    let nanoseconds = stamp.subsec_nanos()
     stamped.push((id, seconds, nanoseconds))
   }
   // Newest first.
   stamped.sort_by(stamped_newest_first)
-  for entry in stamped {
-    let (id, _, _) = entry
+  for (id, _, _) in stamped {
     let _ = self.load(id) catch { _ => continue }
     return Some(id)
   }
@@ -780,9 +906,10 @@ pub async fn SessionStore::load(
 /// `openseek_session-<id>.jsonl`, and the new immutable `Session` is
 /// returned. The
 /// first append for a session id creates the file, writing the header line and
-/// the first event together; and when a crash left the durable tail
-/// unterminated, the append rewrites the file atomically instead, repairing
-/// the tail as it persists the new event. The input session is unchanged.
+/// the first event together. The first user prompt initializes a missing title.
+/// When a crash left the durable tail unterminated, the append rewrites the
+/// file atomically, repairing the tail as it persists the new event.
+/// The input session is unchanged.
 pub async fn SessionStore::append(
   self : SessionStore,
   session : @agent_session.Session,
@@ -791,11 +918,20 @@ pub async fn SessionStore::append(
   ensure_session_dir(self, session.id())
   with_session_lock(self, session.id(), Exclusive, () => {
     let repair_tail = ensure_session_is_current(self, session)
+    let events = session.events()
     let (next, event) = session.append_event(
       item,
       unix_ms=@env.now().reinterpret_as_int64(),
     )
     persist_event(self, next, event, repair_tail~)
+    if item is User(message) &&
+      events.length() < first_prompt_scan_limit &&
+      first_title_content(session) is None {
+      self.initialize_title(
+        session.id(),
+        default_title_from_content(message.content()),
+      )
+    }
     record_mark(self, next)
     next
   })
@@ -817,8 +953,8 @@ pub async fn SessionStore::compact(
   self : SessionStore,
   session : @agent_session.Session,
   content~ : String,
-  from_sequence~ : Int,
-  to_sequence~ : Int,
+  from_sequence~ : Int32,
+  to_sequence~ : Int32,
 ) -> @agent_session.Session {
   ensure_session_dir(self, session.id())
   with_session_lock(self, session.id(), Exclusive, () => {
@@ -834,7 +970,60 @@ pub async fn SessionStore::compact(
 }
 
 ///|
-pub extend SessionListing with Debug::{to_repr}
+/// Return the prospective job directory without creating a session. The
+/// runtime creates it on first execution, after the first durable append.
+/// Logs move with archives and are removed with explicit session deletion.
+pub fn SessionStore::job_logs_dir(
+  self : SessionStore,
+  id : @agent_session.SessionId,
+) -> String raise {
+  "\{self.session_dir(id)}/jobs"
+}
 
 ///|
-pub extend SessionStore with Debug::{to_repr}
+/// Where a subagent session's captured report is kept, beside its
+/// transcript and for as long as the session is. Prospective: nothing is
+/// created here.
+pub fn SessionStore::report_file(
+  self : SessionStore,
+  id : @agent_session.SessionId,
+) -> String raise {
+  "\{self.session_dir(id)}/report.json"
+}
+
+///|
+/// Keep a subagent session's captured `report` at `report_file`: written to
+/// a sibling and renamed into place, then the directories synced, so a
+/// reader never sees half of one and a returned save survives a crash.
+pub async fn SessionStore::save_report(
+  self : SessionStore,
+  id : @agent_session.SessionId,
+  report : Json,
+) -> Unit {
+  write_text_atomic(
+    self.report_file(id),
+    report.stringify(),
+    dirs=self.session_dir_chain(id),
+  )
+}
+
+///|
+/// Prospective absolute scratch path; does not materialize a new session.
+pub async fn SessionStore::scratch_dir(
+  self : SessionStore,
+  id : @agent_session.SessionId,
+) -> String {
+  @workspace_path.resolve(@fs.realpath("."), "\{self.session_dir(id)}/scratch")
+}
+
+///|
+/// Return the prospective path of a session's instruction inbox without
+/// creating anything: the file a running child reads the instructions its
+/// launcher posts (see `agent_subrun/inbox`). It lives in the session's own
+/// directory, so it moves with archives and is removed with the session.
+pub fn SessionStore::inbox_path(
+  self : SessionStore,
+  id : @agent_session.SessionId,
+) -> String raise {
+  "\{self.session_dir(id)}/inbox.jsonl"
+}

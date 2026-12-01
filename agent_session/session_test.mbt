@@ -6,7 +6,7 @@ fn sample_tool_call() -> @deepseek.ToolCall {
 ///|
 test "session append assigns monotonic sequence numbers immutably" {
   let session = @agent_session.Session(SessionId("s1"), system_prompt="system")
-  let next = session.append(User(UserMessage("hello")))
+  let next = session.append(User(UserMessage(Content([Text("hello")]))))
   assert_eq(session.events().length(), 0)
   assert_eq(next.events().length(), 1)
   assert_eq(next.events()[0].sequence(), 1)
@@ -18,7 +18,9 @@ test "session append assigns monotonic sequence numbers immutably" {
 ///|
 test "session append_event returns the durable event" {
   let session = @agent_session.Session(SessionId("s1"), system_prompt="system")
-  let (next, event) = session.append_event(User(UserMessage("hello")))
+  let (next, event) = session.append_event(
+    User(UserMessage(Content([Text("hello")]))),
+  )
   assert_eq(session.events().length(), 0)
   assert_eq(next.events().length(), 1)
   assert_eq(event.sequence(), 1)
@@ -31,7 +33,7 @@ test "event timestamps round trip through JSON" {
   // Key order is pinned because the store's event_log_length/hash markers
   // cover the exact serialized text.
   let stamped = @agent_session.Session(SessionId("s1"), system_prompt="p").append(
-    User(UserMessage("hello")),
+    User(UserMessage(Content([Text("hello")]))),
     unix_ms=1781144351123L,
   )
   let line = ToJson::to_json(stamped.events()[0]).stringify()
@@ -46,7 +48,7 @@ test "event timestamps round trip through JSON" {
 
   // Without a clock (purely in-memory appends), the stamp is the 0 sentinel.
   let unstamped = @agent_session.Session(SessionId("s2"), system_prompt="p").append(
-    User(UserMessage("hi")),
+    User(UserMessage(Content([Text("hi")]))),
   )
   assert_eq(unstamped.events()[0].unix_ms(), 0L)
 }
@@ -70,11 +72,39 @@ test "assistant checkpoint replay provenance is durable and sparse" {
 }
 
 ///|
+test "assistant usage is durable, sparse, and optional in older logs" {
+  // A message from a log written before usage was recorded still decodes.
+  let older : @agent_session.AssistantMessage = @json.from_json(
+    @json.parse("{\"content\":\"answer\",\"tool_calls\":[]}"),
+  )
+  assert_eq(older.usage(), None)
+  assert_false(ToJson::to_json(older).stringify().contains("usage"))
+  let line = "{\"content\":\"answer\",\"tool_calls\":[],\"usage\":{\"prompt_tokens\":100,\"completion_tokens\":10,\"total_tokens\":110,\"prompt_cache_hit_tokens\":60,\"prompt_cache_miss_tokens\":40}}"
+  let recorded : @agent_session.AssistantMessage = @json.from_json(
+    @json.parse(line),
+  )
+  assert_eq(
+    recorded.usage(),
+    Some({
+      prompt_tokens: 100,
+      completion_tokens: 10,
+      total_tokens: 110,
+      prompt_cache_hit_tokens: 60,
+      prompt_cache_miss_tokens: 40,
+    }),
+  )
+  let round_trip : @agent_session.AssistantMessage = @json.from_json(
+    ToJson::to_json(recorded),
+  )
+  assert_eq(round_trip, recorded)
+}
+
+///|
 test "ToolResult brief round-trips when present" {
   let with_brief = @agent_session.ToolResult(
     tool_call_id="call_2",
     tool_name="shell",
-    content="exit=0\na\nb",
+    content=[Text("exit=0\na\nb")],
     brief="ran ls → 2 files",
   )
   let decoded : @agent_session.ToolResult = @json.from_json(
@@ -87,7 +117,7 @@ test "ToolResult brief round-trips when present" {
 ///|
 test "session projects to DeepSeek chat messages" {
   let session = @agent_session.Session(SessionId("s1"), system_prompt="system")
-    .append(User(UserMessage("inspect")))
+    .append(User(UserMessage(Content([Text("inspect")]))))
     .append(
       Assistant(
         AssistantMessage(
@@ -99,7 +129,9 @@ test "session projects to DeepSeek chat messages" {
     )
     .append(
       Tool(
-        ToolResult(tool_call_id="call_1", tool_name="read", content="README"),
+        ToolResult(tool_call_id="call_1", tool_name="read", content=[
+          Text("README"),
+        ]),
       ),
     )
     .append(Terminal(Finished("done")))
@@ -112,31 +144,31 @@ test "session projects to DeepSeek chat messages" {
       #|[
       #|  {
       #|    role: System,
-      #|    content: "system",
+      #|    content: Content([Text("system")]),
       #|    tool_calls: [],
       #|    reasoning_content: None,
       #|  },
       #|  {
       #|    role: User,
-      #|    content: "inspect",
+      #|    content: Content([Text("inspect")]),
       #|    tool_calls: [],
       #|    reasoning_content: None,
       #|  },
       #|  {
       #|    role: Assistant,
-      #|    content: "",
+      #|    content: Content([Text("")]),
       #|    tool_calls: [{ id: "call_1", name: "read", arguments: "{\"path\":\"README.md\"}" }],
       #|    reasoning_content: Some("need file"),
       #|  },
       #|  {
       #|    role: Tool("call_1"),
-      #|    content: "README",
+      #|    content: Content([Text("README")]),
       #|    tool_calls: [],
       #|    reasoning_content: None,
       #|  },
       #|  {
       #|    role: Assistant,
-      #|    content: "done",
+      #|    content: Content([Text("done")]),
       #|    tool_calls: [],
       #|    reasoning_content: None,
       #|  },
@@ -148,7 +180,7 @@ test "session projects to DeepSeek chat messages" {
 ///|
 test "session JSON round trips typed events" {
   let session = @agent_session.Session(SessionId("s1"), system_prompt="system")
-    .append(User(UserMessage("hello")))
+    .append(User(UserMessage(Content([Text("hello")]))))
     .append(
       Runtime(RuntimeNotice("\{@agent_session.PlanReminderPrefix}\nrun tests")),
     )
@@ -162,7 +194,7 @@ test "session JSON round trips typed events" {
       ),
     )
     .append(Terminal(Finished("done")))
-  let encoded = session.to_json()
+  let encoded = Json(session)
   let decoded : @agent_session.Session = @json.from_json(encoded)
   assert_eq(decoded.id().value(), "s1")
   assert_eq(decoded.system_prompt(), "system")
@@ -180,7 +212,7 @@ test "session JSON round trips typed events" {
 test "projection closes unresolved historical tool calls" {
   let session = @agent_session.Session(SessionId("s1"), system_prompt="system")
     .append(Assistant(AssistantMessage("", tool_calls=[sample_tool_call()])))
-    .append(User(UserMessage("continue")))
+    .append(User(UserMessage(Content([Text("continue")]))))
   let messages = session.chat_messages()
   assert_eq(messages.length(), 4)
   assert_true(messages[1].role is Assistant)
@@ -188,7 +220,7 @@ test "projection closes unresolved historical tool calls" {
   assert_true(messages[2].role is Tool("call_1"))
   assert_true(messages[2].content.contains("previous agent process exited"))
   assert_true(messages[3].role is User)
-  assert_eq(messages[3].content, "continue")
+  assert_eq(messages[3].content.text(), "continue")
 }
 
 ///|
@@ -198,8 +230,8 @@ test "projection skips context-yield terminals" {
   // [system, summary, steer] — the yield status is run metadata, not an
   // assistant answer, and must never read as the reply to the steer.
   let session = @agent_session.Session(SessionId("s1"), system_prompt="system")
-    .append(User(UserMessage("build everything")))
-    .append(User(UserMessage("preserved steer")))
+    .append(User(UserMessage(Content([Text("build everything")]))))
+    .append(User(UserMessage(Content([Text("preserved steer")]))))
     .append(
       Summary(
         SessionSummary(content="checkpoint", from_sequence=1, to_sequence=1),
@@ -207,7 +239,7 @@ test "projection skips context-yield terminals" {
     )
     .append(
       Terminal(
-        Finished(
+        ContextYield(
           "\{@agent_session.ContextYieldAnswerPrefix} continue in a new turn",
         ),
       ),
@@ -216,13 +248,13 @@ test "projection skips context-yield terminals" {
   assert_eq(messages.length(), 3)
   assert_true(messages[1].content.contains("checkpoint"))
   assert_true(messages[2].role is User)
-  assert_eq(messages[2].content, "preserved steer")
+  assert_eq(messages[2].content.text(), "preserved steer")
 }
 
 ///|
 test "projection does not repeat a reasoning-bearing final answer" {
   let session = @agent_session.Session(SessionId("s1"), system_prompt="system")
-    .append(User(UserMessage("question")))
+    .append(User(UserMessage(Content([Text("question")]))))
     .append(
       Assistant(
         AssistantMessage("answer", reasoning_content="consider the options"),
@@ -233,31 +265,33 @@ test "projection does not repeat a reasoning-bearing final answer" {
   assert_eq(messages.length(), 3)
   assert_true(messages[1].role is User)
   assert_true(messages[2].role is Assistant)
-  assert_eq(messages[2].content, "answer")
+  assert_eq(messages[2].content.text(), "answer")
   assert_eq(messages[2].reasoning_content, Some("consider the options"))
 }
 
 ///|
 test "projection does not repeat a plain final preserved as an assistant" {
   let session = @agent_session.Session(SessionId("s1"), system_prompt="system")
-    .append(User(UserMessage("question")))
+    .append(User(UserMessage(Content([Text("question")]))))
     .append(Assistant(AssistantMessage("answer")))
     .append(Terminal(Finished("answer")))
   let messages = session.chat_messages()
   assert_eq(messages.length(), 3)
   assert_true(messages[1].role is User)
   assert_true(messages[2].role is Assistant)
-  assert_eq(messages[2].content, "answer")
+  assert_eq(messages[2].content.text(), "answer")
 }
 
 ///|
 test "projection skips compacted assistant tool results" {
   let session = @agent_session.Session(SessionId("s1"), system_prompt="system")
-    .append(User(UserMessage("inspect")))
+    .append(User(UserMessage(Content([Text("inspect")]))))
     .append(Assistant(AssistantMessage("", tool_calls=[sample_tool_call()])))
     .append(
       Tool(
-        ToolResult(tool_call_id="call_1", tool_name="read", content="README"),
+        ToolResult(tool_call_id="call_1", tool_name="read", content=[
+          Text("README"),
+        ]),
       ),
     )
     .append(
@@ -272,7 +306,7 @@ test "projection skips compacted assistant tool results" {
   let messages = session.chat_messages()
   assert_eq(messages.length(), 3)
   assert_true(messages[1].role is User)
-  assert_eq(messages[1].content, "inspect")
+  assert_eq(messages[1].content.text(), "inspect")
   assert_true(messages[2].role is User)
   assert_true(messages[2].content.contains("assistant inspected README"))
 }
@@ -280,9 +314,9 @@ test "projection skips compacted assistant tool results" {
 ///|
 test "summary events compact covered model context" {
   let session = @agent_session.Session(SessionId("s1"), system_prompt="system")
-    .append(User(UserMessage("old user")))
+    .append(User(UserMessage(Content([Text("old user")]))))
     .append(Assistant(AssistantMessage("old assistant")))
-    .append(User(UserMessage("recent user")))
+    .append(User(UserMessage(Content([Text("recent user")]))))
     .append(
       Summary(
         SessionSummary(
@@ -302,7 +336,7 @@ test "summary events compact covered model context" {
   assert_false(messages[1].content.contains("old user\n"))
   assert_true(messages[1].content.contains("old user and assistant"))
   assert_true(messages[2].role is User)
-  assert_eq(messages[2].content, "recent user")
+  assert_eq(messages[2].content.text(), "recent user")
 }
 
 ///|
@@ -311,9 +345,9 @@ test "summary appended mid-turn projects before the uncovered tail" {
   // active turn's task but covers only the prior turn, so projection must
   // put its text where the prior turn stood, ahead of the task.
   let session = @agent_session.Session(SessionId("s1"), system_prompt="system")
-    .append(User(UserMessage("prior task")))
+    .append(User(UserMessage(Content([Text("prior task")]))))
     .append(Terminal(Finished("prior answer")))
-    .append(User(UserMessage("active task")))
+    .append(User(UserMessage(Content([Text("active task")]))))
     .append(
       Summary(
         SessionSummary(
@@ -329,15 +363,15 @@ test "summary appended mid-turn projects before the uncovered tail" {
   assert_true(messages[1].role is User)
   assert_true(messages[1].content.contains("prior turn recap"))
   assert_true(messages[2].role is User)
-  assert_eq(messages[2].content, "active task")
+  assert_eq(messages[2].content.text(), "active task")
   assert_true(messages[3].role is Assistant)
-  assert_eq(messages[3].content, "working on it")
+  assert_eq(messages[3].content.text(), "working on it")
 }
 
 ///|
 test "later summary supersedes earlier summary in model context" {
   let session = @agent_session.Session(SessionId("s1"), system_prompt="system")
-    .append(User(UserMessage("first")))
+    .append(User(UserMessage(Content([Text("first")]))))
     .append(
       Summary(
         SessionSummary(content="first summary", from_sequence=1, to_sequence=1),
@@ -361,7 +395,7 @@ test "later summary supersedes earlier summary in model context" {
 ///|
 test "compact validates and appends summary event" {
   let session = @agent_session.Session(SessionId("s1"), system_prompt="system")
-    .append(User(UserMessage("first")))
+    .append(User(UserMessage(Content([Text("first")]))))
     .append(Assistant(AssistantMessage("second")))
   let compacted = session.compact(
     content="first two events",
@@ -385,7 +419,7 @@ test "compact validates and appends summary event" {
 ///|
 test "summary_item validates without appending" {
   let session = @agent_session.Session(SessionId("s1"), system_prompt="system")
-    .append(User(UserMessage("first")))
+    .append(User(UserMessage(Content([Text("first")]))))
     .append(Assistant(AssistantMessage("second")))
   let item = session.summary_item(
     content="first two events",
@@ -430,7 +464,7 @@ test "a compacted-over set marker re-arms the turn-start reminder" {
   // projection, and the cadence must re-surface the goal instead of
   // trusting the lossy summary.
   let session = @agent_session.Session(SessionId("s1"), system_prompt="sys")
-    .append(User(UserMessage("task")))
+    .append(User(UserMessage(Content([Text("task")]))))
     .append(
       Runtime(RuntimeNotice("\{@agent_session.GoalPrefix}\nbig objective")),
     )
@@ -446,8 +480,8 @@ test "a summary of later events leaves a fresh set marker verbatim" {
   // The marker stays in the projection (the summary's range starts after
   // it), so the fresh-set suppression still applies: no extra reminder.
   let session = @agent_session.Session(SessionId("s2"), system_prompt="sys")
-    .append(User(UserMessage("task one")))
-    .append(User(UserMessage("task two")))
+    .append(User(UserMessage(Content([Text("task one")]))))
+    .append(User(UserMessage(Content([Text("task two")]))))
     .append(
       Runtime(RuntimeNotice("\{@agent_session.GoalPrefix}\nbig objective")),
     )
@@ -476,4 +510,125 @@ test "a blocked marker pauses the standing goal without clearing it" {
   )
   guard session.current_goal() is Some(goal) else { fail("goal must stand") }
   assert_false(goal.blocked())
+}
+
+///|
+test "durable content replays mixed content without provider IDs" {
+  let parts : Array[@protocol.ContentPart] = [
+    Text("before"),
+    Image(
+      @agent_session.Image::from_base64(
+        media_type="image/png",
+        "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==",
+      ),
+    ),
+    Text("after"),
+  ]
+  let user = @agent_session.UserMessage(Content(parts))
+  let expected = @agent_session.to_deepseek_parts(user.content())
+  let session = @agent_session.Session(
+    SessionId("mixed"),
+    system_prompt="system",
+  ).append(User(user))
+  let decoded : @agent_session.SessionEvent = @json.from_json(
+    Json(session.events()[0]),
+  )
+  let resumed = @agent_session.Session(
+    SessionId("resumed"),
+    system_prompt="system",
+  ).append(decoded.item())
+  let messages = resumed.chat_messages()
+  assert_eq(messages[1].content.0, expected)
+}
+
+///|
+/// Two finished turns, a goal marker and a summary recorded between turns,
+/// and a third turn still in flight: the turns end at sequences 3 and 6, and
+/// the unfinished one opens at 8.
+fn fork_sample() -> @agent_session.Session raise {
+  @agent_session.Session(SessionId("origin"), system_prompt="system")
+  .append(User(UserMessage(Content([Text("first")]))))
+  .append(Runtime(RuntimeNotice("mid-turn reminder")))
+  .append(Terminal(Finished("one")))
+  .append(Runtime(RuntimeNotice("[goal]\nship it")))
+  .append(User(UserMessage(Content([Text("second")]))))
+  .append(Terminal(Finished("two")))
+  .compact(content="the first turn", from_sequence=1, to_sequence=3)
+  .append(User(UserMessage(Content([Text("third")]))))
+  .append(Runtime(RuntimeNotice("mid-turn reminder")))
+}
+
+///|
+fn fork_sequences(session : @agent_session.Session) -> Array[Int32] {
+  session.events().map(event => event.sequence()).to_array()
+}
+
+///|
+fn fork_refused(session : @agent_session.Session, through? : Int32) -> Bool {
+  try
+    session.fork(SessionId("fork"), system_prompt="fork system", through?)
+  catch {
+    _ => true
+  } noraise {
+    _ => false
+  }
+}
+
+///|
+test "a fork carries everything short of the turn still in flight" {
+  let origin = fork_sample()
+  let fork = origin.fork(SessionId("fork"), system_prompt="fork system")
+  assert_eq(fork.id().value(), "fork")
+  // The prompt is the fork's own; the original keeps the one it was made with.
+  assert_eq(fork.system_prompt(), "fork system")
+  assert_eq(origin.system_prompt(), "system")
+  // The summary recorded after the last finished turn belongs to the fork;
+  // the prompt that opened the unfinished turn, and what followed, do not.
+  assert_eq(fork_sequences(fork), [1, 2, 3, 4, 5, 6, 7])
+  assert_eq(fork.last_sequence(), 7)
+  assert_true(fork.events()[6].item() is Summary(_))
+  // The original is untouched, and the fork grows on from its own tail.
+  assert_eq(origin.last_sequence(), 9)
+  let next = fork.append(User(UserMessage(Content([Text("another way")]))))
+  assert_eq(next.last_sequence(), 8)
+}
+
+///|
+test "a fork can stop at the end of any finished turn" {
+  let origin = fork_sample()
+  fn through(sequence : Int32) -> Array[Int32] raise {
+    fork_sequences(
+      origin.fork(
+        SessionId("fork"),
+        system_prompt="fork system",
+        through=sequence,
+      ),
+    )
+  }
+
+  assert_eq(through(3), [1, 2, 3])
+  assert_eq(through(6), [1, 2, 3, 4, 5, 6])
+  // A sequence inside a turn, between turns, or past the log ends no turn.
+  for sequence in [2, 4, 7, 42] {
+    assert_true(fork_refused(origin, through=sequence))
+  }
+}
+
+///|
+test "a fork needs something that precedes the unfinished turn" {
+  let empty = @agent_session.Session(
+    SessionId("origin"),
+    system_prompt="system",
+  )
+  assert_true(fork_refused(empty))
+  let first_turn = empty.append(User(UserMessage(Content([Text("first")]))))
+  assert_true(fork_refused(first_turn))
+  // A goal set before the first prompt is already a state worth copying.
+  let goal_only = empty.append(Runtime(RuntimeNotice("[goal]\nship it")))
+  assert_eq(
+    fork_sequences(
+      goal_only.fork(SessionId("fork"), system_prompt="fork system"),
+    ),
+    [1],
+  )
 }

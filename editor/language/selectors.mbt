@@ -1,18 +1,20 @@
 ///|
 /// Monaco-shaped language selector filter.
+#derive(Debug)
 struct LanguageFilter {
   language : String?
   scheme : String?
   pattern : String?
-} derive(Debug)
+}
 
 ///|
 /// Monaco-shaped language selector used during provider dispatch.
+#derive(Debug)
 pub(all) enum LanguageSelector {
   LanguageId(String)
   LanguageFilter(LanguageFilter)
   LanguageSelectorList(Array[LanguageSelector])
-} derive(Debug)
+}
 
 ///|
 /// Builds a selector filter with optional fields.
@@ -51,7 +53,7 @@ fn LanguageSelector::matches_impl(
 pub fn LanguageSelector::score(
   self : LanguageSelector,
   model : @model.TextModel,
-) -> Int {
+) -> Int32 {
   match self {
     LanguageId("*") => 5
     LanguageId(language_id) =>
@@ -91,7 +93,7 @@ fn LanguageFilter::matches_impl(
 fn LanguageFilter::score_impl(
   self : LanguageFilter,
   model : @model.TextModel,
-) -> Int {
+) -> Int32 {
   let mut result = 0
   if self.language is Some(language) {
     if language == model.language_id {
@@ -134,7 +136,7 @@ fn path_pattern_matches(pattern : String, path : String) -> Bool {
   if pattern == "*" {
     return true
   }
-  let path = if path.has_prefix("/") { path[1:].to_owned() } else { path }
+  let path = if path.strip_prefix("/") is Some(rest) { rest } else { path }
   match pattern.split_once("*") {
     Some((prefix, suffix)) => path.has_prefix(prefix) && path.has_suffix(suffix)
     None => path == pattern

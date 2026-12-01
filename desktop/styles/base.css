@@ -1,4 +1,9 @@
 
+* {
+  outline: none !important;
+  box-sizing: border-box;
+}
+
 html,
 body,
 #app {
@@ -9,6 +14,14 @@ body,
      the inner panes. Without this, any sub-pixel overflow bubbles to the
      body and shows redundant window-level scrollbars. */
   overflow: hidden;
+}
+
+/* The fixed shell must not be a scroll container. Unlike hidden, clip also
+   prevents focus/scroll-into-view from moving the whole app when a contained
+   transcript row briefly contributes a few pixels of overflow. Inner panes
+   still own their scrolling. */
+#app {
+  overflow: clip;
 }
 
 /* Mobile browsers grow and shrink the viewport as their toolbars
@@ -31,6 +44,7 @@ body {
   line-height: var(--line-height-relaxed);
   letter-spacing: -0.01em;
   text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
 }
 
 button,
@@ -39,11 +53,9 @@ textarea {
   font: inherit;
 }
 
-/* Every app button starts from the same neutral chrome. Feature styles add
-   their own geometry and intent; the shared action variants live in pages.css. */
 button {
   border: 1px solid transparent;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-control);
   background: transparent;
   color: var(--color-text-primary);
   cursor: pointer;
@@ -54,10 +66,50 @@ button {
   }
 }
 
-/* App-owned text-entry controls share one content and state contract. Their
-   existing focus markers also keep this rule out of embedded Viewer content;
-   no second opt-in class is required. Components may replace frame geometry
-   when a field lives inside a composite surface. */
+input,
+textarea {
+  background-color: transparent;
+}
+
+::placeholder {
+  color: var(--color-text-placeholder);
+  opacity: 1;
+}
+
+.input-surface,
+.field-surface {
+  background-color: var(--color-bg-canvas);
+}
+
+.field-surface {
+  border-radius: var(--radius-control);
+  color: var(--color-text-primary);
+  border: 1px solid var(--color-border);
+}
+
+.card-surface {
+  background: var(--color-bg-canvas);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-surface);
+}
+
+.search-field {
+  display: flex;
+  align-items: center;
+  gap: var(--space-5);
+  width: 100%;
+  min-width: 0;
+  padding: var(--space-4) var(--space-5);
+}
+
+.search-field > input {
+  flex: 1;
+  border: none;
+  color: inherit;
+  padding: 0;
+  border-radius: 0;
+}
+
 :where(
   input[data-focus-owner],
   input[data-focus-target],
@@ -65,17 +117,9 @@ button {
   textarea[data-focus-target]
 ) {
   min-width: 0;
-  padding: 9px 10px;
-  border: 1px solid var(--color-border);
-  border-radius: var(--radius-sm);
-  background: var(--color-bg-subtle);
-  color: var(--color-text-primary);
+  padding: 0.75em 0.75em;
+  border-radius: var(--radius-control);
   font-size: var(--font-size-md);
-
-  &::placeholder {
-    color: var(--color-text-muted);
-    opacity: 1;
-  }
 
   &:disabled {
     cursor: default;
@@ -92,21 +136,6 @@ samp,
 .tool-diff {
   font-family: var(--font-family-mono);
   font-weight: 400;
-}
-
-/* A form field has exactly one focus-border owner. A plain input owns itself;
-   a composite field puts the owner on its bordered wrapper and marks the
-   nested text control as the target. Explicit data attributes keep this rule
-   out of the embedded Viewer even though it shares the document. */
-[data-focus-owner]:focus,
-[data-focus-owner]:has([data-focus-target]:focus) {
-  border-color: var(--color-focus-ring);
-  outline: none;
-}
-
-/* Composite targets leave all focus drawing to their owner. */
-[data-focus-target]:focus {
-  outline: none;
 }
 
 /* Every app-owned select uses the same popup surface and option semantics.
@@ -147,40 +176,54 @@ samp,
   overflow-x: hidden;
   overflow-y: auto;
   overscroll-behavior: contain;
-  padding: 5px;
+}
+
+/* Action menus and selects share visual treatment, not value-selection state. */
+.menu-surface,
+[id="conversation-transfer:actions"] {
+  --menu-surface-padding: 5px;
+  padding: var(--menu-surface-padding);
   border: 1px solid var(--color-border);
-  border-radius: var(--radius-md);
+  border-radius: var(--radius-surface);
   background: var(--color-bg-surface);
   box-shadow: var(--shadow-surface);
 }
 
-.custom-select-menu:popover-open {
+[id="conversation-transfer:actions"] {
+  min-width: 140px;
+}
+
+.custom-select-menu:popover-open,
+.custom-select-group,
+.menu-surface[data-slot="select-content"] > [data-slot="select-viewport"] {
   display: grid;
+  gap: var(--space-2);
 }
 
 .custom-select-group + .custom-select-group {
   margin-top: 4px;
   padding-top: 4px;
-  border-top: 1px solid var(--color-border-subtle);
+  border-top: 1px solid var(--color-divider);
 }
 
-.custom-select-group-label {
+.custom-select-group-label,
+.custom-select-heading {
   padding: 5px 9px 4px;
   color: var(--color-text-muted);
   font-size: var(--font-size-xs);
   font-weight: 600;
 }
 
-.custom-select-option {
+.menu-option,
+[id="conversation-transfer:actions"] .action-menu-item {
   display: grid;
-  grid-template-columns: minmax(0, 1fr) 16px;
   align-items: center;
   gap: 10px;
   width: 100%;
   margin: 0;
   padding: 7px 9px;
   border: 0;
-  border-radius: var(--radius-sm);
+  border-radius: var(--radius-control);
   background: transparent;
   color: var(--color-text-primary);
   font: inherit;
@@ -190,14 +233,25 @@ samp,
   cursor: pointer;
 }
 
-.custom-select-option:hover,
-.custom-select-option.selected {
-  background: var(--color-bg-subtle);
+.menu-option {
+  --menu-option-padding: 0.7em 9px;
+  grid-template-columns: minmax(0, 1fr) 16px;
+  padding: var(--menu-option-padding);
 }
 
-.custom-select-option:focus-visible {
-  outline: 1px solid var(--color-focus-ring);
-  outline-offset: -1px;
+.custom-select-option {
+  padding-block: 0.45em;
+}
+
+[id="conversation-transfer:actions"] .action-menu-item {
+  grid-template-columns: 16px minmax(0, 1fr);
+}
+
+.menu-option:hover,
+.menu-option.selected,
+[id="conversation-transfer:actions"] .action-menu-item:hover,
+[id="conversation-transfer:actions"] .action-menu-item:focus-visible {
+  background: var(--color-bg-subtle);
 }
 
 .custom-select-option-label {
@@ -206,42 +260,40 @@ samp,
 }
 
 .custom-select-option-check {
-  color: var(--color-accent-strong);
+  color: var(--color-accent);
   font-size: var(--font-size-md);
   line-height: 1;
   text-align: center;
 }
 
-/* The transcript's tab radios are visually clipped, so their visible labels
-   carry the keyboard focus indicator. Form-control focus remains centralized
-   here even though the labels' geometry belongs to transcript.css. */
-.tool-call-tab-input:focus-visible + .tool-call-tab-label {
-  outline: 1px solid var(--color-focus-ring);
-  outline-offset: -1px;
+.custom-select-option-text {
+  display: grid;
+  gap: var(--space-2);
+  min-width: 0;
+}
+
+.custom-select-option-description {
+  color: var(--color-text-muted);
+  font-size: var(--font-size-xs);
+  overflow-wrap: anywhere;
 }
 
 ::selection {
   background: var(--color-text-selection);
 }
 
-/* The app's one say over native scrollbars: the thumb color. Everything else
-   — the bar's width, and whether it overlays the content or takes a lane out
-   of it — belongs to the platform. Panes that need to know which of those
-   they got read `--scrollbar-lane`, measured at startup by
-   frontend/dom_helpers.mbt.
-
-   Do not reach for `::-webkit-scrollbar` to take any of that back: Chromium
-   drops those rules for any element with a non-initial `scrollbar-color`, and
-   this declaration inherits to every element in the page. Rules written there
-   would apply nowhere and quietly mislead whoever reads them next. */
 html {
+  font-size: var(--font-size-base);
   scrollbar-color: var(--color-scrollbar-thumb) transparent;
 }
 
-/* Inline SVG icons (vscode-codicons). They take the surrounding control's
-   color via currentColor and its size via `--icon-size`, which the control
-   declares from the `--icon-*` scale in tokens.css. Large is the default,
-   so only controls that want a smaller glyph say anything. */
+/* scrollbar-width is not inherited. Apply it to every scroller, including
+   the probe that measures --scrollbar-lane, without overriding local hides. */
+* {
+  scrollbar-width: thin;
+}
+
+/* Controls set --icon-size on the wrapper; SVG and font icons share it. */
 .icon {
   display: inline-flex;
   flex: none;
@@ -253,10 +305,26 @@ html {
   height: 100%;
 }
 
-/* The heartbeat shared by every "still working" mark: the sub-run lanes in
-   the transcript tail and the composer's running row. One definition so two
-   components that can be on screen at once never pulse out of step, and so
-   neither sheet silently owns the other's animation. */
+.icon > .codicon {
+  font-size: var(--icon-size, var(--icon-lg));
+}
+.codicon-arrow-left::before {
+  content: "\ea9b";
+}
+.codicon-arrow-right::before {
+  content: "\ea9c";
+}
+.codicon-bell::before {
+  content: "\eaa2";
+}
+.codicon-circle-small-filled::before {
+  content: "\eb8a";
+}
+.codicon-stop-circle::before {
+  content: "\eba5";
+}
+
+/* Shared by the composer's running mark and live sub-run marks. */
 @keyframes lane-pulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.3; }
@@ -290,12 +358,8 @@ html {
   }
 }
 
-/* Register progress as a number so CSS can interpolate between 0 and 1.
-   Layout size = requested size * opening progress: a 320px pane occupies
-   0px when closed, 160px at progress 0.5, and 320px when fully open.
-   Only toggling or expanding a pane animates progress. A resize changes the
-   requested size directly, without starting a new transition. These local
-   numbers do not inherit into nested panes. */
+/* Animate opening progress, not the saved pane dimensions, so dragging does
+   not start a transition. Non-inheriting properties isolate nested panes. */
 @property --sidebar-open-progress {
   syntax: "<number>";
   inherits: false;
@@ -320,26 +384,101 @@ html {
   initial-value: 0;
 }
 
+.resize-handle:is(:hover, [data-resizing]),
+.review-split-handle:focus-visible {
+  background: linear-gradient(var(--color-accent), var(--color-accent)) center /
+    var(--resize-handle-line-size, 2px 100%) no-repeat;
+}
+
+/* Resize handlers prevent selection at mousedown. Global user-select changes
+   make long transcripts expensive to resize even with offscreen rows skipped. */
+html[data-resizing="col"] {
+  cursor: col-resize;
+}
+
+html[data-resizing="row"] {
+  cursor: row-resize;
+}
+
+/* Suppress viewer mouse hit testing during divider drags to avoid geometry
+   reads after size writes. Include descendants that re-enable pointer events,
+   but leave Desktop's divider handles interactive. */
+html[data-resizing] :is(.viewer-stack, .viewer-stack *) {
+  pointer-events: none !important;
+}
+
+/* Share the CSS row size with Proton. The length registration exposes the
+   resolved font-relative value to the titlebar subscription through CSSOM. */
+@property --app-header-height {
+  syntax: "<length>";
+  inherits: true;
+  initial-value: 49px;
+}
+
+:root {
+  --app-header-height: calc(var(--font-size-base) * 39 / 14);
+}
+
 .app {
   /* Vertical and horizontal resize handles share one hit-area size per axis.
      Component styles consume the dimension that matches their seam. */
   --resize-handle-width: 6px;
   --resize-handle-height: 6px;
-  --sidebar-column-width: calc(
-    clamp(220px, var(--sidebar-width, 264px), 480px) * var(--sidebar-open-progress)
+  --conversation-width: 820px;
+  --sidebar-mode-padding: calc(var(--titlebar-control-gap) / 2);
+  --sidebar-mode-height: calc(
+    var(--titlebar-control-size) + 2 * var(--sidebar-mode-padding)
   );
-  --sidebar-drawer-width: min(320px, 86vw);
-  --sidebar-toggle-size: 28px;
-  --topbar-inline-padding: 18px;
-  --app-header-height: 46px;
+  /* Match the space below the vertically centered switch. */
+  --sidebar-header-inset: max(
+    0px,
+    (var(--topbar-height) - var(--sidebar-mode-height)) / 2
+  );
+  --sidebar-mode-width: calc(
+    2 * var(--titlebar-control-size) + var(--titlebar-control-gap) +
+      2 * var(--sidebar-mode-padding)
+  );
+  --sidebar-min-width: max(
+    calc(1rem * 220 / 15),
+    calc(
+      var(--sidebar-toggle-reserved-width) + var(--sidebar-mode-width) +
+        var(--sidebar-header-inset) + 1px /* sidebar border */
+    )
+  );
+  --sidebar-column-width: calc(
+    clamp(
+      var(--sidebar-min-width),
+      var(--sidebar-width, calc(1rem * 264 / 15)),
+      calc(1rem * 480 / 15)
+    ) * var(--sidebar-open-progress)
+  );
+  --sidebar-drawer-width: min(calc(1rem * 320 / 15), 86vw);
+  --titlebar-icon-size: var(--icon-md);
+  --titlebar-control-size: calc(var(--titlebar-icon-size) * 24 / 14);
+  --titlebar-control-gap: calc(var(--titlebar-icon-size) * 4 / 14);
+  --topbar-inline-padding: calc(var(--font-size-base) * 18 / 14);
+  /* The native inset is occupied by caption buttons, not visible spacing. */
+  --panel-toggle-inline-inset: max(
+    var(--topbar-inline-padding),
+    calc(var(--native-titlebar-right, 0px) + var(--titlebar-control-block-inset))
+  );
+  --panel-toggle-reserved-width: calc(
+    var(--panel-toggle-inline-inset) + var(--titlebar-control-size) +
+      var(--titlebar-control-gap)
+  );
   --topbar-height: max(var(--app-header-height), var(--native-titlebar-height, 0px));
+  --titlebar-section-divider: inset 0 -1px var(--color-seam);
+  --titlebar-control-block-inset: max(
+    0px,
+    (var(--topbar-height) - var(--titlebar-control-size)) / 2
+  );
   --sidebar-toggle-inline-inset: max(
-    calc(var(--topbar-inline-padding) - 4px),
+    var(--titlebar-control-block-inset),
     var(--native-titlebar-left, 0px)
   );
-  --sidebar-toggle-trailing-gap: 12px;
+  --sidebar-toggle-trailing-gap: calc(var(--titlebar-control-gap) * 3);
   --sidebar-toggle-reserved-width: calc(
-    var(--sidebar-toggle-inline-inset) + var(--sidebar-toggle-size) +
+    var(--sidebar-toggle-inline-inset) + var(--titlebar-control-size) +
       var(--sidebar-toggle-trailing-gap)
   );
   --main-titlebar-leading-inset: max(
@@ -347,11 +486,6 @@ html {
     calc(var(--sidebar-toggle-reserved-width) - var(--sidebar-column-width))
   );
   display: grid;
-  /* The sidebar track reads `--sidebar-width`, set as the user drags the
-     handle on the aside's right edge (see frontend/sidebar_resize.mbt); it
-     defaults to the old fixed maximum and is clamped so the sidebar keeps
-     at least 220px while the content column keeps the rest. The clamp also
-     re-fits the panel on window resize without any script. */
   grid-template-columns: var(--sidebar-column-width) minmax(0, 1fr);
   /* Track #app's content box (which already accounts for any scrollbar)
      rather than 100vh, so the two height bases can't disagree. */
@@ -361,9 +495,8 @@ html {
     var(--drawer-easing);
 }
 
-/* Collapsed: the sidebar column folds to zero and the conversation
-   takes the full width. The aside stays in the DOM (merely unmounted
-   from layout) so reopening keeps its scroll position. */
+/* Keep the sidebar mounted to preserve scroll position; hide it after the
+   column finishes collapsing. */
 .app.sidebar-collapsed {
   --sidebar-open-progress: 0;
 }
@@ -373,14 +506,32 @@ html {
   transition-delay: var(--drawer-duration);
 }
 
-/* Proton's overlay titlebar lets the page palette paint the native chrome.
+/* Windows uses Proton's actual row height after DIP and zoom rounding. */
+html.native-titlebar-custom .app {
+  --topbar-height: var(--native-titlebar-height);
+  --titlebar-section-divider: none;
+}
+
+/* CEF is clipped out of the caption buttons. Draw one divider at the first
+   row below their rectangle, where the page can paint the whole width. */
+html.native-titlebar-custom .app::after {
+  content: "";
+  position: fixed;
+  inset-block-start: var(--topbar-height);
+  inset-inline: 0;
+  block-size: 1px;
+  background: var(--color-seam);
+  pointer-events: none;
+  z-index: var(--z-titlebar-control);
+}
+
+/* Proton's overlay titlebar extends the page into window chrome.
    Empty chrome drags the native window; every interactive descendant opts
-   back out. The inline mirror in window_titlebar.mbt makes CEF publish the
-   initial regions after DOM creation. */
+   back out. Keep these declarations in CSS so newly rendered headers and
+   controls receive them without a JavaScript scan. */
 html.native-titlebar-overlay .app .sidebar-header,
 html.native-titlebar-overlay .app .topbar,
-html.native-titlebar-overlay .app .editor-tabsbar,
-html.native-titlebar-overlay .app .window-titlebar-drag-strip {
+html.native-titlebar-overlay .app .editor-tabsbar {
   -webkit-app-region: drag;
   user-select: none;
 }
@@ -400,35 +551,14 @@ html.native-titlebar-overlay .app
   -webkit-app-region: no-drag;
 }
 
-/* Pages without a visible topbar still need one real DOM drag target. It
-   occupies only the otherwise-empty native chrome band; the fixed sidebar
-   toggle has the higher stacking level and remains interactive. */
-.window-titlebar-page {
-  position: relative;
-}
-.window-titlebar-drag-strip {
-  display: none;
-  position: absolute;
-  inset: 0 0 auto 0;
-  z-index: 2;
-  height: var(--topbar-height);
-}
-
-/* Native right controls belong to the rightmost visible header. The fixed
-   sidebar toggle reserves its own leading space on every platform. */
-html.native-titlebar-overlay .app .content:not(.panel-open) .topbar,
-html.native-titlebar-overlay .app .content.panel-open .editor-tabsbar {
-  padding-right: max(var(--topbar-inline-padding), var(--native-titlebar-right, 0px));
-}
-html.native-titlebar-overlay .app .window-titlebar-drag-strip {
-  display: block;
-  right: var(--native-titlebar-right, 0px);
-}
-/* The conversation (left) and the editor (right) live side by side as two
-   independent parts. The editor track is zero-width until the panel
-   opens, so the viewer host element stays in the DOM but takes no
-   space. */
+/* Keep the viewer mounted in a zero-width track while the editor is closed. */
 .content {
+  --main-titlebar-trailing-inset: calc(
+    var(--topbar-inline-padding) +
+    (var(--panel-toggle-reserved-width) - var(--topbar-inline-padding)) *
+    (1 - var(--editor-open-progress))
+  );
+
   --editor-restored-width: clamp(360px, var(--editor-width, 50%), calc(100% - 240px));
   /* Expansion fills the remainder beyond the saved width. Closing scales
      the resulting column to zero without changing the saved drag size. */
@@ -453,8 +583,12 @@ html.native-titlebar-overlay .app .window-titlebar-drag-strip {
     --terminal-open-progress var(--drawer-duration) var(--drawer-easing);
 }
 
-/* Opening the terminal carves a resizable second row out of the conversation
-   column. The editor keeps the full height in its own column. */
+/* Office pages need more horizontal room than a source-code pane. A saved
+   drag width still wins, and the conversation retains its existing floor. */
+.content:has(> .editor.office-reading) {
+  --editor-restored-width: clamp(360px, var(--editor-width, 64%), calc(100% - 240px));
+}
+
 .content.terminal-open {
   --terminal-open-progress: 1;
 }
@@ -467,12 +601,6 @@ html.native-titlebar-overlay .app .window-titlebar-drag-strip {
   grid-column: 2;
 }
 
-/* Open: the conversation and the editor share the content area. The
-   editor's width is `--editor-width`, set as the user drags the handle on
-   its left edge (see editor_resize.mbt); it defaults to half and is
-   clamped against the content area (`100%`, sidebar excluded) so the
-   editor floors at 360px while the conversation keeps at least 240px. The
-   clamp also re-fits the panel on window resize without any script. */
 .content.panel-open {
   --editor-open-progress: 1;
 }
@@ -484,7 +612,12 @@ html.native-titlebar-overlay .app .window-titlebar-drag-strip {
   --editor-expand-progress: 1;
 }
 
-/* The expanded editor occupies the main column and inherits its reservation. */
+/* Expansion must retain space for the shell's leading titlebar controls. */
 .content.panel-expanded .editor-tabsbar {
   padding-inline-start: var(--main-titlebar-leading-inset);
+}
+
+/* Account glyph from the bundled Codicon font. */
+.codicon-account::before {
+  content: "\eb99";
 }

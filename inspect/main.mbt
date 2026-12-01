@@ -7,22 +7,43 @@
 /// - `GET /viz_app.js`                        → the compiled frontend bundle
 /// - `GET /api/sessions`                      → JSON listing across known roots
 /// - `GET /api/sessions/<key>`                → `{found, events, events_bytes}` envelope
+///   (`?known_bytes=N` answers `{found, unchanged, events_bytes}` while the log
+///   is still N bytes, so a `--watch` viewer can poll cheaply)
 /// - `GET /api/sessions/<key>/openseek_session-<id>.jsonl` → raw session file (header line + events)
+/// - `GET /api/info`                          → `{server, version, identity}`, so a
+///   second `inspect` can tell whether a busy port already serves its sessions
+///
+/// The shell and bundle come from disk when running from a checkout (or when
+/// `--web-dir`/`--bundle` name them), and otherwise from the copies built into a
+/// published binary (`generated_assets.mbt`), so `moonx moonbitlang/inspect`
+/// needs no files beside it.
 ///
 /// It never writes to the stores, so pointing it at live session roots is safe.
 /// Session discovery is intentionally file-oriented: only
 /// `openseek_session-*.jsonl` files are listed, so `.DS_Store`, lock files, and
 /// malformed/husk directories do not show up as sessions.
 priv struct VizConfig {
-  port : Int
+  port : Int32
   host : String
   session_root : String
   session_root_name : String
   search_dirs : Array[String]
   web_dir : String
+  // Whether `--web-dir` (or its env) was given, rather than the `web` default.
+  // Only an explicit directory is searched when running outside a checkout.
+  web_dir_explicit : Bool
   bundle : String
   export_path : String
   export_session : String
+  // `--watch`: the served viewer re-checks the open session and the list.
+  watch : Bool
+  // `--ensure`: find or start the one loopback, token-protected server for
+  // these sessions (see ensure.mbt).
+  ensure : Bool
+  // Whether `--port` (or its env) was given; `--ensure` otherwise derives one.
+  port_explicit : Bool
+  // Exit after this many minutes without a request; 0 never exits.
+  idle_minutes : Int32
 }
 
 ///|
@@ -36,6 +57,7 @@ fn viz_config_from_matches(matches : @argparse.Matches) -> VizConfig raise {
     bundle,
     export_path,
     export_session,
+    idle_exit,
   ) = match matches {
     {
       values: {
@@ -47,19 +69,21 @@ fn viz_config_from_matches(matches : @argparse.Matches) -> VizConfig raise {
         "bundle": [bundle, ..],
         "export": [export_path, ..],
         "export-session": [export_session, ..],
+        "idle-exit": [idle_exit, ..],
         ..
       },
       ..
     } =>
       (
         port, host, session_root, session_root_name, web_dir, bundle, export_path,
-        export_session,
+        export_session, idle_exit,
       )
     _ => fail("missing parsed visualizer defaults")
   }
-  guard "\{export_session}".is_blank() || !"\{export_path}".is_blank() else {
+  guard export_session.is_blank() || !export_path.is_blank() else {
     fail("--export-session requires --export")
   }
+  let ensure = matches.flags.get("ensure") is Some(true)
   let host = host.trim()
   guard !host.is_empty() else {
     fail("--host or OPENSEEK_VIZ_HOST must not be empty")
@@ -81,14 +105,28 @@ fn viz_config_from_matches(matches : @argparse.Matches) -> VizConfig raise {
     session_root_name: "\{session_root_name}",
     search_dirs: effective_search_dirs(matches),
     web_dir,
+    web_dir_explicit: !(matches.sources.get("web-dir") is (Some(Default) | None)),
     bundle,
     export_path,
-    export_session: "\{export_session}".trim().to_owned(),
+    export_session: export_session.trim().to_owned(),
+    watch: matches.flags.get("watch") is Some(true),
+    ensure,
+    port_explicit: !(matches.sources.get("port") is (Some(Default) | None)),
+    idle_minutes: match idle_exit.trim() {
+      // Unset: an `--ensure` server is a shared background helper, so it goes
+      // away on its own; a server someone started by hand runs until stopped.
+      "" => if ensure { 60 } else { 0 }
+      text =>
+        @string.parse_int(text) catch {
+          _ =>
+            fail("--idle-exit must be a whole number of minutes, got: \{text}")
+        }
+    },
   }
 }
 
 ///|
-async fn main {
+fn main {
   let matches = cli_command().parse(env=@env.get_env_vars())
   let config = viz_config_from_matches(matches)
   // Keep main's fix (f26def11): an explicit --session-root drops the default
@@ -98,12 +136,23 @@ async fn main {
     [exe, ..] => module_root_from_exe(exe)
     [] => None
   }
-  let shell = shell_candidates(config.web_dir, module_root)
+  let shell = shell_candidates(
+    config.web_dir,
+    module_root,
+    web_dir_explicit=config.web_dir_explicit,
+  )
   let bundle_paths = bundle_candidates(
     config.bundle,
     config.web_dir,
     module_root,
+    web_dir_explicit=config.web_dir_explicit,
   )
+  // `--ensure` keys everything on the session root's real path and keeps its
+  // record there, so the root must exist before either is computed; a missing
+  // relative `.openseek` would otherwise hash the same in every project.
+  if config.ensure {
+    @fs.mkdir(config.session_root, recursive=true, allow_existing=true)
+  }
   let catalog = session_catalog(
     config.session_root,
     config.search_dirs,
@@ -123,39 +172,181 @@ async fn main {
       let scoped = rows.filter(row => {
         in_export_scope(row.id, config.export_session)
       })
-      guard scoped.iter().any(row => row.id == config.export_session) else {
+      guard scoped.any(row => row.id == config.export_session) else {
         fail(
           "openseek viz: no session '\{config.export_session}' in the scanned roots",
         )
       }
       scoped
     }
-    guard locate_bundle(bundle_paths) is Some(bundle_path) else {
+    let bundle = resolve_bundle(bundle_paths)
+    guard bundle.text() is Some(bundle_js) else {
       fail(
         "could not locate the viz_app.js bundle (build with `moon build cmd/viz_app --target js` or pass --bundle)",
       )
     }
-    let html = build_export_html(rows, shell, bundle_path)
-    @fs.write_file(config.export_path, html, create_mode=CreateOrTruncate)
+    guard resolve_shell(shell).text() is Some(shell_html) else {
+      fail("could not locate index.html shell (pass --web-dir)")
+    }
+    let html = build_export_html(rows, shell_html, bundle_js)
+    @fs.write_text(config.export_path, html, create_mode=CreateOrTruncate)
     // Name the embedded bundle: a stale artifact silently shadowing a
     // fresh build is invisible in the output file, but not in this line.
     println(
-      "openseek viz: wrote standalone export '\{config.export_path}' (\{rows.length()} session(s), \{html.length()} chars; bundle: \{bundle_path})",
+      "openseek viz: wrote standalone export '\{config.export_path}' (\{rows.length()} session(s), \{html.length()} chars; bundle: \{bundle.describe()})",
     )
+    return
+  }
+  let identity = server_identity(config.session_root, config.search_dirs)
+  let assets : ViewerAssets = {
+    shell,
+    bundle: bundle_paths,
+    watch: config.watch,
+    identity,
+  }
+  if config.ensure {
+    ensure_main(config, catalog, assets)
     return
   }
   let addr = @socket.Addr::parse("\{config.host}:\{config.port}") catch {
     _ => fail("invalid --host/--port: \{config.host}:\{config.port}")
   }
+  let server = @http.Server(addr, reuse_addr=true) catch {
+    @os_error.OsError(_, ..) as error => {
+      // The port is taken. If an `inspect` for these same sessions holds it,
+      // point at that one rather than fail: starting a second is never wanted.
+      let probe_host = if config.host == "0.0.0.0" {
+        "127.0.0.1"
+      } else {
+        config.host
+      }
+      if probe_inspect(probe_host, config.port, identity) {
+        println(
+          "openseek viz: already serving these sessions at http://\{probe_host}:\{config.port}",
+        )
+        return
+      }
+      raise error
+    }
+    error => raise error
+  }
+  print_serving(catalog, assets)
+  print_open_urls(config.host, config.port)
+  serve(server, catalog, assets, idle_ms=idle_ms(config.idle_minutes))
+}
+
+///|
+/// `--ensure`: reuse the server already serving these sessions, or become it.
+/// Either way the last startup line is `openseek viz: open <url>`, which is
+/// what a caller such as the TUI reads.
+async fn ensure_main(
+  config : VizConfig,
+  catalog : SessionCatalog,
+  assets : ViewerAssets,
+) -> Unit {
+  let ports = if config.port_explicit {
+    [config.port]
+  } else {
+    ensure_ports(assets.identity)
+  }
+  match ensure_server(config.session_root, assets.identity, ports) {
+    Reused(port, token) =>
+      println("openseek viz: open \{ensure_url(port, token)} (already running)")
+    Started(server, port, token) => {
+      print_serving(catalog, assets)
+      if config.idle_minutes > 0 {
+        println(
+          "openseek viz: exits after \{config.idle_minutes} idle minute(s)",
+        )
+      }
+      println("openseek viz: open \{ensure_url(port, token)}")
+      serve(
+        server,
+        catalog,
+        assets,
+        access={ token, port, },
+        idle_ms=idle_ms(config.idle_minutes),
+        watch_root=config.session_root,
+        on_exit=() => remove_own_record(config.session_root, port, token),
+      )
+    }
+  }
+}
+
+///|
+async fn print_serving(catalog : SessionCatalog, assets : ViewerAssets) -> Unit {
   println("openseek viz: serving \{catalog.roots.length()} session root(s)")
   for root in catalog.roots {
     println("openseek viz: sessions under '\{root.path}'")
   }
-  println("openseek viz: shell from '\{shell[0]}'")
-  print_open_urls(config.host, config.port)
-  let server = @http.Server(addr, reuse_addr=true)
-  server.run_forever((request, _body, conn) => {
-    handle(request, conn, catalog, shell, bundle_paths)
+  println("openseek viz: shell from \{resolve_shell(assets.shell).describe()}")
+  println(
+    "openseek viz: bundle from \{resolve_bundle(assets.bundle).describe()}",
+  )
+  if assets.watch {
+    println(
+      "openseek viz: --watch: open sessions refresh every \{watch_interval_ms}ms",
+    )
+  }
+}
+
+///|
+/// `--idle-exit` minutes in milliseconds; 0 stays 0 ("never").
+fn idle_ms(minutes : Int32) -> Int64 {
+  minutes.to_int64() * 60_000L
+}
+
+///|
+/// Serve until stopped; or, with a positive `idle_ms`, until that long passes
+/// with no request (a watching browser tab counts, since it asks every
+/// second); or, with `watch_root`, until that directory is deleted, so a
+/// server started for a temporary session root does not outlive it. Then
+/// `on_exit` runs and the server shuts down.
+async fn serve(
+  server : @http.Server,
+  catalog : SessionCatalog,
+  assets : ViewerAssets,
+  access? : Guard,
+  idle_ms~ : Int64,
+  watch_root? : String,
+  root_check_ms~ : Int32 = 10_000,
+  on_exit~ : async () -> Unit = () => (),
+) -> Unit {
+  let last_request = Ref(@async.now())
+  @async.with_task_group(group => {
+    if idle_ms > 0L || watch_root is Some(_) {
+      group.spawn_bg(no_wait=true) <| () => {
+        let mut check_every = 30_000
+        if idle_ms > 0L && idle_ms < check_every.to_int64() {
+          check_every = idle_ms.to_int()
+        }
+        if watch_root is Some(_) && root_check_ms < check_every {
+          check_every = root_check_ms
+        }
+        while true {
+          @async.sleep(check_every)
+          let reason = match watch_root {
+            Some(root) if !(@fs.exists(root) catch { _ => true }) =>
+              Some("session root '\{root}' is gone")
+            _ =>
+              if idle_ms > 0L && @async.now() - last_request.val >= idle_ms {
+                Some("idle for \{idle_ms / 60_000L} minute(s)")
+              } else {
+                None
+              }
+          }
+          if reason is Some(why) {
+            println("openseek viz: \{why}; exiting")
+            on_exit()
+            group.return_immediately()
+          }
+        }
+      }
+    }
+    server.run_forever((request, conn) => {
+      last_request.val = @async.now()
+      handle(request, conn, catalog, assets, access?)
+    })
   })
 }
 
@@ -165,7 +356,7 @@ async fn main {
 /// the discovered LAN URL a remote host can open; a specific bound host prints
 /// just that one URL. The LAN line is best-effort — if no external address can
 /// be found, say so rather than print a misleading URL.
-async fn print_open_urls(host : String, port : Int) -> Unit {
+async fn print_open_urls(host : String, port : Int32) -> Unit {
   if host != "0.0.0.0" {
     println("openseek viz: open http://\{host}:\{port}")
     return
@@ -196,14 +387,11 @@ async fn local_lan_ip() -> String? {
   let probe = @socket.UdpClient(@socket.Addr::parse("8.8.8.8:53")) catch {
     _ => return None
   }
-  let addr = probe.addr
+  let addr = probe.local_addr()
   probe.close()
   // The probe forces an IPv4 route, so the local address is IPv4; bail on the
   // unexpected IPv6 case rather than mis-format it.
-  if addr.is_ipv6() {
-    return None
-  }
-  let ip = addr.ip()
+  guard addr.ip is Ipv4(ip) else { return None }
   let a = (ip >> 24) & 255
   let b = (ip >> 16) & 255
   let c = (ip >> 8) & 255
@@ -215,11 +403,23 @@ async fn local_lan_ip() -> String? {
 }
 
 ///|
+/// Where the viewer's own files come from, plus whether to serve it in watch
+/// mode. Candidates are resolved per request, so a frontend rebuilt while the
+/// server runs is picked up on reload.
+priv struct ViewerAssets {
+  shell : Array[String]
+  bundle : Array[String]
+  watch : Bool
+  // What this server serves (`server_identity`), for `/api/info`.
+  identity : String
+}
+
+///|
 /// A fully-computed HTTP reply. Building it does no socket I/O, so the single
 /// send in `handle` is the only place a response is written — there is no way to
 /// start a second response (which would panic `send_response`).
 struct Reply {
-  code : Int
+  code : Int32
   reason : String
   content_type : String
   body : String
@@ -245,16 +445,39 @@ fn session_file_name(id : String) -> String {
 /// connection mid-body — is swallowed: the response was already started, so
 /// retrying would double-send. `run_forever` keeps serving other connections.
 async fn handle(
-  request : @http.Request,
+  request : @http.RequestHeader,
   conn : @http.ServerConnection,
   catalog : SessionCatalog,
-  shell : Array[String],
-  bundle : Array[String],
+  assets : ViewerAssets,
+  access? : Guard,
 ) -> Unit {
-  let reply = build_reply(request, catalog, shell, bundle) catch {
-    error => text_reply(500, "Internal Server Error", "error: \{error}")
+  // An `--ensure` server answers only its own loopback name and its token;
+  // `/api/info` stays open so another `inspect` can recognise it.
+  let path = strip_query(request.path)
+  let (reply, set_cookie) = match access {
+    Some(access) if path != "/api/info" =>
+      if !access.host_allowed(request.headers) {
+        (text_reply(403, "Forbidden", "unexpected Host header"), None)
+      } else if !access.authorized(request.path, request.headers) {
+        (
+          text_reply(
+            403, "Forbidden", "missing or wrong token: open the URL `inspect --ensure` printed",
+          ),
+          None,
+        )
+      } else {
+        // Opening the printed `?t=` URL leaves the token in a cookie, so the
+        // page's own requests for the bundle and the session API get through.
+        let cookie = if query_param(request.path, "t") is Some(_) {
+          Some(access.cookie())
+        } else {
+          None
+        }
+        (build_reply_or_500(request, catalog, assets), cookie)
+      }
+    _ => (build_reply_or_500(request, catalog, assets), None)
   }
-  send_reply(conn, reply) catch {
+  send_reply(conn, reply, set_cookie?) catch {
     // The send already started, so a mid-body failure (client hung up) must not
     // trigger a second send_response. Swallow it; run_forever keeps serving.
     _ => ()
@@ -262,20 +485,38 @@ async fn handle(
 }
 
 ///|
-async fn send_reply(conn : @http.ServerConnection, reply : Reply) -> Unit {
-  conn.send_response(reply.code, reply.reason, extra_headers={
+async fn build_reply_or_500(
+  request : @http.RequestHeader,
+  catalog : SessionCatalog,
+  assets : ViewerAssets,
+) -> Reply {
+  build_reply(request, catalog, assets) catch {
+    error => text_reply(500, "Internal Server Error", "error: \{error}")
+  }
+}
+
+///|
+async fn send_reply(
+  conn : @http.ServerConnection,
+  reply : Reply,
+  set_cookie? : String,
+) -> Unit {
+  let headers : Map[@http.CaseInsensitiveString, String] = {
     "Content-Type": reply.content_type,
-  })
-  conn.write_string(reply.body)
+  }
+  if set_cookie is Some(cookie) {
+    headers.set(@http.CaseInsensitiveString("Set-Cookie"), cookie)
+  }
+  conn.send_response(reply.code, reply.reason, extra_headers=headers)
+  conn.text.write(reply.body)
   conn.end_response()
 }
 
 ///|
 async fn build_reply(
-  request : @http.Request,
+  request : @http.RequestHeader,
   catalog : SessionCatalog,
-  shell : Array[String],
-  bundle : Array[String],
+  assets : ViewerAssets,
 ) -> Reply {
   guard request.meth is Get else {
     return text_reply(405, "Method Not Allowed", "only GET is supported")
@@ -283,21 +524,47 @@ async fn build_reply(
   let path = strip_query(request.path)
   match path {
     "/" | "/index.html" =>
-      search_reply(
-        shell, "text/html; charset=utf-8", "index.html not found; pass --web-dir or run from the openseek checkout",
-      )
+      match resolve_shell(assets.shell).text() {
+        Some(html) =>
+          {
+            code: 200,
+            reason: "OK",
+            content_type: "text/html; charset=utf-8",
+            body: if assets.watch {
+              shell_with_watch(html, watch_interval_ms)
+            } else {
+              html
+            },
+          }
+        None =>
+          text_reply(
+            404, "Not Found", "index.html not found; pass --web-dir or run from the openseek checkout",
+          )
+      }
     "/viz_app.js" =>
-      match locate_bundle(bundle) {
-        Some(path) => asset_reply(path, "text/javascript; charset=utf-8")
+      match resolve_bundle(assets.bundle).text() {
+        Some(js) =>
+          {
+            code: 200,
+            reason: "OK",
+            content_type: "text/javascript; charset=utf-8",
+            body: js,
+          }
         None =>
           text_reply(
             404, "Not Found", "viz_app.js not found; build it with: moon build",
           )
       }
     "/api/sessions" => session_list_reply(catalog)
+    "/api/info" => info_reply(assets.identity)
     _ =>
       match path.strip_prefix("/api/sessions/") {
-        Some(rest) => session_path_reply(catalog, "\{rest}")
+        Some(rest) =>
+          session_path_reply(
+            catalog,
+            "\{rest}",
+            known_bytes?=known_bytes_param(request.path),
+          )
         None => text_reply(404, "Not Found", "no route for \{path}")
       }
   }
@@ -308,14 +575,19 @@ async fn build_reply(
 /// `/api/sessions/` route prefix. A key is either legacy `<id>` for the first
 /// matching file, or an opaque key returned by `/api/sessions`. Both segments
 /// are percent-decoded — ids containing URL-reserved characters (spaces, `?`,
-/// `#`) must decode in both positions to resolve the right session. The
+/// `#`) must decode in both positions to resolve the right session. `+` stays
+/// literal, as it is in a path segment, and malformed escapes stay verbatim. The
 /// resolved path always comes from the catalog scan, never from the URL file
 /// segment.
-async fn session_path_reply(catalog : SessionCatalog, rest : String) -> Reply {
+async fn session_path_reply(
+  catalog : SessionCatalog,
+  rest : String,
+  known_bytes? : Int64,
+) -> Reply {
   let (key, file) = match rest.split_once("/") {
-    None => (percent_decode(rest), None)
+    None => (@percent.decode_lossy(rest), None)
     Some((key, file)) =>
-      (percent_decode("\{key}"), Some(percent_decode("\{file}")))
+      (@percent.decode_lossy(key), Some(@percent.decode_lossy(file)))
   }
   let row = match catalog.lookup(key) {
     Some(found) => found
@@ -325,7 +597,7 @@ async fn session_path_reply(catalog : SessionCatalog, rest : String) -> Reply {
     return text_reply(400, "Bad Request", "invalid session id")
   }
   match file {
-    None => session_envelope_reply(row.path)
+    None => session_envelope_reply(row.path, known_bytes?)
     Some(name) if name == session_file_name(row.id) =>
       asset_reply(row.path, "application/x-ndjson; charset=utf-8")
     Some(other) =>
@@ -353,36 +625,35 @@ fn valid_session_id(value : String) -> Bool {
 /// as success regardless of status code, so absence and content must be encoded
 /// in the body rather than signalled by 404. `events` is the raw session-file
 /// text — the header line followed by event lines — which the frontend parser
-/// splits apart itself.
-async fn session_envelope_reply(path : String) -> Reply {
-  json_reply(session_envelope_body(path))
-}
-
-///|
-/// The `{found, events, events_bytes}` payload for one session, factored out of
-/// `session_envelope_reply` so the standalone exporter can bake the exact same
-/// body the live server would return into the embedded data map.
-async fn session_envelope_body(path : String) -> Json {
+/// splits apart itself. `events_bytes` is the byte length of exactly that text,
+/// read once, so it can never claim bytes the reply does not carry.
+///
+/// With `known_bytes` (a watching viewer's current size), a log that has not
+/// changed size answers `{ "found": true, "unchanged": true, "events_bytes" }`
+/// instead of resending the whole file. Session logs are append-only between
+/// compactions, and a compaction rewrites the file to a different size.
+async fn session_envelope_reply(path : String, known_bytes? : Int64) -> Reply {
   if !@fs.exists(path) {
-    return { "found": false }
+    return json_reply({ "found": false })
   }
-  {
+  if known_bytes is Some(known) && file_size(path) == known {
+    return json_reply({
+      "found": true,
+      "unchanged": true,
+      "events_bytes": Json(known.to_double()),
+    })
+  }
+  let bytes = @fs.read_binary(path)
+  json_reply({
     "found": true,
-    "events": read_text_lossy(path),
-    "events_bytes": Json(file_size(path).to_double()),
-  }
+    "events": @utf8.decode_lossy(bytes),
+    "events_bytes": Json(bytes.length().to_double()),
+  })
 }
 
 ///|
 async fn session_list_reply(catalog : SessionCatalog) -> Reply {
-  json_reply(session_list_json(catalog.rows()))
-}
-
-///|
-/// The `/api/sessions` listing as JSON, shared by the live route and the
-/// standalone exporter so both encode the sidebar rows identically.
-fn session_list_json(rows : Array[SessionListRow]) -> Json {
-  rows.map(row => row.to_json()).to_json()
+  json_reply(Json(catalog.rows().map(row => row.to_json())))
 }
 
 ///|
@@ -395,17 +666,13 @@ fn session_list_json(rows : Array[SessionListRow]) -> Json {
 /// current parser: the bundle that understands these logs ships alongside them.
 async fn build_export_html(
   rows : Array[SessionListRow],
-  shell : Array[String],
-  bundle_path : String,
+  shell_html : String,
+  bundle_js : String,
 ) -> String {
-  let shell_html = read_first_existing(
-    shell, "index.html shell (build with `moon build` or pass --web-dir)",
-  )
-  let bundle_js = read_text_lossy(bundle_path)
   let sessions : Array[@viz_export.Session] = []
   for row in rows {
     sessions.push(
-      @viz_export.Session(
+      Session(
         key=row.key,
         id=row.id,
         root=row.root,
@@ -418,18 +685,6 @@ async fn build_export_html(
     )
   }
   @viz_export.StandaloneExport(shell_html, bundle_js).render(sessions)
-}
-
-///|
-/// Read the first existing candidate as text, or fail naming what was missing.
-async fn read_first_existing(
-  candidates : Array[String],
-  what : String,
-) -> String {
-  match first_existing(candidates) {
-    Some(path) => read_text_lossy(path)
-    None => fail("could not locate \{what}")
-  }
 }
 
 ///|
@@ -451,7 +706,7 @@ async fn locate_bundle(candidates : Array[String]) -> String? {
       "openseek viz: warning: --bundle '\{explicit}' does not exist; auto-locating instead",
     )
   }
-  let mut best : (String, Int64, Int)? = None
+  let mut best : (String, Int64, Int32)? = None
   for candidate in rest {
     if candidate == "" || !@fs.exists(candidate) {
       continue
@@ -473,11 +728,11 @@ async fn locate_bundle(candidates : Array[String]) -> String? {
 }
 
 ///|
-async fn file_mtime(path : String) -> (Int64, Int)? {
+async fn file_mtime(path : String) -> (Int64, Int32)? {
   let file = @fs.open(path, mode=ReadOnly) catch { _ => return None }
   defer file.close()
   let stamp = file.mtime() catch { _ => return None }
-  Some(stamp)
+  Some((stamp.sec(), stamp.subsec_nanos()))
 }
 
 ///|
@@ -520,7 +775,7 @@ priv struct SessionListRow {
   is_marker : Bool
   path : String
   last_active : Int64?
-  last_active_nanoseconds : Int
+  last_active_nanoseconds : Int32
   first_prompt : String
 }
 
@@ -528,7 +783,7 @@ priv struct SessionListRow {
 fn SessionListRow::to_json(self : SessionListRow) -> Json {
   let last_active : Json = match self.last_active {
     Some(seconds) => Json(seconds.to_double())
-    None => Json::null()
+    None => null
   }
   {
     "key": self.key,
@@ -542,7 +797,7 @@ fn SessionListRow::to_json(self : SessionListRow) -> Json {
 }
 
 ///|
-fn compare_session_list_rows(a : SessionListRow, b : SessionListRow) -> Int {
+fn compare_session_list_rows(a : SessionListRow, b : SessionListRow) -> Int32 {
   match (a.last_active, b.last_active) {
     (Some(a_time), Some(b_time)) => {
       // Most recently active first: compare b to a for a descending order.
@@ -568,7 +823,7 @@ fn compare_session_list_rows(a : SessionListRow, b : SessionListRow) -> Int {
 fn compare_session_list_row_labels(
   a : SessionListRow,
   b : SessionListRow,
-) -> Int {
+) -> Int32 {
   let root_order = a.root_label.compare(b.root_label)
   if root_order != 0 {
     root_order
@@ -745,7 +1000,7 @@ fn should_skip_session_file_scan_dir(name : String) -> Bool {
 }
 
 ///|
-let first_prompt_scan_limit : Int = 50
+let first_prompt_scan_limit : Int32 = 50
 
 ///|
 async fn unique_roots(roots : Array[SessionRoot]) -> Array[SessionRoot] {
@@ -765,9 +1020,9 @@ async fn unique_roots(roots : Array[SessionRoot]) -> Array[SessionRoot] {
 async fn first_prompt_in_log(path : String) -> String {
   let file = @fs.open(path, mode=ReadOnly) catch { _ => return "" }
   defer file.close()
-  let _ = file.read_until("\n") catch { _ => return "" }
+  let _ = file.text.read_until("\n") catch { _ => return "" }
   for _ in 0..<first_prompt_scan_limit {
-    let next = file.read_until("\n") catch { _ => return "" }
+    let next = file.text.read_until("\n") catch { _ => return "" }
     guard next is Some(line) else { break }
     if line.is_blank() {
       continue
@@ -776,7 +1031,13 @@ async fn first_prompt_in_log(path : String) -> String {
       _ => return ""
     }
     if event.item() is User(message) {
-      return message.content()
+      let content = message.content()
+      let text = content.text()
+      return if text.is_blank() && !content.is_text_only() {
+        "[Image]"
+      } else {
+        text
+      }
     }
   }
   ""
@@ -884,10 +1145,9 @@ fn session_id_from_file_name(name : String) -> String? {
 }
 
 ///|
-async fn session_file_stamp(path : String) -> (Int64?, Int) {
+async fn session_file_stamp(path : String) -> (Int64?, Int32) {
   let stamp = @fs.mtime(path) catch { _ => return (None, 0) }
-  let (seconds, nanoseconds) = stamp
-  (Some(seconds), nanoseconds)
+  (Some(stamp.sec()), stamp.subsec_nanos())
 }
 
 ///|
@@ -955,7 +1215,7 @@ fn join_path(parent : String, child : String) -> String {
 /// user serving another project's sessions (`moon run ../openseek/cmd/...`)
 /// ends up with CWD-relative asset defaults pointing at the wrong tree. But
 /// the binary itself always sits at
-/// `<root>/_build/<target>/<profile>/build/bobzhang/inspect/...`, so everything
+/// `<root>/_build/<target>/<profile>/build/moonbitlang/inspect/...`, so everything
 /// before the `_build` component locates the checkout and its assets,
 /// wherever the server was started from.
 fn module_root_from_exe(exe : String) -> String? {
@@ -975,8 +1235,20 @@ fn module_root_from_exe(exe : String) -> String? {
 /// (CWD-relative by default, preserving in-checkout behavior), then the
 /// checkout's own `web/` derived from the executable path, so running from
 /// another project's directory needs no flags.
-fn shell_candidates(web_dir : String, module_root : String?) -> Array[String] {
-  let candidates = ["\{web_dir}/index.html"]
+///
+/// Outside a checkout (`module_root` is `None`, e.g. under `moonx`) only an
+/// explicit `--web-dir` is searched: the default `web/` would otherwise pick up
+/// whatever unrelated `web/index.html` the current project has, instead of the
+/// shell built into the binary.
+fn shell_candidates(
+  web_dir : String,
+  module_root : String?,
+  web_dir_explicit~ : Bool,
+) -> Array[String] {
+  let candidates = []
+  if web_dir_explicit || module_root is Some(_) {
+    candidates.push("\{web_dir}/index.html")
+  }
   if module_root is Some(root) {
     candidates.push("\{root}/web/index.html")
   }
@@ -992,36 +1264,31 @@ fn shell_candidates(web_dir : String, module_root : String?) -> Array[String] {
 /// executable-derived checkout root. This lets `moon build cmd/viz_app
 /// --target js` followed by `moon run inspect` work with no copy step —
 /// from any directory.
+///
+/// Outside a checkout only an explicit `--bundle` or `--web-dir` is searched,
+/// as for the shell: the CWD-relative build outputs belong to a checkout, and
+/// the binary carries its own bundle.
 fn bundle_candidates(
   bundle : String,
   web_dir : String,
   module_root : String?,
+  web_dir_explicit~ : Bool,
 ) -> Array[String] {
   let build_outputs = [
-    "_build/js/release/build/bobzhang/openseek-viz-app/openseek-viz-app.js", "_build/js/debug/build/bobzhang/openseek-viz-app/openseek-viz-app.js",
+    "_build/js/release/build/moonbitlang/openseek-viz-app/openseek-viz-app.js", "_build/js/debug/build/moonbitlang/openseek-viz-app/openseek-viz-app.js",
   ]
-  let candidates = [bundle, "\{web_dir}/viz_app.js", ..build_outputs]
+  let candidates = [bundle]
+  if web_dir_explicit || module_root is Some(_) {
+    candidates.push("\{web_dir}/viz_app.js")
+  }
   if module_root is Some(root) {
+    candidates.append(build_outputs)
     candidates.push("\{root}/web/viz_app.js")
     for path in build_outputs {
       candidates.push("\{root}/\{path}")
     }
   }
   candidates
-}
-
-///|
-/// Serve the first existing candidate file, or a 404 carrying `missing` so
-/// the error names the fix rather than just the failure.
-async fn search_reply(
-  candidates : Array[String],
-  content_type : String,
-  missing : String,
-) -> Reply {
-  match first_existing(candidates) {
-    Some(path) => asset_reply(path, content_type)
-    None => text_reply(404, "Not Found", missing)
-  }
 }
 
 ///|
@@ -1040,7 +1307,7 @@ async fn asset_reply(path : String, content_type : String) -> Reply {
 /// keeps that prefix, and the torn final line then fails to parse client-side
 /// and is reported as a benign truncated tail.
 async fn read_text_lossy(path : String) -> String {
-  @utf8.decode_lossy(@fs.read_file(path).binary())
+  @utf8.decode_lossy(@fs.read_binary(path))
 }
 
 ///|
@@ -1063,7 +1330,7 @@ fn json_reply(body : Json) -> Reply {
 }
 
 ///|
-fn text_reply(code : Int, reason : String, message : String) -> Reply {
+fn text_reply(code : Int32, reason : String, message : String) -> Reply {
   { code, reason, content_type: "text/plain; charset=utf-8", body: message, }
 }
 
@@ -1077,54 +1344,24 @@ fn strip_query(path : String) -> String {
 }
 
 ///|
-/// Percent-decode a URL path segment (`%XX` → byte), assembling the decoded
-/// bytes and interpreting them as UTF-8. Non-`%` characters pass through as
-/// their own UTF-8 bytes. `+` is left as-is (it is literal in path segments).
-/// A malformed `%` escape is left verbatim, and undecodable bytes fall back to
-/// the original string.
-fn percent_decode(s : String) -> String {
-  let chars = s.to_array()
-  let bytes : Array[Byte] = []
-  for i = 0 {
-    match chars[i:] {
-      [] => break
-      // A complete %XX escape needs two hex digits after the percent: the
-      // view pattern checks the remaining length, the guard checks the
-      // digits, and a truncated or malformed escape falls through to the
-      // verbatim arm.
-      ['%', high, low, ..] if hex_val(high) is Some(h) &&
-        hex_val(low) is Some(l) => {
-        bytes.push(((h * 16 + l) & 0xff).to_byte())
-        continue i + 3
-      }
-      [c, ..] => {
-        for byte in @utf8.encode(c.to_string()) {
-          bytes.push(byte)
-        }
-        continue i + 1
-      }
-    }
-  }
-  @utf8.decode(Bytes::from_array(bytes)) catch {
-    _ => s
-  }
-}
-
-///|
-fn hex_val(c : Char) -> Int? {
-  match c {
-    '0'..='9' => Some(c.to_int() - '0')
-    'a'..='f' => Some(c.to_int() - 'a' + 10)
-    'A'..='F' => Some(c.to_int() - 'A' + 10)
-    _ => None
-  }
-}
-
-///|
 fn cli_command() -> @argparse.Command {
   Command(
     "openseek-viz",
     about="Read-only web server for the OpenSeek session visualizer.",
+    flags=[
+      FlagArg(
+        "watch",
+        long="watch",
+        env="OPENSEEK_VIZ_WATCH",
+        about="Keep the browser live: the open session and the session list refresh as their logs grow.",
+      ),
+      FlagArg(
+        "ensure",
+        long="ensure",
+        env="OPENSEEK_VIZ_ENSURE",
+        about="Find or start the one server for these sessions: reuse a running one, otherwise serve on loopback at a port derived from --session-root, behind a token, exiting after --idle-exit minutes. Prints `openseek viz: open <url>` either way.",
+      ),
+    ],
     options=[
       OptionArg(
         "port",
@@ -1176,6 +1413,13 @@ fn cli_command() -> @argparse.Command {
         about="Path to the compiled viz_app.js; defaults to auto-locating the moon build output.",
       ),
       OptionArg(
+        "idle-exit",
+        long="idle-exit",
+        env="OPENSEEK_VIZ_IDLE_EXIT",
+        default_values=[""],
+        about="Exit after this many minutes without a request; 0 never exits. Defaults to 60 with --ensure, otherwise never.",
+      ),
+      OptionArg(
         "export",
         long="export",
         env="OPENSEEK_VIZ_EXPORT",
@@ -1203,7 +1447,7 @@ fn in_export_scope(id : String, target : String) -> Bool {
     return true
   }
   guard id.strip_prefix("\{target}-sr-") is Some(digits) else { return false }
-  !digits.is_empty() && digits.iter().all(c => c.is_ascii_digit())
+  !digits.is_empty() && digits.all(c => c.is_ascii_digit())
 }
 
 ///|
@@ -1243,7 +1487,7 @@ fn effective_search_dirs(matches : @argparse.Matches) -> Array[String] {
 }
 
 ///|
-fn parse_port(text : String) -> Int raise {
+fn parse_port(text : String) -> Int32 raise {
   @string.parse_int(text) catch {
     _ => fail("--port or OPENSEEK_VIZ_PORT must be an integer, got: \{text}")
   }
@@ -1254,9 +1498,11 @@ async test "locate_bundle prefers the freshest artifact; explicit wins" {
   let root = @fs.tmpdir(prefix="openseek-viz-bundle-")
   let old_path = "\{root}/old.js"
   let new_path = "\{root}/new.js"
-  @fs.write_file(old_path, "old", create_mode=CreateOrTruncate)
-  // Written after, so strictly newer (APFS nanosecond mtimes).
-  @fs.write_file(new_path, "new", create_mode=CreateOrTruncate)
+  @fs.write_text(old_path, "old", create_mode=CreateOrTruncate)
+  // Written after a settling delay, so strictly newer even on filesystems with
+  // coarse timestamp granularity (CI containers are not always APFS).
+  @async.sleep(20)
+  @fs.write_text(new_path, "new", create_mode=CreateOrTruncate)
   // No explicit bundle: recency beats candidate order.
   assert_eq(locate_bundle(["", old_path, new_path]), Some(new_path))
   assert_eq(locate_bundle(["", new_path, old_path]), Some(new_path))
@@ -1265,5 +1511,5 @@ async test "locate_bundle prefers the freshest artifact; explicit wins" {
   // Missing candidates are skipped; nothing existing is None.
   assert_eq(locate_bundle(["", "\{root}/absent.js", old_path]), Some(old_path))
   assert_eq(locate_bundle(["", "\{root}/absent.js"]), None)
-  @fs.rmdir(root, recursive=true)
+  @fs.remove(root, recursive=true)
 }

@@ -1,8 +1,8 @@
 ///|
-const SearchDebounceMs : Int = 250
+const SearchDebounceMs : Int32 = 250
 
 ///|
-const MaxSearchResults : Int = 20000
+const MaxSearchResults : Int32 = 20000
 
 ///|
 fn fresh_page() -> Page {
@@ -23,13 +23,15 @@ fn fresh_page() -> Page {
     file_count: 0,
     limit_hit: false,
     collapsed: Map([]),
+    selected: Set([]),
+    semantic_selection_revision: 0,
+    semantic_filter: AllSemanticResults,
     visible_lines: InitialVisibleSearchLines,
     phase: Idle,
     pattern_repair_phase: PatternRepairIdle,
     pattern_repair_message: None,
     pattern_repair_candidate: None,
-    pattern_repair_validation_status: None,
-    pattern_repair_instruction: "",
+    pattern_repair_trace: [],
     generation: 0,
     delay_ms: SearchDebounceMs,
   }
@@ -40,13 +42,17 @@ fn fresh_page() -> Page {
 /// generation deliberately survives the reset so an A -> B -> A transition
 /// cannot make an old reply current again, while the armed Search mode and its
 /// semantic settings survive the checkout switch.
-pub fn State::reset_checkout(self : State) -> State {
+pub fn State::reset_checkout(self : State, text_only~ : Bool = false) -> State {
   let generation = self.generation + 1
   {
     page: {
       ..fresh_page(),
       generation,
-      mode: self.page.mode,
+      mode: if text_only {
+        Text
+      } else {
+        self.page.mode
+      },
       text: fresh_page().text,
       semantic: { ..self.page.semantic, hits: [], partial: false, },
     },
@@ -64,7 +70,11 @@ fn Input::root_text(self : Input) -> String {
 /// Host echoes it back in progress notifications so a stream can be fenced
 /// against the same owner/root/generation triple as the final reply.
 fn Input::semantic_session_key(self : Input) -> String {
-  "semantic-search:\{self.owner.channel.uri_authority()}:\{self.owner.session}:\{self.root_text()}"
+  match self.owner {
+    Host(owner) =>
+      "semantic-search:\{owner.channel.uri_authority()}:\{owner.session}:\{self.root_text()}"
+    Cloud(..) => "semantic-search:\{self.owner.key()}:\{self.root_text()}"
+  }
 }
 
 ///|
@@ -85,6 +95,7 @@ fn State::schedule(
       ..page,
       text: { ..page.text, matches: [], },
       semantic: { ..page.semantic, hits: [], partial: false, },
+      selected: Set([]),
       match_count: 0,
       file_count: 0,
       limit_hit: false,
@@ -97,6 +108,7 @@ fn State::schedule(
       ..page,
       text: page.text,
       semantic: { ..page.semantic, hits: [], partial: false, },
+      selected: Set([]),
       match_count: if page.mode is Semantic {
         0
       } else {
@@ -155,9 +167,12 @@ pub fn State::handle(self : State, msg : Msg, input : Input) -> State {
           semantic: { ..page.semantic, hits: [], partial: false, },
           pattern_repair_phase: PatternRepairIdle,
           pattern_repair_message: None,
+          pattern_repair_candidate: None,
+          pattern_repair_trace: [],
           match_count: 0,
           file_count: 0,
           collapsed: Map([]),
+          selected: Set([]),
         },
         input,
         immediate=false,
@@ -186,31 +201,11 @@ pub fn State::handle(self : State, msg : Msg, input : Input) -> State {
     ToggleDetails =>
       { ..self, page: { ..page, details_open: !page.details_open, }, }
     FixPattern =>
-      {
-        ..self,
-        page: {
-          ..page,
-          pattern_repair_phase: PatternRepairComposer,
-          pattern_repair_message: None,
-          pattern_repair_candidate: None,
-        },
-      }
-    OpenPatternRepair(instruction) =>
-      {
-        ..self,
-        page: {
-          ..page,
-          pattern_repair_phase: PatternRepairComposer,
-          pattern_repair_instruction: instruction,
-          pattern_repair_message: None,
-          pattern_repair_candidate: None,
-        },
-      }
-    PatternRepairInstructionChanged(instruction) =>
-      { ..self, page: { ..page, pattern_repair_instruction: instruction, }, }
-    SubmitPatternRepair =>
-      if page.pattern_repair_phase is PatternRepairComposer &&
-        !page.pattern_repair_instruction.trim().to_owned().is_empty() {
+      if page.pattern_repair_phase is PatternRepairRequested {
+        self
+      } else if page.mode is Semantic &&
+        page.semantic.patterns.length() > 0 &&
+        !page.semantic.patterns[0].trim().is_empty() {
         {
           ..self,
           page: {
@@ -218,76 +213,88 @@ pub fn State::handle(self : State, msg : Msg, input : Input) -> State {
             pattern_repair_phase: PatternRepairRequested,
             pattern_repair_message: None,
             pattern_repair_candidate: None,
+            pattern_repair_trace: [],
           },
         }
-      } else {
-        self
-      }
-    PatternRepairPreview(
-      root~,
-      generation~,
-      candidate_pattern~,
-      validation_status~,
-      message~
-    ) =>
-      if page.mode is Semantic &&
-        input.root_text() == root &&
-        page.generation == generation &&
-        page.pattern_repair_phase is PatternRepairRequested {
+      } else if page.mode is Semantic {
         {
           ..self,
           page: {
             ..page,
-            pattern_repair_phase: PatternRepairPreview,
-            pattern_repair_message: Some(message),
-            pattern_repair_candidate: Some(candidate_pattern),
-            pattern_repair_validation_status: Some(validation_status),
+            pattern_repair_phase: PatternRepairInputRequired,
+            pattern_repair_message: None,
+            pattern_repair_candidate: None,
+            pattern_repair_trace: [],
           },
         }
       } else {
         self
       }
-    AcceptPatternRepair =>
-      match page.pattern_repair_candidate {
-        Some(pattern) if page.mode is Semantic =>
-          self.handle(PatternChanged(0, pattern), input)
-        _ => self
+    PatternRepairFinished(root~, generation~, reply~) => {
+      guard page.mode is Semantic &&
+        input.root_text() == root &&
+        page.generation == generation &&
+        page.pattern_repair_phase is PatternRepairRequested else {
+        return self
       }
-    RejectPatternRepair =>
+      let (phase, message, candidate, trace) = match reply {
+        Some(reply) =>
+          match reply.validation_status {
+            Passed if reply.candidate_pattern is Some(candidate) => {
+              guard page.semantic.patterns.length() > 0 &&
+                !candidate.trim().is_empty() else {
+                return self
+              }
+              let patterns = page.semantic.patterns.copy()
+              patterns[0] = candidate
+              return self.schedule(
+                {
+                  ..page,
+                  semantic: { ..page.semantic, patterns, },
+                  pattern_repair_phase: PatternRepairIdle,
+                  pattern_repair_message: None,
+                  pattern_repair_candidate: None,
+                  pattern_repair_trace: [],
+                },
+                input,
+                immediate=true,
+              )
+            }
+            Unavailable =>
+              (
+                PatternRepairUnavailable,
+                Some(reply.message),
+                reply.candidate_pattern,
+                reply.trace,
+              )
+            TimedOut => (PatternRepairTimedOut, None, None, reply.trace)
+            Passed | Failed => {
+              let candidate = match reply.candidate_pattern {
+                Some(candidate) if !candidate.trim().is_empty() =>
+                  Some(candidate)
+                _ => None
+              }
+              (
+                PatternRepairValidationFailed,
+                Some(reply.message),
+                candidate,
+                reply.trace,
+              )
+            }
+          }
+        None => (PatternRepairFailed, None, None, [])
+      }
       {
         ..self,
         page: {
           ..page,
-          pattern_repair_phase: PatternRepairIdle,
-          pattern_repair_message: None,
-          pattern_repair_candidate: None,
-          pattern_repair_instruction: "",
+          pattern_repair_phase: phase,
+          pattern_repair_message: message,
+          pattern_repair_candidate: candidate,
+          pattern_repair_trace: trace,
         },
       }
-    PatternRepairFailed(
-      root~,
-      generation~,
-      candidate_pattern~,
-      validation_status~,
-      message~
-    ) =>
-      if page.mode is Semantic &&
-        input.root_text() == root &&
-        page.generation == generation &&
-        page.pattern_repair_phase is PatternRepairRequested {
-        {
-          ..self,
-          page: {
-            ..page,
-            pattern_repair_phase: PatternRepairFailed,
-            pattern_repair_message: Some(message),
-            pattern_repair_candidate: Some(candidate_pattern),
-            pattern_repair_validation_status: Some(validation_status),
-          },
-        }
-      } else {
-        self
-      }
+    }
     IncludeChanged(include_glob) =>
       self.schedule({ ..page, include_glob, }, input, immediate=false)
     ExcludeChanged(exclude_glob) =>
@@ -304,7 +311,7 @@ pub fn State::handle(self : State, msg : Msg, input : Input) -> State {
           pattern_repair_phase: PatternRepairIdle,
           pattern_repair_message: None,
           pattern_repair_candidate: None,
-          pattern_repair_instruction: "",
+          pattern_repair_trace: [],
         },
         input,
         immediate=false,
@@ -322,6 +329,7 @@ pub fn State::handle(self : State, msg : Msg, input : Input) -> State {
           pattern_repair_phase: PatternRepairIdle,
           pattern_repair_message: None,
           pattern_repair_candidate: None,
+          pattern_repair_trace: [],
         },
       }
     RemovePattern(index) => {
@@ -336,6 +344,7 @@ pub fn State::handle(self : State, msg : Msg, input : Input) -> State {
           pattern_repair_phase: PatternRepairIdle,
           pattern_repair_message: None,
           pattern_repair_candidate: None,
+          pattern_repair_trace: [],
         },
         input,
         immediate=false,
@@ -351,11 +360,29 @@ pub fn State::handle(self : State, msg : Msg, input : Input) -> State {
     }
     CollapseAll => {
       let collapsed : Map[String, Bool] = Map([])
-      for path in page.active_paths() {
-        collapsed[path] = true
+      if page.mode is Semantic {
+        for pattern in semantic_groups(page.semantic.hits, hit => hit.rule_id) {
+          collapsed[semantic_pattern_key(pattern.key)] = true
+          for file in semantic_groups(pattern.hits, hit => hit.path) {
+            collapsed[semantic_file_key(pattern.key, file.key)] = true
+          }
+        }
+      } else {
+        for path in page.active_paths() {
+          collapsed[path] = true
+        }
       }
       { ..self, page: { ..page, collapsed, }, }
     }
+    ClearSelection =>
+      {
+        ..self,
+        page: {
+          ..page,
+          selected: Set([]),
+          semantic_selection_revision: page.semantic_selection_revision + 1,
+        },
+      }
     ShowMore =>
       {
         ..self,
@@ -375,6 +402,17 @@ pub fn State::handle(self : State, msg : Msg, input : Input) -> State {
       }
       { ..self, page: { ..page, collapsed, }, }
     }
+    ToggleSemanticHit(key) =>
+      { ..self, page: page.toggle_semantic_selection([key]), }
+    ToggleSemanticGroup(pattern~, path~) =>
+      {
+        ..self,
+        page: page.toggle_semantic_selection(
+          page.semantic_hits_in(pattern~, path?).map(semantic_hit_key),
+        ),
+      }
+    SetSemanticResultFilter(filter) =>
+      { ..self, page: { ..page, semantic_filter: filter, }, }
     RequestStarted(owner~, root~, generation~) =>
       if input.owner == owner &&
         input.root_text() == root &&
@@ -398,7 +436,8 @@ pub fn State::handle(self : State, msg : Msg, input : Input) -> State {
       }
       let phase = match reply.error {
         None => Ready
-        Some(error) => Failed(code=error.code, message=error.message)
+        Some(error) =>
+          Failed(code=error.code, message=Diagnostic(error.message))
       }
       {
         ..self,
@@ -436,7 +475,8 @@ pub fn State::handle(self : State, msg : Msg, input : Input) -> State {
       }
       let phase = match reply.error {
         None => Ready
-        Some(error) => Failed(code=error.code, message=error.message)
+        Some(error) =>
+          Failed(code=error.code, message=Diagnostic(error.message))
       }
       {
         ..self,
@@ -461,7 +501,7 @@ pub fn State::handle(self : State, msg : Msg, input : Input) -> State {
       generation~,
       matches~,
       match_count~,
-      file_count~
+      file_count~,
     ) => {
       // Partial rows are only meaningful for the search that is currently
       // in flight: once the final reply landed (Ready/Failed) or a newer
@@ -525,7 +565,7 @@ pub fn State::editor_highlights(
 }
 
 ///|
-fn Page::active_result_count(self : Page) -> Int {
+fn Page::active_result_count(self : Page) -> Int32 {
   match self.mode {
     Text => self.text.matches.length()
     Semantic => self.semantic.hits.length()
@@ -533,7 +573,7 @@ fn Page::active_result_count(self : Page) -> Int {
 }
 
 ///|
-fn Page::active_file_count(self : Page) -> Int {
+fn Page::active_file_count(self : Page) -> Int32 {
   let files : Map[String, Bool] = Map([])
   for path in self.active_paths() {
     files[path] = true
@@ -552,38 +592,33 @@ fn Page::active_paths(self : Page) -> Array[String] {
 ///|
 fn Page::active_highlights(self : Page, path : String) -> EditorHighlights? {
   let ranges : Array[@common.Range] = []
-  match self.mode {
-    Text =>
-      for result in self.text.matches {
-        if result.path == path {
-          for range in result.ranges {
-            ranges.push(
-              @common.Range(
-                result.line_number,
-                range.start_column,
-                result.line_number,
-                range.end_column,
-              ),
-            )
-          }
-        }
-      }
-    Semantic =>
-      for hit in self.semantic.hits {
-        if hit.path == path {
-          ranges.push(
-            @common.Range(
-              hit.start_line,
-              hit.start_column,
-              hit.end_line,
-              hit.end_column,
-            ),
-          )
-        }
-      }
+  for item in self.result_items() {
+    if item.path == path {
+      ranges.append(item.ranges)
+    }
   }
   guard !ranges.is_empty() else { return None }
   Some({ ranges, })
+}
+
+///|
+/// Toggle one hit or a whole group. A partially selected group becomes fully
+/// selected; a fully selected group is cleared. Keep prior pages unchanged.
+fn Page::toggle_semantic_selection(self : Page, keys : Array[String]) -> Page {
+  let selected = self.selected.copy()
+  let all_selected = !keys.is_empty() && keys.all(key => selected.contains(key))
+  for key in keys {
+    if all_selected {
+      selected.remove(key)
+    } else {
+      selected.insert(key)
+    }
+  }
+  {
+    ..self,
+    selected,
+    semantic_selection_revision: self.semantic_selection_revision + 1,
+  }
 }
 
 ///|
@@ -592,6 +627,7 @@ fn Page::clear_results(self : Page) -> Page {
     ..self,
     text: { ..self.text, matches: [], },
     semantic: { ..self.semantic, hits: [], partial: false, },
+    selected: Set([]),
     match_count: 0,
     file_count: 0,
     limit_hit: false,
@@ -599,7 +635,7 @@ fn Page::clear_results(self : Page) -> Page {
     pattern_repair_phase: PatternRepairIdle,
     pattern_repair_message: None,
     pattern_repair_candidate: None,
-    pattern_repair_instruction: "",
+    pattern_repair_trace: [],
   }
 }
 
@@ -629,7 +665,11 @@ fn Page::text_request_payload(
     whole_word: self.text.whole_word,
     include_glob: self.include_glob,
     exclude_glob: self.exclude_glob,
-    session_key: "grep-search:\{input.owner.channel.uri_authority()}:\{input.owner.session}:\{root.path}",
+    session_key: match input.owner {
+      Host(owner) =>
+        "grep-search:\{owner.channel.uri_authority()}:\{owner.session}:\{root.path}"
+      Cloud(..) => ""
+    },
     generation: self.generation,
     max_results: MaxSearchResults,
   })
@@ -660,7 +700,10 @@ fn Page::semantic_request_payload(
 ///|
 test "checkout reset clears results while preserving the generation fence" {
   let input : Input = {
-    owner: { channel: @interop.ChannelId::Local, session: "first", },
+    model: "deepseek-v4-flash",
+    thinking: Some(ThinkingHigh),
+    owner: Host({ channel: @interop.ChannelId::Local, session: "first", }),
+    cloud_access: None,
     root: Some(@common.Uri::parse("file:///work/a")),
   }
   let state = State::empty().handle(QueryChanged("moon"), input)
@@ -675,7 +718,10 @@ test "checkout reset clears results while preserving the generation fence" {
 ///|
 test "mode changes preserve each search input and shared details" {
   let input : Input = {
-    owner: { channel: @interop.ChannelId::Local, session: "mode-state", },
+    model: "deepseek-v4-flash",
+    thinking: Some(ThinkingHigh),
+    owner: Host({ channel: @interop.ChannelId::Local, session: "mode-state", }),
+    cloud_access: None,
     root: Some(@common.Uri::parse("file:///work")),
   }
   let state = State::empty()
@@ -698,12 +744,18 @@ test "mode changes preserve each search input and shared details" {
 
 ///|
 test "query changes debounce and stale replies cannot replace the page" {
-  let owner : @interop.ConversationKey = {
+  let owner : @interop.ConversationIdentity = Host({
     channel: @interop.ChannelId::Local,
     session: "one",
-  }
+  })
   let root = @common.Uri::parse("file:///work")
-  let input : Input = { owner, root: Some(root), }
+  let input : Input = {
+    model: "deepseek-v4-flash",
+    thinking: Some(ThinkingHigh),
+    owner,
+    cloud_access: None,
+    root: Some(root),
+  }
   let state = State::empty().handle(QueryChanged("moon"), input)
   let page = state.page
   assert_true(page.phase is Debouncing)
@@ -727,12 +779,18 @@ test "query changes debounce and stale replies cannot replace the page" {
 
 ///|
 test "semantic progress streams partial hits and late progress is fenced" {
-  let owner : @interop.ConversationKey = {
+  let owner : @interop.ConversationIdentity = Host({
     channel: @interop.ChannelId::Local,
     session: "semantic-progress",
-  }
+  })
   let root = @common.Uri::parse("file:///work")
-  let input : Input = { owner, root: Some(root), }
+  let input : Input = {
+    model: "deepseek-v4-flash",
+    thinking: Some(ThinkingHigh),
+    owner,
+    cloud_access: None,
+    root: Some(root),
+  }
   let state = State::empty()
     .handle(ModeChanged(Semantic), input)
     .handle(PatternChanged(0, "inspect($(x:arg))"), input)
@@ -782,12 +840,18 @@ test "semantic progress streams partial hits and late progress is fenced" {
 
 ///|
 test "semantic progress batches append only new hits" {
-  let owner : @interop.ConversationKey = {
+  let owner : @interop.ConversationIdentity = Host({
     channel: @interop.ChannelId::Local,
     session: "semantic-batches",
-  }
+  })
   let root = @common.Uri::parse("file:///work")
-  let input : Input = { owner, root: Some(root), }
+  let input : Input = {
+    model: "deepseek-v4-flash",
+    thinking: Some(ThinkingHigh),
+    owner,
+    cloud_access: None,
+    root: Some(root),
+  }
   let state = State::empty()
     .handle(ModeChanged(Semantic), input)
     .handle(PatternChanged(0, "inspect($(x:arg))"), input)
@@ -833,12 +897,18 @@ test "semantic progress batches append only new hits" {
 
 ///|
 test "new semantic search clears partial results and cancellation clears them" {
-  let owner : @interop.ConversationKey = {
+  let owner : @interop.ConversationIdentity = Host({
     channel: @interop.ChannelId::Local,
     session: "semantic-clear",
-  }
+  })
   let root = @common.Uri::parse("file:///work")
-  let input : Input = { owner, root: Some(root), }
+  let input : Input = {
+    model: "deepseek-v4-flash",
+    thinking: Some(ThinkingHigh),
+    owner,
+    cloud_access: None,
+    root: Some(root),
+  }
   let state = State::empty()
     .handle(ModeChanged(Semantic), input)
     .handle(PatternChanged(0, "inspect($(x:arg))"), input)
@@ -890,12 +960,18 @@ test "new semantic search clears partial results and cancellation clears them" {
 
 ///|
 test "active result helpers share file grouping and highlight projection" {
-  let owner : @interop.ConversationKey = {
+  let owner : @interop.ConversationIdentity = Host({
     channel: @interop.ChannelId::Local,
     session: "active-results",
-  }
+  })
   let root = @common.Uri::parse("file:///work")
-  let input : Input = { owner, root: Some(root), }
+  let input : Input = {
+    model: "deepseek-v4-flash",
+    thinking: Some(ThinkingHigh),
+    owner,
+    cloud_access: None,
+    root: Some(root),
+  }
   let state = State::empty().handle(QueryChanged("moon"), input)
   let page = state.page
   let first : @protocol.TextSearchMatch = {
@@ -942,12 +1018,18 @@ test "active result helpers share file grouping and highlight projection" {
 
 ///|
 test "parking a checkout keeps its draft and fences the in-flight reply" {
-  let owner : @interop.ConversationKey = {
+  let owner : @interop.ConversationIdentity = Host({
     channel: @interop.ChannelId::Local,
     session: "suspend",
-  }
+  })
   let root = @common.Uri::parse("file:///work")
-  let input : Input = { owner, root: Some(root), }
+  let input : Input = {
+    model: "deepseek-v4-flash",
+    thinking: Some(ThinkingHigh),
+    owner,
+    cloud_access: None,
+    root: Some(root),
+  }
   let running = State::empty()
     .handle(QueryChanged("moon"), input)
     .handle(Submit, input)
@@ -978,12 +1060,18 @@ test "parking a checkout keeps its draft and fences the in-flight reply" {
 
 ///|
 test "refresh is immediate and loaded file groups can collapse and clear" {
-  let owner : @interop.ConversationKey = {
+  let owner : @interop.ConversationIdentity = Host({
     channel: @interop.ChannelId::Local,
     session: "one",
-  }
+  })
   let root = @common.Uri::parse("file:///work")
-  let input : Input = { owner, root: Some(root), }
+  let input : Input = {
+    model: "deepseek-v4-flash",
+    thinking: Some(ThinkingHigh),
+    owner,
+    cloud_access: None,
+    root: Some(root),
+  }
   let state = State::empty()
     .handle(QueryChanged("moon"), input)
     .handle(Refresh, input)
@@ -1032,12 +1120,18 @@ test "refresh is immediate and loaded file groups can collapse and clear" {
 
 ///|
 test "editor highlights include every retained match for the file" {
-  let owner : @interop.ConversationKey = {
+  let owner : @interop.ConversationIdentity = Host({
     channel: @interop.ChannelId::Local,
     session: "editor-highlights",
-  }
+  })
   let root = @common.Uri::parse("file:///work")
-  let input : Input = { owner, root: Some(root), }
+  let input : Input = {
+    model: "deepseek-v4-flash",
+    thinking: Some(ThinkingHigh),
+    owner,
+    cloud_access: None,
+    root: Some(root),
+  }
   let state = State::empty()
     .handle(QueryChanged("moon"), input)
     .handle(Submit, input)
@@ -1100,12 +1194,18 @@ test "editor highlights include every retained match for the file" {
 
 ///|
 test "invalid regex replies retain their actionable Host error" {
-  let owner : @interop.ConversationKey = {
+  let owner : @interop.ConversationIdentity = Host({
     channel: @interop.ChannelId::Local,
     session: "regex",
-  }
+  })
   let root = @common.Uri::parse("file:///work")
-  let input : Input = { owner, root: Some(root), }
+  let input : Input = {
+    model: "deepseek-v4-flash",
+    thinking: Some(ThinkingHigh),
+    owner,
+    cloud_access: None,
+    root: Some(root),
+  }
   let state = State::empty()
     .handle(QueryChanged("("), input)
     .handle(ToggleRegex, input)
@@ -1129,5 +1229,5 @@ test "invalid regex replies retain their actionable Host error" {
     fail("expected invalid regex phase")
   }
   assert_eq(code, "invalid_regex")
-  assert_eq(message, "regex parse error")
+  assert_true(message is Diagnostic("regex parse error"))
 }

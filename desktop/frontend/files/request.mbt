@@ -5,7 +5,7 @@
 ///|
 /// One Host response is deliberately bounded. Callers retain `truncated` so
 /// they do not present the snapshot as a complete workspace inventory.
-const MaxIndexedFiles : Int = 512
+const MaxIndexedFiles : Int32 = 512
 
 ///|
 /// One request bound to an authorized conversation and concrete root. Keeping
@@ -56,7 +56,7 @@ pub fn Request::run(
   let cache_key = self.cache_key(root)
   let lane_key = self.lane_key(cache_key)
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       // Clear and repopulate one Host cache key as an indivisible sequence.
       // A conversation can return A→B→A while the first A scan is unresolved;
       // without this lane, its stale clear may overtake and cancel the current
@@ -102,6 +102,7 @@ pub fn Request::run(
         _ => scheduler.add(failed())
       }
     })
+    |> ignore
   })
 }
 
@@ -109,7 +110,7 @@ pub fn Request::run(
 /// Interactive queries share the composer's 150 ms debounce pause. The timer
 /// lives inside the subscription loader, so replacing the subscription key (a
 /// new query or index epoch) is also the debounce cancellation.
-const SearchingDebounceMs : Int = 150
+const SearchingDebounceMs : Int32 = 150
 
 ///|
 /// The extensible subscription payload. The runtime refreshes it in place on
@@ -120,7 +121,7 @@ priv suberror SearchingSub {
     Request,
     String,
     (Array[@pathx.Relative], Bool) -> @cmd.Cmd,
-    () -> @cmd.Cmd
+    () -> @cmd.Cmd,
   )
 }
 
@@ -136,7 +137,7 @@ priv suberror SearchingSub {
 pub fn Request::searching(
   self : Request,
   query : String,
-  epoch~ : Int,
+  epoch~ : Int32,
   loaded~ : (Array[@pathx.Relative], Bool) -> @cmd.Cmd,
   failed~ : () -> @cmd.Cmd,
 ) -> @sub.Sub {
@@ -174,7 +175,7 @@ fn searching_loader(
       }
       let cache_key = request.cache_key(root)
       let lane_key = request.lane_key(cache_key)
-      @js.async_run(() => {
+      @js.Promise::from_async(() => {
         // Sharing the ordered lane with `run` refreshes prevents this query
         // from landing between their clear and repopulate steps. The Host's
         // cancellation frontier is never advanced for this cache key, so the
@@ -211,6 +212,7 @@ fn searching_loader(
           _ => if active { scheduler.add(failed()) }
         }
       })
+      |> ignore
     },
     SearchingDebounceMs,
   )
@@ -242,7 +244,7 @@ pub fn Request::retire(self : Request) -> @cmd.Cmd {
   let cache_key = self.cache_key(root)
   let lane_key = self.lane_key(cache_key)
   @cmd.custom_cmd(_scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       @interop.in_ordered_lane(lane_key, () => {
         ignore(
           @interop.bridge_request(
@@ -257,5 +259,6 @@ pub fn Request::retire(self : Request) -> @cmd.Cmd {
         _ => ()
       }
     })
+    |> ignore
   })
 }

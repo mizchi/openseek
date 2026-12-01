@@ -1,197 +1,429 @@
-// Bridge configured MCP servers into the agent's tool registry: connect each
-// server, discover its tools, and expose each as a namespaced
-// `@agent_tool.AgentToolDefinition` whose executor proxies a `tools/call`.
+// Connect configured MCP servers and keep what each offers: the catalog that
+// scripts search and call through the tools SDK's `mcp` package. Nothing here
+// becomes an agent tool; the host routes calls by server and tool name.
 
 ///|
-/// Cap on the characters of a single tool result forwarded to the model, so a
-/// large MCP payload cannot blow up the context; the tail is dropped with a note.
-const MaxToolOutputChars : Int = 50000
+/// Cap on a single tool result's JSON-encoded length, so a large MCP payload
+/// cannot blow up the context. Results reach scripts through the MCP host,
+/// whose replies are limited to 64K characters once serialized (`mcp/host`
+/// replaces a larger reply with an error after the call already ran).
+/// Bounding the escaped text below that, with room for the reply envelope and
+/// the truncation note, keeps every accepted result deliverable; the tail is
+/// dropped with a note.
+const MaxToolOutputChars : Int32 = 60000
 
 ///|
 /// The deadline for a connected server to answer `tools/list` (including
-/// pagination), so a wedged server delays engine startup instead of hanging it.
-const DefaultDiscoveryTimeoutMs : Int = 30000
+/// pagination), so a wedged server delays the script that reached it instead
+/// of hanging it.
+const DefaultDiscoveryTimeoutMs : Int32 = 30000
 
 ///|
 /// The deadline for one proxied `tools/call`: a wedged-but-alive server becomes
 /// a tool error instead of parking the turn forever (matching the repo rule that
 /// every hang-capable tool call is bounded, like the shell's).
-const CallTimeoutMs : Int = 120000
+const CallTimeoutMs : Int32 = 120000
 
 ///|
-/// Cap on one tool's description forwarded to the model — every request carries
-/// every description, so a misbehaving server must not inflate the context.
-const MaxDescriptionChars : Int = 1024
+/// How long a script's call or search waits for a server that is still
+/// connecting. A server may never settle (a headers helper waiting on the
+/// user has no deadline), so the wait is bounded. A call's wait counts
+/// against its `CallTimeoutMs`, which keeps every reply within the SDK's
+/// 125-second request deadline; a listing request waits for nothing else,
+/// so a search's wait alone stays within it.
+const ConnectWaitMs : Int32 = 60000
 
 ///|
-/// Cap on one tool's serialized `inputSchema`. Every request carries every
-/// schema; an oversized one is replaced by the open object schema (the server
-/// still validates arguments on its side) rather than poisoning every turn.
-const MaxSchemaChars : Int = 16384
+/// Cap on one tool's description in the catalog, so a misbehaving server
+/// cannot crowd the pages a script renders.
+const MaxDescriptionChars : Int32 = 1024
 
 ///|
-/// Cap on the MCP tools accepted across ALL configured servers. Providers
-/// accept at most 128 function definitions per request, and the built-ins plus
-/// headroom must fit inside that, so the MCP budget is what remains.
-const MaxTotalMcpTools : Int = 100
+/// Cap on one serialized schema in the catalog. With the other caps it bounds
+/// an item well below an MCP host reply, which carries at least one whole
+/// item.
+const MaxSchemaChars : Int32 = 16384
 
 ///|
-/// Provider function-name cap: DeepSeek/Kimi function names are limited to 64
-/// characters of `[A-Za-z0-9_-]`.
-const MaxFunctionNameChars : Int = 64
+/// Cap on a server's instructions or error in the catalog.
+const MaxServerTextChars : Int32 = 4000
 
 ///|
-/// Replace every character outside the provider function-name alphabet with `-`.
-fn sanitize_segment(segment : String) -> String {
-  let out = StringBuilder()
-  for ch in segment {
-    if ch.is_ascii_alphabetic() || ch.is_ascii_digit() || ch == '_' || ch == '-' {
-      out.write_char(ch)
-    } else {
-      out.write_char('-')
-    }
-  }
-  out.to_string()
+/// What connecting one configured server came to.
+pub enum Connection {
+  /// Connected and offering tools, through this client. The client stays open
+  /// for as long as the scope lives, so it also says whether the connection
+  /// has been lost since.
+  Live(@mcp.McpClient)
+  /// Connected, offered no tools, and was released.
+  NoTools
+  /// It could not be started, reached, or asked for its tools; the text says
+  /// which and why.
+  Failed(String)
 }
 
 ///|
-/// Truncate `name` to at most `limit` characters (all-ASCII by construction).
-fn cap_name(name : String, limit? : Int = MaxFunctionNameChars) -> String {
-  if name.length() <= limit {
-    name
-  } else {
-    name.clamped_view(end=limit).to_owned()
-  }
+/// One configured server with what connecting to it came to, the instructions
+/// it sent, and the tools it offers under its own names (empty unless the
+/// connection is `Live`).
+pub struct ServerEntry {
+  server : @config.McpServer
+  connection : Connection
+  instructions : String?
+  tools : Array[@mcp.McpTool]
 }
 
 ///|
-/// A name not yet in `seen`: `name` itself, or the first `<base>-N` variant that
-/// fits the provider cap. Sanitization and capping can make two distinct MCP
-/// tools collide; suffixing keeps both callable instead of dropping one.
-fn uniquify(seen : Map[String, Unit], name : String) -> String {
-  if !seen.contains(name) {
-    return name
-  }
-  for i = 2; ; i = i + 1 {
-    let suffix = "-\{i}"
-    let candidate = cap_name(name, limit=MaxFunctionNameChars - suffix.length()) +
-      suffix
-    if !seen.contains(candidate) {
-      return candidate
-    }
-  }
+/// One configured server and the task that connects it in the background (see
+/// `Server::new`), whose result is what connecting came to. It has no task until a
+/// script first reaches it.
+struct Server {
+  config : @config.McpServer
+  group : @async.TaskGroup
+  on_change : (() -> Unit)?
+  mut credential : Result[String?, Error]
+  mut checking : @async.Task[Unit]?
+  mut connecting : @async.Task[ServerEntry]?
+  connect : (Result[String?, Error]) -> @async.Task[ServerEntry]
 }
 
 ///|
-/// Connect every configured server and collect their tools. A server that fails
-/// to start, handshake, or list its tools is logged and skipped — it never fails
-/// the whole build. Duplicate namespaced names (a misbehaving server repeating a
-/// tool) are skipped so the registry cannot be poisoned. The connections' reader/
-/// writer tasks run on `scope`'s group and live until it ends.
-pub async fn[X] build(
-  scope : @agent_runtime.AgentTaskScope[X],
-  servers : Array[@config.McpServer],
+/// The configuration this server connects with.
+pub fn Server::config(self : Server) -> @config.McpServer {
+  self.config
+}
+
+///|
+/// `config`, to connect in a task of its own on `scope`'s group once a script
+/// first reaches it (see `settle` and `Server::call`); nothing connects here.
+/// A server that never settles (a stuck headers helper, say) holds back only
+/// its own task, which ends with the group. A failure the task returns is also
+/// reported as the event it always was. The connection's reader/writer tasks
+/// run on `scope`'s group and live until it ends. `on_change` runs each time
+/// what `try_wait` reads may have changed — the server started connecting or
+/// settled, or its connection closed — and must not block.
+pub fn Server::new(
+  scope : @agent_runtime.AgentTaskScope,
+  config : @config.McpServer,
   client_name~ : String,
   client_version~ : String,
   workspace_root? : String,
-  discovery_timeout_ms? : Int = DefaultDiscoveryTimeoutMs,
-) -> Array[@agent_tool.AgentToolDefinition] {
-  build_grouped(
-    scope,
-    servers,
-    client_name~,
-    client_version~,
-    workspace_root?,
-    discovery_timeout_ms~,
+  discovery_timeout_ms~ : Int32 = DefaultDiscoveryTimeoutMs,
+  on_change? : () -> Unit,
+) -> Server {
+  {
+    config,
+    group: scope.group(),
+    on_change,
+    credential: Ok(None),
+    checking: None,
+    connecting: None,
+    connect: credential => {
+      scope
+      .group()
+      .spawn(no_wait=true, () => {
+        let entry = connect_server(
+          scope,
+          config,
+          credential,
+          client_name~,
+          client_version~,
+          workspace_root?,
+          discovery_timeout_ms~,
+        )
+        if on_change is Some(on_change) {
+          // The close handler goes on first, so a connection that closes
+          // from here on reports itself, and one already closed shows as
+          // lost.
+          if entry.connection is Live(client) {
+            client.set_close_handler(on_change)
+          }
+          on_change()
+        }
+        entry
+      })
+    },
+  }
+}
+
+///|
+/// The task connecting this server, started now if it has not been.
+fn Server::task(self : Server) -> @async.Task[ServerEntry] {
+  match self.connecting {
+    Some(task) => task
+    None => {
+      let task = (self.connect)(self.credential)
+      self.connecting = Some(task)
+      if self.on_change is Some(on_change) {
+        on_change()
+      }
+      task
+    }
+  }
+}
+
+///|
+/// Start credential lookup on the server's group so the caller can stop
+/// waiting at its deadline while a rotating refresh completes and is saved.
+fn Server::start_credential_check(self : Server) -> @async.Task[Unit] {
+  if self.checking is Some(task) {
+    let pending = (task.try_wait() is None) catch { _ => false }
+    if pending {
+      return task
+    }
+  }
+  let first = !self.started()
+  let task = self.group.spawn(no_wait=true, allow_failure=true, () => {
+    self.check_credential()
+    // Continue connecting even if the caller already stopped waiting.
+    ignore(self.task())
+  })
+  self.checking = Some(task)
+  if first && self.on_change is Some(on_change) {
+    on_change()
+  }
+  task
+}
+
+///|
+async fn Server::ready(self : Server) -> ServerEntry {
+  if self.config is Http(oauth=Some(_), ..) {
+    self.start_credential_check().wait()
+  }
+  self.task().wait()
+}
+
+///|
+/// Whether this server has started connecting, which it does when a script
+/// first reaches it.
+pub fn Server::started(self : Server) -> Bool {
+  self.checking is Some(_) || self.connecting is Some(_)
+}
+
+///|
+/// What connecting this server came to, or `None` while it has not started or
+/// is still connecting, as `Task::try_wait` reads its task — except that a
+/// task cancelled with its group, which only happens as the engine shuts down,
+/// reads as `None` rather than raising.
+pub fn Server::try_wait(self : Server) -> ServerEntry? {
+  guard self.connecting is Some(task) else { return None }
+  task.try_wait() catch {
+    _ => None
+  }
+}
+
+///|
+/// What connecting this server comes to, starting it first if it has not
+/// started. Cancellation propagates.
+pub async fn Server::settled(self : Server) -> ServerEntry {
+  self.ready()
+}
+
+///|
+/// What connecting this server came to, starting it first if it has not
+/// started, and waiting up to `timeout_ms` for it to settle: `None` when it is
+/// still connecting by then.
+async fn Server::wait(self : Server, timeout_ms~ : Int32) -> ServerEntry? {
+  @async.with_timeout_opt(timeout_ms, () => self.ready())
+}
+
+///|
+/// Wait until the servers a search needs have settled: the one named
+/// `server`, or every server when none is named (one not configured needs
+/// nothing), starting any of them that has not started. The wait ends after
+/// `timeout_ms` whatever is left; a server still connecting then is listed as
+/// such.
+pub async fn settle(
+  servers : Array[Server],
+  server? : String,
+  timeout_ms~ : Int32 = ConnectWaitMs,
+) -> Unit {
+  let waiting = servers.filter(configured => {
+    match server {
+      Some(name) => name == configured.config.name()
+      None => true
+    }
+  })
+  ignore(
+    @async.with_timeout_opt(timeout_ms, () => {
+      @async.with_task_group(group => {
+        for configured in waiting {
+          group.spawn_bg(() => ignore(configured.ready()))
+        }
+      })
+    }),
   )
-  .map(group => group.1)
-  .flatten()
 }
 
 ///|
-/// Like `build`, grouped by server in config order — each entry pairs the
-/// server's name with the tools it contributed after cross-server
-/// uniquification and the global budget, so a diagnostic can attribute the
-/// registry without reconstructing ownership from names. Flattening the groups
-/// yields exactly `build`'s registry.
-pub async fn[X] build_grouped(
-  scope : @agent_runtime.AgentTaskScope[X],
-  servers : Array[@config.McpServer],
-  client_name~ : String,
-  client_version~ : String,
-  workspace_root? : String,
-  discovery_timeout_ms? : Int = DefaultDiscoveryTimeoutMs,
-) -> Array[(String, Array[@agent_tool.AgentToolDefinition])] {
-  let groups : Array[(String, Array[@agent_tool.AgentToolDefinition])] = []
-  let mut total = 0
-  let seen : Map[String, Unit] = Map([])
-  for server in servers {
-    let mine : Array[@agent_tool.AgentToolDefinition] = []
-    groups.push((server.name(), mine))
-    // Budget exhausted: don't launch servers whose tools could not register.
-    if total >= MaxTotalMcpTools {
-      @emit.emit(McpServerSkippedOverCap(server=server.name()))
-      continue
-    }
-    let discovered = connect_server(
-      scope,
-      server,
-      client_name~,
-      client_version~,
-      workspace_root?,
-      discovery_timeout_ms~,
+/// Call `tool` of this server, as `ServerEntry::call` does, once it has
+/// settled, starting it first if it has not started. A
+/// server still connecting is waited for up to `wait_ms`, and is an
+/// error result saying so when it has not settled by then. The wait counts
+/// against the call's deadline.
+pub async fn Server::call(
+  self : Server,
+  tool : String,
+  arguments : Json,
+  wait_ms~ : Int32 = ConnectWaitMs,
+) -> @agent_tool.ToolAction {
+  let started = @async.now()
+  guard self.wait(timeout_ms=wait_ms) is Some(entry) else {
+    let (message, _) = cap_serialized(
+      "MCP server `\{self.config.name()}` is still connecting after \{wait_ms / 1000}s; try again later",
+      MaxToolOutputChars,
     )
-    for tool in discovered {
-      // The provider accepts at most 128 function definitions per request; the
-      // MCP budget leaves room for the built-ins. Beyond it, drop with a log.
-      if total >= MaxTotalMcpTools {
-        @emit.emit(McpToolsCapped(server=server.name(), kept=MaxTotalMcpTools))
-        break
-      }
-      // Sanitization/capping can make two distinct MCP tools collide; keep both
-      // callable under suffixed names rather than dropping one.
-      let name = uniquify(seen, tool.name)
-      if name != tool.name {
-        @emit.emit(McpToolRenamed(from=tool.name, to=name))
-      }
-      seen[name] = ()
-      total += 1
-      mine.push(
-        @agent_tool.AgentToolDefinition(
-          name~,
-          description=tool.description,
-          schema=tool.schema,
-          execute=tool.execute,
-        ),
+    @agent_tool.respond(message, is_error=true)
+  }
+  let waited = (@async.now() - started).to_int()
+  entry.call(tool, arguments, timeout_ms=CallTimeoutMs - waited)
+}
+
+///|
+/// Call `tool` of this server. A server that is not connected, or that does
+/// not offer `tool`, is an error result naming what went wrong; so is a call
+/// the server fails, loses the connection on, or does not answer within
+/// `timeout_ms`.
+pub async fn ServerEntry::call(
+  self : ServerEntry,
+  tool : String,
+  arguments : Json,
+  timeout_ms~ : Int32 = CallTimeoutMs,
+) -> @agent_tool.ToolAction {
+  let server = self.server.name()
+  match self.connection {
+    Live(client) if self.tools.iter().any(offered => offered.name == tool) =>
+      call_tool(client, tool, arguments, timeout_ms~)
+    Live(_) => {
+      let (message, _) = cap_serialized(
+        "MCP server `\{server}` has no tool `\{tool}`; find its tools with `@mcp.search(server=\{Json(server).stringify()})`",
+        MaxToolOutputChars,
       )
+      @agent_tool.respond(message, is_error=true)
+    }
+    NoTools =>
+      @agent_tool.respond(
+        "MCP server `\{server}` offers no tools",
+        is_error=true,
+      )
+    Failed(error) => {
+      let (message, _) = cap_serialized(
+        "MCP server `\{server}` is unavailable: \{error}",
+        MaxToolOutputChars,
+      )
+      @agent_tool.respond(message, is_error=true)
     }
   }
-  groups
 }
 
 ///|
-/// Connect one server and return its bridged tools, or `[]` on any failure
-/// (logged) — including discovery outrunning `discovery_timeout_ms`, so a
-/// server that handshakes but never answers `tools/list` cannot hang the
-/// engine's startup. Cancellation propagates.
-async fn[X] connect_server(
-  scope : @agent_runtime.AgentTaskScope[X],
+/// The catalog as scripts download it: each server, then its tools, in
+/// configuration order. A server is `{"server", "instructions"?, "error"?}`,
+/// with `error` when it failed to connect or its connection was lost; a tool
+/// is `{"server", "tool": {"name", "description", "input_schema",
+/// "output_schema"?}}`. Server-supplied parts are capped so any one item fits
+/// an MCP host reply: descriptions, instructions, and errors are cut and marked, an
+/// arguments schema that is not an object or is oversized becomes the open
+/// object schema (the server still validates its arguments), and an oversized
+/// result schema is dropped, since it only helps whoever reads `data`. A
+/// server still connecting is listed as unavailable, saying so, until it
+/// settles, and so is one that connects on demand and has not started.
+pub fn catalog_items(servers : Array[Server]) -> Array[Json] {
+  let items : Array[Json] = []
+  for configured in servers {
+    let server = configured.config.name()
+    let fields : Map[String, Json] = { "server": Json(server) }
+    let settled = configured.try_wait()
+    let error = match settled {
+      None if !configured.started() =>
+        Some(
+          "not connected yet; search it by name, `@mcp.search(server=\{Json(server).stringify()})`, to connect it",
+        )
+      None => Some("still connecting; search again from a later script")
+      Some({ connection: Failed(error), .. }) => Some(error)
+      Some({ connection: Live(client), .. }) if client.is_closed() =>
+        Some("the connection was lost")
+      Some(_) => None
+    }
+    match error {
+      Some(error) =>
+        fields["error"] = Json(cut(error, MaxServerTextChars, marked=true))
+      None =>
+        if settled is Some({ instructions: Some(instructions), .. }) &&
+          !instructions.is_blank() {
+          fields["instructions"] = Json(
+            cut(instructions.trim().to_owned(), MaxServerTextChars, marked=true),
+          )
+        }
+    }
+    items.push(Json::object(fields))
+    guard error is None && settled is Some(entry) else { continue }
+    for tool in entry.tools {
+      let record : Map[String, Json] = {
+        "name": Json(tool.name),
+        "description": Json(
+          cut(tool.description, MaxDescriptionChars, marked=true),
+        ),
+        "input_schema": if tool.input_schema is Object(_) &&
+          tool.input_schema.stringify().length() <= MaxSchemaChars {
+          tool.input_schema
+        } else {
+          { "type": "object" }
+        },
+      }
+      if tool.output_schema is Some(output) &&
+        output.stringify().length() <= MaxSchemaChars {
+        record["output_schema"] = output
+      }
+      items.push({ "server": Json(server), "tool": Json::object(record) })
+    }
+  }
+  items
+}
+
+///|
+/// `text` cut to `limit` whole characters, ending in `…` when `marked` and
+/// anything was dropped.
+fn cut(text : String, limit : Int32, marked~ : Bool) -> String {
+  let (kept, truncated) = cap_chars(text, limit)
+  if truncated && marked {
+    "\{kept}…"
+  } else {
+    kept
+  }
+}
+
+///|
+/// Connect one server and return what that came to with the instructions it
+/// sent and its tools — no tools on any failure (reported as an event),
+/// including discovery outrunning `discovery_timeout_ms`, so a server that
+/// handshakes but never answers `tools/list` cannot hang the script waiting
+/// for it.
+/// Cancellation propagates.
+async fn connect_server(
+  scope : @agent_runtime.AgentTaskScope,
   server : @config.McpServer,
+  credential : Result[String?, Error],
   client_name~ : String,
   client_version~ : String,
   workspace_root? : String,
-  discovery_timeout_ms~ : Int,
-) -> Array[@agent_tool.AgentToolDefinition] {
+  discovery_timeout_ms~ : Int32,
+) -> ServerEntry {
   let name = server.name()
-  // A connected server, normalized across transports: the initialized client;
-  // closing it tears the transport (and, for stdio, the process) down.
-  let client : @mcp.McpClient = try {
+  fn unavailable(connection : Connection) -> ServerEntry {
+    { server, connection, instructions: None, tools: [], }
+  }
+
+  // A connected server, normalized across transports: the initialized client
+  // and its initialization result; closing the client tears the transport
+  // (and, for stdio, the process) down.
+  let (client, init) : (@mcp.McpClient, @mcp.InitializeResult) = try {
     match server {
       // A stdio server runs in the agent's workspace, not openseek's invocation
       // directory, so cwd-sensitive servers and relative args target the same
       // tree the built-in tools do.
-      @config.Stdio(command~, args~, env~, ..) =>
-        @stdio.connect(
+      Stdio(command~, args~, env~, ..) => {
+        let connection = @stdio.connect(
           scope.group(),
           command~,
           args~,
@@ -199,37 +431,59 @@ async fn[X] connect_server(
           cwd?=workspace_root,
           client_name~,
           client_version~,
-        ).client()
-      @config.Http(url~, headers~, ..) =>
-        @streamhttp.connect(
+        )
+        (connection.client(), connection.init())
+      }
+      Http(url~, headers~, headers_helper~, oauth~, ..) => {
+        // Resolve configuration before connecting. The transport receives only
+        // ordinary headers; helper output overrides static keys regardless of case.
+        let resolved : Map[String, String] = Map([])
+        for name, value in headers {
+          resolved[name.to_lower()] = value
+        }
+        if headers_helper is Some(helper) {
+          for name, value in @headers_helper.run(helper, cwd?=workspace_root) {
+            resolved[name.to_lower()] = value
+          }
+        }
+        if oauth is Some(_) {
+          let token = match credential {
+            Ok(Some(token)) => token
+            Ok(None) =>
+              fail("Connect this server in Settings > MCP before using it")
+            Err(error) => raise error
+          }
+          resolved["authorization"] = "Bearer \{token}"
+        }
+        let connection = @streamhttp.connect(
           scope.group(),
           url~,
-          headers~,
+          headers=resolved,
           client_name~,
           client_version~,
-        ).client()
+        )
+        (connection.client(), connection.init())
+      }
     }
   } catch {
-    error if @async.is_being_cancelled() => raise error
     error => {
-      @emit.emit(McpConnectFailed(server=name, error="\{error}"))
-      return []
+      let error = "\{error}"
+      @emit.emit(McpConnectFailed(server=name, error~))
+      return unavailable(Failed(error))
     }
   }
   let discovered = try {
     errdefer client.close()
-    @async.with_timeout(discovery_timeout_ms) <| () => {
-      tools_for_client(name, client)
-    }
+    @async.with_timeout(discovery_timeout_ms, () => discover(name, client))
   } catch {
-    error if @async.is_being_cancelled() => raise error
     @async.TimeoutError => {
       @emit.emit(McpListToolsTimeout(server=name))
-      return []
+      return unavailable(Failed("timed out listing its tools"))
     }
     error => {
-      @emit.emit(McpListToolsFailed(server=name, error="\{error}"))
-      return []
+      let error = "\{error}"
+      @emit.emit(McpListToolsFailed(server=name, error~))
+      return unavailable(Failed("listing its tools failed: \{error}"))
     }
   }
   // A server with nothing to offer is useless for the rest of the session:
@@ -237,63 +491,58 @@ async fn[X] connect_server(
   if discovered.is_empty() {
     @emit.emit(McpNoTools(server=name))
     client.close()
+    return unavailable(NoTools)
   }
-  discovered
+  {
+    server,
+    connection: Live(client),
+    instructions: init.instructions,
+    tools: discovered,
+  }
 }
 
 ///|
-/// Wrap one discovered MCP tool as an agent tool whose executor calls it.
-fn bridge_tool(
+/// The tools `client` offers, in listing order, without exact repeats of one
+/// name (a misbehaving server aliasing one method), which are reported and
+/// skipped. Raises if the server's `tools/list` fails.
+pub async fn discover(
   server : String,
   client : @mcp.McpClient,
-  tool : @mcp.McpTool,
-) -> @agent_tool.AgentToolDefinition {
-  // Bound the model-facing description: every request carries every tool's
-  // description, so an oversized one (including a fallback built from a huge
-  // tool/server name) inflates each turn.
-  let raw_description = if tool.description == "" {
-    "Tool `\{tool.name}` from MCP server `\{server}`."
-  } else {
-    tool.description
+) -> Array[@mcp.McpTool] {
+  let seen : Set[String] = Set([])
+  let tools = []
+  for tool in client.list_tools() {
+    if seen.contains(tool.name) {
+      @emit.emit(McpToolDuplicate(server~, tool=tool.name))
+      continue
+    }
+    seen.insert(tool.name)
+    tools.push(tool)
   }
-  let (capped, truncated) = cap_chars(raw_description, MaxDescriptionChars)
-  let description = if truncated { "\{capped}…" } else { capped }
-  // The provider requires `function.parameters` to be a JSON Schema object, and
-  // every request carries every schema. A non-object (null/array/...) would
-  // poison each turn, and an oversized one blows up the context — normalize
-  // both to the open object schema (the server still validates its arguments).
-  let schema = if tool.input_schema is Object(_) &&
-    tool.input_schema.stringify().length() <= MaxSchemaChars {
-    tool.input_schema
-  } else {
-    { "type": "object" }
-  }
-  @agent_tool.AgentToolDefinition(
-    name=tool_name(server, tool.name),
-    description~,
-    schema=@agent_tool.JsonSchema(schema),
-    execute=@agent_tool.Async(args => call_tool(client, tool.name, args)),
-  )
+  tools
 }
 
 ///|
-/// Proxy a tool call to the MCP server and map the result into a tool action.
-/// A JSON-RPC / transport failure becomes an error response (rather than
-/// aborting the loop); a tool-level failure is surfaced via `is_error`.
-async fn call_tool(
+/// Proxy a tool call to the MCP server and map the result into a tool action:
+/// the rendered text as content, image content as image input (the same way
+/// `image` returns it), and any `structuredContent` as data.
+/// A JSON-RPC / transport failure, and a call the server does not answer
+/// within `timeout_ms`, becomes an error response; a tool-level failure is
+/// surfaced via `is_error`.
+pub async fn call_tool(
   client : @mcp.McpClient,
   tool : String,
   args : Json,
+  timeout_ms~ : Int32 = CallTimeoutMs,
 ) -> @agent_tool.ToolAction {
-  let outcome = @async.with_timeout_opt(CallTimeoutMs, () => {
+  let outcome = @async.with_timeout_opt(timeout_ms, () => {
     client.call_tool(name=tool, arguments=args)
   }) catch {
-    error if @async.is_being_cancelled() => raise error
     error => {
       // The assembled text carries server-supplied strings (the tool name and
       // error message): cap the whole response so it cannot bypass the
       // context-size protection.
-      let (message, _) = cap_chars(
+      let (message, _) = cap_serialized(
         "MCP tool `\{tool}` call failed: \{error}",
         MaxToolOutputChars,
       )
@@ -301,29 +550,66 @@ async fn call_tool(
     }
   }
   guard outcome is Some(result) else {
-    let (message, _) = cap_chars(
-      "MCP tool `\{tool}` timed out after \{CallTimeoutMs / 1000}s",
+    let (message, _) = cap_serialized(
+      "MCP tool `\{tool}` timed out after \{timeout_ms / 1000}s",
       MaxToolOutputChars,
     )
     return @agent_tool.respond(message, is_error=true)
   }
-  let (content, truncated) = cap_chars(result.render_text(), MaxToolOutputChars)
+  // Render the server's content blocks as text and images. Structured output
+  // travels separately as `data` when it fits whole beside the text.
+  let rendered = result.render()
+  let (content, truncated) = cap_serialized(rendered.text, MaxToolOutputChars)
   let text = if truncated {
-    "\{content}\n<system>truncated=true shown_chars=\{MaxToolOutputChars} max_output_chars=\{MaxToolOutputChars}</system>"
+    "\{content}\n<system>truncated=true shown_chars=\{content.char_length()} max_output_chars=\{MaxToolOutputChars}</system>"
   } else {
     content
   }
+  let data = result.structured_content.filter(value => {
+    Json(text).stringify().length() + value.stringify().length() <=
+    MaxToolOutputChars
+  })
   @agent_tool.respond(
     text,
+    images=rendered.images,
     is_error=result.is_error,
     brief=@agent_tool.brief_line(text),
+    data?,
   )
+}
+
+///|
+/// Truncate `text` to its longest prefix of whole characters whose JSON string
+/// encoding is at most `limit` characters long, reporting whether anything was
+/// dropped. Escaping (quotes, backslashes, control characters) can make the
+/// encoding several times longer than the text, so the cut is searched against
+/// the real encoding rather than estimated.
+fn cap_serialized(text : String, limit : Int32) -> (String, Bool) {
+  fn fits(prefix : String) -> Bool {
+    Json(prefix).stringify().length() <= limit
+  }
+
+  if fits(text) {
+    return (text, false)
+  }
+  // A longer prefix never encodes shorter, so the kept length is monotone.
+  let mut fitting = 0
+  let mut too_long = text.char_length()
+  while too_long - fitting > 1 {
+    let middle = fitting + (too_long - fitting) / 2
+    if fits(cap_chars(text, middle).0) {
+      fitting = middle
+    } else {
+      too_long = middle
+    }
+  }
+  (cap_chars(text, fitting).0, true)
 }
 
 ///|
 /// Truncate `text` to at most `limit` whole characters (never splitting a
 /// surrogate pair), reporting whether anything was dropped.
-fn cap_chars(text : String, limit : Int) -> (String, Bool) {
+fn cap_chars(text : String, limit : Int32) -> (String, Bool) {
   let kept = StringBuilder()
   for ch in text; count = 0 {
     if count >= limit {
@@ -333,4 +619,30 @@ fn cap_chars(text : String, limit : Int) -> (String, Bool) {
     continue count + 1
   }
   (kept.to_string(), false)
+}
+
+///|
+/// A login/logout changes the credential without requiring an engine restart.
+async fn Server::check_credential(self : Server) -> Unit {
+  guard self.config is Http(url~, oauth=Some(oauth), ..) else { return }
+  // The connection uses this snapshot. Compare usable credentials and pass
+  // each lookup failure through to the connection's error report.
+  let credential = try @oauth.token(url, oauth) catch {
+    error => Err(error)
+  } noraise {
+    token => Ok(token)
+  }
+  if credential is Ok(token) &&
+    self.credential is Ok(previous) &&
+    token == previous {
+    return
+  }
+  if self.try_wait() is Some({ connection: Live(client), .. }) {
+    client.close()
+  }
+  if self.connecting is Some(task) {
+    task.cancel()
+  }
+  self.connecting = None
+  self.credential = credential
 }

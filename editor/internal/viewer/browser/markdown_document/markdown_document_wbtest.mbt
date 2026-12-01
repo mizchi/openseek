@@ -1,4 +1,27 @@
 ///|
+test "source attributes preserve zero and reject incomplete or invalid ranges" {
+  let cases : Array[(String?, String?, @base_common.OffsetRange?)] = [
+    (Some("0"), Some("4"), Some(OffsetRange(0, 4))),
+    (Some("4"), Some("4"), Some(@base_common.OffsetRange::empty_at(4))),
+    (None, Some("4"), None),
+    (Some("0"), None, None),
+    (Some(""), Some("4"), None),
+    (Some("-1"), Some("4"), None),
+    (Some("0"), Some("2.5"), None),
+    (Some("0"), Some(" 4"), None),
+    (Some("3"), Some("2"), None),
+    (Some("0"), Some("5"), None),
+    (Some("9999999999"), Some("9999999999"), None),
+  ]
+  for (start, end_exclusive, expected) in cases {
+    assert_eq(
+      markdown_source_range_from_attributes(start, end_exclusive, 4),
+      expected,
+    )
+  }
+}
+
+///|
 priv struct StatefulMarkdownFenceTokenizer {}
 
 ///|
@@ -165,17 +188,17 @@ test "semantic line wrapping preserves escaped delimiter text and every blank li
     Some("moonbit"),
     MoonBitMarkdown,
   )
-  // cmark drops the final blank immediately before the closing fence; every
-  // retained leading/middle/last projected line still receives one element.
-  assert_eq(block.code_lines.length(), 4)
+  // Every source line, including the blank before the closing fence, receives
+  // one element without adding a synthetic trailing line.
+  assert_eq(block.code_lines.length(), 5)
   assert_eq(
     block.code_lines.filter(line => line.displayed_text == "").length(),
-    2,
+    3,
   )
   for line_index in 0..<block.code_lines.length() {
     assert_true(html.contains("data-markdown-code-line=\"\{line_index}\""))
   }
-  assert_false(html.contains("data-markdown-code-line=\"4\""))
+  assert_false(html.contains("data-markdown-code-line=\"5\""))
   assert_true(html.contains("&lt;br/&gt;"))
   assert_false(html.contains(">\"<br/>\"<"))
 }
@@ -213,7 +236,7 @@ test "exact MoonBit phrase markers gain divider presentation only in semantic fe
   // The source glyphs remain in the semantic row for post-render validation
   // and exact source-coordinate mapping; presentation hides them in CSS.
   assert_true(semantic.contains(">///|</span>"))
-  assert_eq(semantic.split("data-markdown-phrase-divider=\"true\"").length(), 2)
+  assert_eq(semantic.split("data-markdown-phrase-divider=\"true\"").count(), 2)
 
   let ordinary = render_markdown_document_code_block(
     block,
@@ -246,7 +269,7 @@ test "semantic wrapping keeps astral UTF-16 text and fails closed on isolated su
 
   let source = StringBuilder()
   source.write_string("```mbt check\nlet invalid = \"")
-  source.write_char(Int::unsafe_to_char(0xD800))
+  source.write_char(Int32::unsafe_to_char(0xD800))
   source.write_string("\"\n```")
   let rendered = @markdown_core.render_markdown(source.to_string())
   assert_eq(rendered.projection.code_blocks.length(), 1)
@@ -262,7 +285,7 @@ test "semantic wrapping keeps astral UTF-16 text and fails closed on isolated su
 }
 
 ///|
-test "semantic wrapping tokenizes the whole block before splitting lines" {
+test "semantic line rendering preserves tokenization state across lines" {
   let registration = @syntax.tokenization_registry.register("moonbit", StatefulMarkdownFenceTokenizer::{
   })
   defer registration.dispose()
@@ -285,17 +308,21 @@ test "semantic wrapping tokenizes the whole block before splitting lines" {
 }
 
 ///|
-test "semantic wrapper fails closed when shared tokenizer line shape drifts" {
+test "empty semantic fences do not create a synthetic source line" {
   let block = projected_document_code_block(
     (
       #|```mbt check
-      #|let exact = 1
       #|```
     ),
   )
-  let malformed =
-    #|<div class="monaco-tokenized-source"><span class="mtk1">wrong</span></div>
-  assert_eq(render_semantic_tokenized_code_lines(block, malformed), malformed)
+  let html = render_markdown_document_code_block(
+    block,
+    Some("moonbit"),
+    MoonBitMarkdown,
+  )
+  assert_true(html.contains("data-markdown-semantic=\"moonbit-check\""))
+  assert_false(html.contains("data-markdown-code-line="))
+  assert_true(html.contains("<div class=\"monaco-tokenized-source\"></div>"))
 }
 
 ///|

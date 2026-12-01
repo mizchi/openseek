@@ -64,20 +64,20 @@ async test "web_search executes end-to-end against a mock messages endpoint" {
     }
     group.spawn_bg(no_wait=true) <| () => {
       server.run_forever(
-        (request, body, conn) => {
-          let _ = body.read_all()
+        (request, conn) => {
+          let _ = conn.read_all()
           assert_eq(request.path, "/anthropic/v1/messages")
           conn.send_response(200, "OK", extra_headers={
             "Content-Type": "application/json",
           })
-          conn.write(sample_response_body())
+          conn.text.write(sample_response_body())
         },
         max_connections=4,
       )
     }
     let tool = @web_search.definition(
       api_key="test-key",
-      base_url="http://127.0.0.1:\{server.addr.port()}/anthropic/v1",
+      base_url="http://127.0.0.1:\{server.local_addr().port}/anthropic/v1",
     )
     assert_eq(tool.name, "web_search")
     guard tool.execute is Async(execute) else {
@@ -107,12 +107,12 @@ async test "web_search surfaces a provider error as a recoverable tool error" {
     }
     group.spawn_bg(no_wait=true) <| () => {
       server.run_forever(
-        (_request, body, conn) => {
-          let _ = body.read_all()
+        (_request, conn) => {
+          let _ = conn.read_all()
           conn.send_response(401, "Unauthorized", extra_headers={
             "Content-Type": "application/json",
           })
-          conn.write(
+          conn.text.write(
             "{\"error\":{\"type\":\"authentication_error\",\"message\":\"invalid x-api-key\"}}",
           )
         },
@@ -121,7 +121,7 @@ async test "web_search surfaces a provider error as a recoverable tool error" {
     }
     let tool = @web_search.definition(
       api_key="bad-key",
-      base_url="http://127.0.0.1:\{server.addr.port()}/anthropic/v1",
+      base_url="http://127.0.0.1:\{server.local_addr().port}/anthropic/v1",
     )
     guard tool.execute is Async(execute) else {
       fail("expected async executor")
@@ -145,7 +145,7 @@ async test "web_search rejects blank and oversized queries locally" {
   assert_true(blank.is_error)
   assert_true(blank.content.contains("non-empty string `query`"))
   // One past the tool's documented 2000-char query cap.
-  guard execute({ "query": "q".repeat(2001).to_json() }) is Respond(oversized) else {
+  guard execute({ "query": Json("q".repeat(2001)) }) is Respond(oversized) else {
     fail("expected Respond")
   }
   assert_true(oversized.is_error)
@@ -174,7 +174,7 @@ async test "web_search rejects blank and oversized queries locally" {
 ///
 ///     (Showing the first 8 sources. Refine the query for more.)
 ///
-///     Cite the relevant URLs above as markdown links in your answer.
+///     Cite the relevant URLs above with numbered footnotes: ...
 ///
 /// Only the SHAPE is stable, not the contents: which URLs surface, whether
 /// titles are present (a title-less source falls back to its hostname label,
@@ -226,4 +226,17 @@ async test "realworld web_search surfaces an auth failure from the live endpoint
   assert_true(output.content.contains("error: web_search failed"))
   guard output.brief is Some(brief) else { fail("expected a brief") }
   assert_true(brief.contains("(failed)"))
+}
+
+///|
+test "web_search definition exposes the expected name and schema shape" {
+  let definition = @web_search.definition(api_key="k")
+  assert_eq(definition.name, "web_search")
+  assert_true(definition.is_concurrent_safe())
+  guard definition.schema is JsonSchema({ "required": ["query"], .. }) else {
+    fail("expected query to be required")
+  }
+  guard definition.execute is Async(_) else {
+    fail("expected an async executor")
+  }
 }

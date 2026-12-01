@@ -12,7 +12,7 @@ let markdown_comment_hidden_source : String = "markdown-comments"
 ///|
 priv struct MarkdownCommentContributionState {
   mut presentation_enabled : Bool
-  mut generation : Int
+  mut generation : Int32
   rendered : Map[String, RenderedMarkdownComment]
   listeners : Array[@base_common.Disposable]
   mut viewport_observer : @markdown_comments_browser.MarkdownCommentViewportObserver?
@@ -36,7 +36,7 @@ priv struct RenderedMarkdownComment {
   mut block : @language.MarkdownCommentBlock
   original_source : Ref[String]
   source_visible : Ref[Bool]
-  source_rendered_version : Ref[Int]
+  source_rendered_version : Ref[Int32]
   mut foldable : Bool
   dom : @markdown_comments_browser.MarkdownCommentDom
   zone : @editor_browser.ViewZone
@@ -49,7 +49,7 @@ priv struct RenderedMarkdownComment {
   mut diagram_viewports : @diagram_viewport.DiagramViewports
   size_observer : @markdown_comments_browser.MarkdownCommentSizeObserver
   mut measured_height : Double
-  generation : Ref[Int]
+  generation : Ref[Int32]
 }
 
 ///|
@@ -264,7 +264,7 @@ fn ensure_markdown_comment_original_source(
   block : @language.MarkdownCommentBlock,
   target : @rdom.Element,
   original_source : Ref[String],
-  source_rendered_version : Ref[Int],
+  source_rendered_version : Ref[Int32],
 ) -> Unit {
   let version = model.get_version_id()
   if source_rendered_version.val == version {
@@ -400,21 +400,20 @@ fn render_markdown_comment_presentations(
   fold_expanded : Ref[Bool],
   size_observer : @markdown_comments_browser.MarkdownCommentSizeObserver,
   mermaid_theme : @browser_markdown.MermaidTheme,
+  localization : @localization.Localization,
 ) -> (
   @browser_markdown.RenderedMarkdown,
   @browser_markdown.RenderedMarkdown?,
   @base_common.Disposable?,
   @diagram_viewport.DiagramViewports,
 ) {
-  let diagram_viewports_slot : Ref[@diagram_viewport.DiagramViewports?] = Ref(
-    None,
-  )
+  let mut diagram_viewports_slot : @diagram_viewport.DiagramViewports? = None
   // Renderer notifications include asynchronous Mermaid commits, so reconcile
   // before measuring. Diagram viewport and fold interactions only change
   // geometry; keep their pointer-driven path on the already-coalesced size
   // observer instead of rescanning the rendered Markdown tree per event.
   let on_rendered_size_changed = () => {
-    match diagram_viewports_slot.val {
+    match diagram_viewports_slot {
       Some(diagram_viewports) => diagram_viewports.refresh()
       None => ()
     }
@@ -451,8 +450,9 @@ fn render_markdown_comment_presentations(
   let diagram_viewports = @diagram_viewport.DiagramViewports(
     rendered_markdown.element,
     on_interaction_size_changed,
+    localization~,
   )
-  diagram_viewports_slot.val = Some(diagram_viewports)
+  diagram_viewports_slot = Some(diagram_viewports)
   (
     rendered_markdown, preview_rendered_markdown, fold_lifetime, diagram_viewports,
   )
@@ -588,6 +588,7 @@ fn CodeEditorWidget::refresh_markdown_comments(
               existing.fold_expanded,
               existing.size_observer,
               mermaid_theme,
+              self.services.localization,
             )
             existing.rendered_markdown = rendered_markdown
             existing.preview_rendered_markdown = preview_rendered_markdown
@@ -600,6 +601,7 @@ fn CodeEditorWidget::refresh_markdown_comments(
         }
         None => {
           let dom = @markdown_comments_browser.MarkdownCommentDom(
+            localization=self.services.localization,
             block.line_range.start_line_number,
             block.line_range.end_line_number_exclusive,
           )
@@ -658,6 +660,7 @@ fn CodeEditorWidget::refresh_markdown_comments(
             fold_expanded,
             size_observer,
             mermaid_theme,
+            self.services.localization,
           )
           let entry : RenderedMarkdownComment = {
             block,
@@ -749,15 +752,12 @@ fn CodeEditorWidget::markdown_comment_refresh_is_current(
   self : CodeEditorWidget,
   state : MarkdownCommentContributionState,
   model : @model.TextModel,
-  generation : Int,
+  generation : Int32,
 ) -> Bool {
   if self.disposed || state.generation != generation {
     return false
   }
-  match self.get_model() {
-    Some(current_model) => current_model.same(model)
-    None => false
-  }
+  self.get_model() is Some(current_model) && current_model.same(model)
 }
 
 ///|
@@ -766,8 +766,8 @@ fn CodeEditorWidget::apply_markdown_comment_height(
   state : MarkdownCommentContributionState,
   key : String,
   expected_zone_id : String,
-  entry_generation : Ref[Int],
-  height : Int,
+  entry_generation : Ref[Int32],
+  height : Int32,
 ) -> Unit {
   guard !self.disposed else { return }
   guard entry_generation.val == state.generation else { return }

@@ -7,10 +7,9 @@ pub fn focus_query_after_render() -> @cmd.Cmd {
     _ => {
       if @dom.document().get_element_by_id(SearchInputId).to_option()
         is Some(input) {
-        let _ : @js.Value = @js.Value::cast_from(input).apply_with_string(
-          "focus",
-          ([] : Array[@js.Value]),
-        )
+        if input.to_html_element() is Some(element) {
+          element.focus()
+        }
       }
     },
     kind=@cmd.after_render,
@@ -20,16 +19,14 @@ pub fn focus_query_after_render() -> @cmd.Cmd {
 ///|
 priv struct FileGroup {
   path : String
-  matches : Array[@protocol.TextSearchMatch]
-  count : Int
+  matches : Array[SearchResultItem]
+  count : Int32
 }
 
 ///|
-fn grouped_matches(
-  matches : Array[@protocol.TextSearchMatch],
-) -> Array[FileGroup] {
+fn grouped_matches(matches : Array[SearchResultItem]) -> Array[FileGroup] {
   let groups : Array[FileGroup] = []
-  let indexes : Map[String, Int] = Map([])
+  let indexes : Map[String, Int32] = Map([])
   for result in matches {
     match indexes.get(result.path) {
       Some(index) => {
@@ -59,13 +56,16 @@ fn grouped_matches(
 /// Preserve each file's complete occurrence count while taking only the
 /// matching lines currently admitted to the DOM. This is deliberately a view
 /// budget: Host search semantics and the 20,000-result ceiling remain intact.
-fn visible_file_groups(page : Page) -> Array[FileGroup] {
+fn visible_file_groups(
+  items : Array[SearchResultItem],
+  budget : Int32,
+) -> Array[FileGroup] {
   let visible : Array[FileGroup] = []
-  let mut remaining = page.visible_lines.max(0)
-  for group in grouped_matches(page.text.matches) {
+  let mut remaining = budget.max(0)
+  for group in grouped_matches(items) {
     guard remaining > 0 else { break }
     let rows = group.matches.iter().take(remaining).to_array()
-    visible.push({ ..group, matches: rows, })
+    visible.push({ ..group, matches: coalesce_results(rows), })
     remaining -= rows.length()
   }
   visible
@@ -142,27 +142,40 @@ fn whole_word_toggle_button(
 }
 
 ///|
-fn query_key_attrs(emit : @cmd.Emit[Msg]) -> @html.Attrs {
+fn submit_search_on_enter(
+  event : @dom.KeyboardEvent,
+  emit : @cmd.Emit[Msg],
+) -> @cmd.Cmd {
+  if event.key() == "Enter" && !event.shift_key() {
+    event.prevent_default()
+    emit(Submit)
+  } else {
+    @cmd.none
+  }
+}
+
+///|
+fn query_key_attrs(
+  locale~ : @i18n.Locale = English,
+  emit : @cmd.Emit[Msg],
+) -> @html.Attrs {
   @html.Attrs::build()
   .id(SearchInputId)
-  .aria_label("Search")
+  .aria_label(ui(locale, SearchLabel))
   .aria_keyshortcuts("Meta+Shift+F Control+Shift+F")
   .data_set("focus-owner", "")
-  .on_keydown(event => {
-    if event.key() == "Enter" {
-      event.prevent_default()
-      emit(Submit)
-    } else {
-      @cmd.none
-    }
-  })
+  .on_keydown(event => submit_search_on_enter(event, emit))
 }
 
 ///|
 /// The mode selector, modeled on semgrep's two search engines: plain text/grep
 /// matching versus structural MoonBit code patterns. Switching modes retires
 /// the armed query and its results via the generation fence.
-fn mode_control(mode : Mode, emit : @cmd.Emit[Msg]) -> @html.Html {
+fn mode_control(
+  locale~ : @i18n.Locale = English,
+  mode : Mode,
+  emit : @cmd.Emit[Msg],
+) -> @html.Html {
   @html.div(class="search-mode", [
     @html.button(
       class=if mode is Text {
@@ -171,10 +184,10 @@ fn mode_control(mode : Mode, emit : @cmd.Emit[Msg]) -> @html.Html {
         "search-mode-button"
       },
       attrs=@html.Attrs::build()
-        .aria_label("Text search")
+        .aria_label(ui(locale, TextSearch))
         .aria_pressed((mode is Text).to_string())
         .on_click(_ => emit(ModeChanged(Text))),
-      "Text",
+      ui(locale, TextLabel),
     ),
     @html.button(
       class=if mode is Semantic {
@@ -183,33 +196,37 @@ fn mode_control(mode : Mode, emit : @cmd.Emit[Msg]) -> @html.Html {
         "search-mode-button"
       },
       attrs=@html.Attrs::build()
-        .aria_label("Code search")
+        .aria_label(ui(locale, CodeSearch))
         .aria_pressed((mode is Semantic).to_string())
         .on_click(_ => emit(ModeChanged(Semantic))),
-      "Code",
+      ui(locale, CodeLabel),
     ),
   ])
 }
 
 ///|
 /// The mode-specific query options.
-fn mode_options(page : Page, emit : @cmd.Emit[Msg]) -> @html.Html {
+fn mode_options(
+  locale~ : @i18n.Locale = English,
+  page : Page,
+  emit : @cmd.Emit[Msg],
+) -> @html.Html {
   if page.mode is Text {
     @html.div(class="search-mode-options", [
       toggle_button(
         "Aa",
-        "Match Case",
+        ui(locale, MatchCase),
         page.text.case_sensitive,
         emit(ToggleCaseSensitive),
       ),
       whole_word_toggle_button(
-        "Match Whole Word",
+        ui(locale, WholeWord),
         page.text.whole_word,
         emit(ToggleWholeWord),
       ),
       toggle_button(
         ".*",
-        "Use Regular Expression",
+        ui(locale, RegularExpression),
         page.text.regex,
         emit(ToggleRegex),
       ),
@@ -220,206 +237,200 @@ fn mode_options(page : Page, emit : @cmd.Emit[Msg]) -> @html.Html {
 }
 
 ///|
-fn pattern_repair_control(page : Page, emit : @cmd.Emit[Msg]) -> @html.Html {
+fn pattern_repair_control(
+  locale~ : @i18n.Locale = English,
+  page : Page,
+  emit : @cmd.Emit[Msg],
+) -> @html.Html {
   let requested = page.pattern_repair_phase is PatternRepairRequested
-  let settled = page.pattern_repair_phase
-    is (PatternRepairPreview | PatternRepairFailed)
-  let composing = page.pattern_repair_phase is PatternRepairComposer
   let label = if requested {
-    "Pattern Repair in progress"
+    ui(locale, RepairingPattern)
   } else {
-    "Fix Pattern"
+    ui(locale, FixPattern)
   }
   @html.button(
-    class=if requested || settled {
-      "search-option pressed pattern-repair-button"
+    class=if requested {
+      "search-option pattern-repair-button is-loading"
     } else {
       "search-option pattern-repair-button"
     },
     title=label,
     attrs=@html.Attrs::build()
       .aria_label(label)
-      .aria_pressed((requested || settled || composing).to_string())
-      .on_click(_ => {
-        if requested {
-          @cmd.none
-        } else if composing || settled {
-          emit(RejectPatternRepair)
-        } else {
-          emit(FixPattern)
-        }
-      }),
+      .aria_busy(requested.to_string())
+      .disabled(requested)
+      .on_click(_ => emit(FixPattern)),
     @icons.icon(@icons.icon_sparkle),
   )
 }
 
 ///|
-fn pattern_repair_notice(page : Page, emit : @cmd.Emit[Msg]) -> @html.Html {
-  if page.pattern_repair_phase is PatternRepairComposer {
-    @html.div(class="search-pattern-repair-composer", [
-      @html.div(class="search-pattern-repair-composer-header", [
-        @html.span(class="search-pattern-repair-kicker", "PATTERN REPAIR"),
-        @html.span(
-          class="search-pattern-repair-caption",
-          "One request, no history",
-        ),
-      ]),
-      @html.div(class="search-pattern-repair-composer-row", [
-        @html.textarea(
-          value=page.pattern_repair_instruction,
-          placeholder="What should this pattern match? e.g. allow labelled arguments",
-          on_input=emit.map(value => PatternRepairInstructionChanged(value)),
-          attrs=@html.Attrs::build().aria_label("Pattern repair instruction"),
-          "",
-        ),
-        @html.button(
-          class="search-pattern-repair-submit",
-          attrs=@html.Attrs::build().aria_label("Submit pattern repair"),
-          on_click=emit(SubmitPatternRepair),
-          "Submit",
-        ),
-      ]),
+/// Select recovery copy from the closed repair state. Unavailable messages are
+/// Host-controlled setup guidance (for example, a missing API key), so retain
+/// them instead of replacing the user's recovery action with generic advice.
+fn pattern_repair_failure_label(locale~ : @i18n.Locale, page : Page) -> String {
+  match page.pattern_repair_phase {
+    PatternRepairInputRequired => ui(locale, PatternRepairInputRequiredLabel)
+    PatternRepairUnavailable =>
+      page.pattern_repair_message.unwrap_or(
+        ui(locale, PatternRepairUnavailableLabel),
+      )
+    PatternRepairTimedOut => ui(locale, PatternRepairTimedOutLabel)
+    PatternRepairValidationFailed =>
+      ui(locale, PatternRepairValidationFailedLabel)
+    _ => ui(locale, PatternRepairFailedLabel)
+  }
+}
+
+///|
+fn pattern_repair_details(locale~ : @i18n.Locale, page : Page) -> @html.Html {
+  let has_candidate = page.pattern_repair_candidate is Some(_)
+  let has_diagnostic = page.pattern_repair_phase
+    is PatternRepairValidationFailed &&
+    page.pattern_repair_message is Some(_)
+  guard has_candidate || has_diagnostic || !page.pattern_repair_trace.is_empty() else {
+    return @html.nothing
+  }
+  let candidate = match page.pattern_repair_candidate {
+    Some(candidate) =>
+      @html.div(class="search-pattern-repair-candidate", [
+        @html.p(ui(locale, PatternRepairCandidateLabel)),
+        @html.pre(class="search-pattern-repair-candidate-value", candidate),
+      ])
+    None => @html.nothing
+  }
+  let diagnostic = if page.pattern_repair_phase is PatternRepairValidationFailed {
+    match page.pattern_repair_message {
+      Some(diagnostic) =>
+        @html.pre(class="search-pattern-repair-diagnostic", diagnostic)
+      None => @html.nothing
+    }
+  } else {
+    @html.nothing
+  }
+  let trace = if page.pattern_repair_trace.is_empty() {
+    @html.nothing
+  } else {
+    let rows = page.pattern_repair_trace.map(item => @html.li(item))
+    @html.div(class="search-pattern-repair-trace", [
+      @html.p(ui(locale, PatternRepairTraceLabel)),
+      @html.ol(class="search-pattern-repair-trace-list", rows),
     ])
-  } else if page.pattern_repair_phase is PatternRepairRequested {
+  }
+  @html.details(class="search-pattern-repair-details", [
+    @html.summary(ui(locale, ShowPatternRepairDetails)),
+    candidate,
+    diagnostic,
+    trace,
+  ])
+}
+
+///|
+fn pattern_repair_notice(
+  locale~ : @i18n.Locale = English,
+  page : Page,
+) -> @html.Html {
+  if page.pattern_repair_phase is PatternRepairRequested {
     @html.div(
-      class="search-pattern-repair-thinking",
+      class="search-pattern-repair-status",
       attrs=@html.Attrs::build().role("status").aria_live("polite"),
       [
         @html.span(class="search-pattern-repair-orbit", "✦"),
-        @html.span("Thinking"),
+        @html.span(ui(locale, ThinkingLabel)),
         @html.span(class="search-pattern-repair-dots", "···"),
       ],
     )
-  } else if (
-      page.pattern_repair_phase is PatternRepairPreview ||
-      page.pattern_repair_phase is PatternRepairFailed
-    ) &&
-    page.pattern_repair_candidate is Some(candidate) {
-    let failed = page.pattern_repair_phase is PatternRepairFailed
-    let validation = match page.pattern_repair_validation_status {
-      Some("passed") => "Validation passed"
-      Some("unavailable") => "Validation unavailable"
-      Some("failed") => "Validation failed"
-      _ => "Validation status unknown"
-    }
-    @html.div(
-      class=if failed {
-        "search-pattern-repair-preview error"
-      } else {
-        "search-pattern-repair-preview"
-      },
-      [
-        @html.div(class="search-pattern-repair-title", [
-          @html.span(class="search-pattern-repair-kicker", "SUGGESTED PATTERN"),
-          @html.span(class="search-pattern-repair-caption", validation),
-        ]),
-        @html.pre(class="search-pattern-repair-candidate", candidate),
-        if page.pattern_repair_message is Some(message) {
-          @html.div(class="search-pattern-repair-message", message)
-        } else {
-          @html.nothing
-        },
-        if failed {
-          @html.div(
-            class="search-pattern-repair-message",
-            "This candidate cannot be applied until validation passes.",
-          )
-        } else {
-          @html.nothing
-        },
-        @html.div(class="search-pattern-repair-actions", [
-          @html.button(
-            class="search-pattern-repair-accept",
-            attrs=@html.Attrs::build().disabled(failed),
-            on_click=emit(AcceptPatternRepair),
-            "Use pattern",
-          ),
-          @html.button(
-            class="search-pattern-repair-discard",
-            on_click=emit(RejectPatternRepair),
-            "Discard",
-          ),
-        ]),
-      ],
-    )
-  } else if page.pattern_repair_message is Some(message) {
-    @html.div(
-      class=if page.pattern_repair_phase is PatternRepairFailed {
-        "search-empty error"
-      } else {
-        "search-empty"
-      },
-      attrs=@html.Attrs::build().role("status").aria_live("polite"),
-      message,
-    )
+  } else if page.pattern_repair_phase
+    is (PatternRepairInputRequired
+    | PatternRepairUnavailable
+    | PatternRepairTimedOut
+    | PatternRepairValidationFailed
+    | PatternRepairFailed) {
+    @html.div(class="search-pattern-repair-status error", [
+      @html.span(
+        attrs=@html.Attrs::build().role("alert"),
+        pattern_repair_failure_label(locale~, page),
+      ),
+      pattern_repair_details(locale~, page),
+    ])
   } else {
     @html.nothing
   }
 }
 
 ///|
-fn highlighted_preview(result : @protocol.TextSearchMatch) -> Array[@html.Html] {
+fn highlighted_preview(
+  line : SearchPreviewLine,
+  slices : Array[(Int32, Int32)],
+) -> Array[@html.Html] {
   let children : Array[@html.Html] = []
-  let preview_start = result.preview_start_column - 1
   let mut cursor = 0
-  for range in result.ranges {
-    let start = (range.start_column - 1 - preview_start)
-      .max(0)
-      .min(result.preview.length())
-    let end = (range.end_column - 1 - preview_start)
-      .max(0)
-      .min(result.preview.length())
-    if end <= cursor || start >= result.preview.length() {
+  for (start, end) in slices {
+    if end <= cursor {
       continue
     }
     let start = start.max(cursor)
     if start > cursor {
-      children.push(@html.span(result.preview[cursor:start].to_owned()))
+      children.push(@html.span(line.text[cursor:start].to_owned()))
     }
-    if end > start {
-      children.push(
-        @html.span(
-          class="search-match-highlight",
-          result.preview[start:end].to_owned(),
-        ),
-      )
-      cursor = end
-    }
+    children.push(
+      @html.span(
+        class="search-match-highlight",
+        line.text[start:end].to_owned(),
+      ),
+    )
+    cursor = end
   }
-  if cursor < result.preview.length() {
-    children.push(@html.span(result.preview[cursor:].to_owned()))
+  if cursor < line.text.length() {
+    children.push(@html.span(line.text[cursor:].to_owned()))
   }
   if children.is_empty() {
-    children.push(@html.span(result.preview))
+    children.push(@html.span(line.text))
   }
   children
 }
 
 ///|
 fn result_row(
-  result : @protocol.TextSearchMatch,
+  locale~ : @i18n.Locale = English,
+  result : SearchResultItem,
   open_match : (String, @common.Range) -> @cmd.Cmd,
 ) -> @html.Html {
-  let range = result.ranges[0]
-  let target = @common.Range(
-    result.line_number,
-    range.start_column,
-    result.line_number,
-    range.end_column,
-  )
-  @html.button(
-    class="search-result-row",
-    title="Open \{result.path}:\{result.line_number}",
-    on_click=open_match(result.path, target),
-    [
-      @html.span(class="search-result-line", "\{result.line_number}"),
-      @html.span(class="search-result-preview", highlighted_preview(result)),
-    ],
-  )
+  let children : Array[@html.Html] = []
+  for line in result.preview {
+    let slices = line.highlight_slices(result.ranges)
+    let target = result.target_for_line(line.line)
+    children.push(
+      @html.button(
+        title=dynamic_text(
+          locale,
+          DOpenMatch(
+            result.path.to_string(),
+            target.start_line_number.to_string(),
+          ),
+        ),
+        on_click=open_match(result.path, target),
+        class=if slices.is_empty() {
+          "search-preview-line context"
+        } else {
+          "search-preview-line"
+        },
+        [
+          @html.span(class="search-result-line", "\{line.line}"),
+          @html.span(
+            class="search-result-preview",
+            highlighted_preview(line, slices),
+          ),
+        ],
+      ),
+    )
+  }
+  @html.div(class="search-result-row", children)
 }
 
 ///|
 fn file_group_view(
+  locale~ : @i18n.Locale = English,
   page : Page,
   group : FileGroup,
   emit : @cmd.Emit[Msg],
@@ -430,7 +441,7 @@ fn file_group_view(
   let rows = if collapsed {
     ([] : Array[@html.Html])
   } else {
-    group.matches.map(result => result_row(result, open_match))
+    group.matches.map(result => result_row(locale~, result, open_match))
   }
   @html.div(class="search-file-group", [
     @html.button(
@@ -443,11 +454,22 @@ fn file_group_view(
         @html.span(
           class="search-file-chevron",
           attrs=@html.Attrs::build().aria_hidden("true"),
-          if collapsed {
-            "›"
-          } else {
-            "⌄"
-          },
+          @svg.svg(
+            width=12,
+            height=12,
+            view_box="0 0 12 12",
+            attrs=@svg.Attrs::build()
+              .fill("none")
+              .stroke("currentColor")
+              .stroke_width("1.5")
+              .stroke_linecap("round")
+              .stroke_linejoin("round"),
+            [
+              @svg.path(
+                d=if collapsed { "M4 2 8 6 4 10" } else { "M2 4 6 8 10 4" },
+              ),
+            ],
+          ),
         ),
         @html.span(class="search-file-name", name),
         @html.span(class="search-file-parent", parent),
@@ -459,18 +481,22 @@ fn file_group_view(
 }
 
 ///|
-fn search_message(page : Page, emit : @cmd.Emit[Msg]) -> @html.Html? {
+fn search_message(
+  locale~ : @i18n.Locale = English,
+  page : Page,
+  emit : @cmd.Emit[Msg],
+) -> @html.Html? {
   match page.phase {
     Failed(code~, message~) => {
       let heading = match code {
-        "invalid_regex" => "Invalid regular expression"
-        "invalid_glob" => "Invalid file pattern"
-        "permission_denied" => "Workspace is not readable"
-        "rg_unavailable" => "Bundled ripgrep is unavailable"
-        "invalid_pattern" => "Invalid code pattern"
-        "moongrep_unavailable" => "Semantic search is unavailable"
-        "invalid_request" => "Nothing to search"
-        _ => "Search failed"
+        "invalid_regex" => ui(locale, InvalidRegex)
+        "invalid_glob" => ui(locale, InvalidGlob)
+        "permission_denied" => ui(locale, UnreadableWorkspace)
+        "rg_unavailable" => ui(locale, TextSearchUnavailable)
+        "invalid_pattern" => ui(locale, InvalidPattern)
+        "moongrep_unavailable" => ui(locale, SemanticUnavailable)
+        "invalid_request" => ui(locale, NothingToSearch)
+        _ => ui(locale, SearchFailed)
       }
       Some(
         @html.div(
@@ -479,17 +505,13 @@ fn search_message(page : Page, emit : @cmd.Emit[Msg]) -> @html.Html? {
           [
             @html.div(class="search-empty-title", heading),
             @html.div(class="search-empty-detail", [
-              @html.span(message),
+              @html.span(message.text(locale)),
               if page.mode is Semantic &&
                 (code == "invalid_pattern" || code == "search_failed") {
                 @html.button(
                   class="search-fix-pattern-link",
-                  on_click=emit(
-                    OpenPatternRepair(
-                      "The current pattern is invalid. Fix it using this diagnostic: \{message}",
-                    ),
-                  ),
-                  "Fix Pattern",
+                  on_click=emit(FixPattern),
+                  ui(locale, FixPattern),
                 )
               } else {
                 @html.nothing
@@ -504,10 +526,7 @@ fn search_message(page : Page, emit : @cmd.Emit[Msg]) -> @html.Html? {
         @html.div(
           class="search-empty",
           attrs=@html.Attrs::build().role("status").aria_live("polite"),
-          match page.mode {
-            Text => "No results found."
-            Semantic => "No matching code found."
-          },
+          ui(locale, NoMatches),
         ),
       )
     Idle if page.text.query.is_empty() =>
@@ -515,209 +534,238 @@ fn search_message(page : Page, emit : @cmd.Emit[Msg]) -> @html.Html? {
         @html.div(
           class="search-empty",
           match page.mode {
-            Text => "Search across files in the current checkout."
-            Semantic => "Search MoonBit code patterns in the current checkout."
+            Text => ui(locale, TextSearchDescription)
+            Semantic => ui(locale, CodeSearchDescription)
           },
         ),
       )
     Idle if page.active_result_count() == 0 =>
-      Some(
-        @html.div(
-          class="search-empty",
-          "Search results cleared. Press Enter to search again.",
-        ),
-      )
+      Some(@html.div(class="search-empty", ui(locale, ResultsCleared)))
     _ => None
   }
 }
 
 ///|
-/// Dispatch the results body to the armed Search engine: ripgrep text rows or
-/// moongrep structural hits, mirroring semgrep's mode split.
 fn search_body(
+  locale~ : @i18n.Locale = English,
   page : Page,
   emit : @cmd.Emit[Msg],
   open_match : (String, @common.Range) -> @cmd.Cmd,
 ) -> @html.Html {
-  match page.mode {
-    Text => text_search_body(page, emit, open_match)
-    Semantic => semantic_search_body(page, emit, open_match)
-  }
-}
-
-///|
-fn text_search_body(
-  page : Page,
-  emit : @cmd.Emit[Msg],
-  open_match : (String, @common.Range) -> @cmd.Cmd,
-) -> @html.Html {
+  let items = page.result_items()
   let children : Array[@html.Html] = []
   let busy = page.phase is Debouncing || page.phase is Loading
   let summary = page.result_summary()
   let file_count = page.active_file_count()
-  let summary_text = if busy {
-    "Searching…"
-  } else if summary.match_count == 1 {
-    "1 result in \{file_count} file"
-  } else {
-    "\{summary.match_count} results in \{file_count} files"
-  }
+  let result_word = if summary.match_count == 1 { "match" } else { "matches" }
+  let file_word = if file_count == 1 { "file" } else { "files" }
+  let summary_text = "\{summary.match_count} \{result_word} in \{file_count} \{file_word}"
   children.push(
     @html.div(
       class="search-summary",
       attrs=@html.Attrs::build().aria_live("polite").aria_busy(busy.to_string()),
-      summary_text,
+      if busy {
+        if page.mode is Semantic && !items.is_empty() {
+          summary_text + " so far…"
+        } else {
+          ui(locale, SearchingLabel)
+        }
+      } else {
+        summary_text
+      },
     ),
   )
+  let selected_count = page.selected.length()
+  if page.mode is Semantic {
+    let filtered = page.semantic_filter is SelectedSemanticResults
+    if selected_count > 0 || filtered {
+      children.push(
+        @html.div(class="search-selection-toolbar", [
+          @html.span("\{selected_count} selected"),
+          if filtered {
+            @html.button(
+              on_click=emit(SetSemanticResultFilter(AllSemanticResults)),
+              "Show all",
+            )
+          } else {
+            @html.button(
+              on_click=emit(SetSemanticResultFilter(SelectedSemanticResults)),
+              "Show selected",
+            )
+          },
+          @html.button(on_click=emit(ClearSelection), "Clear selection"),
+        ]),
+      )
+    }
+  }
   if summary.limit_hit {
     children.push(
       @html.div(
         class="search-truncated",
         attrs=@html.Attrs::build().role("status"),
-        "Only the first 20,000 matches are shown. Narrow the search to see more.",
+        ui(locale, ResultLimit),
       ),
     )
   }
-  if search_message(page, emit) is Some(message) {
+  if !busy && page.mode is Semantic && page.semantic.partial {
+    children.push(
+      @html.div(
+        class="search-truncated",
+        attrs=@html.Attrs::build().role("status"),
+        ui(locale, IncompleteResults),
+      ),
+    )
+  }
+  if search_message(locale~, page, emit) is Some(message) {
     children.push(message)
-  } else {
-    for group in visible_file_groups(page) {
-      children.push(file_group_view(page, group, emit, open_match))
-    }
-    let shown = page.visible_lines.min(page.text.matches.length())
-    if shown < page.text.matches.length() {
-      let next = VisibleSearchLineStep.min(page.text.matches.length() - shown)
+  }
+  // A diagnostic and retained results are independent: both engines can
+  // return useful matches before reporting a scan failure.
+  let filtered_hits = match page.semantic_filter {
+    AllSemanticResults => page.semantic.hits
+    SelectedSemanticResults =>
+      selected_semantic_hits(page.semantic.hits, page.selected)
+  }
+  if page.mode is Semantic {
+    for
+      group in visible_semantic_pattern_groups(
+        filtered_hits,
+        page.visible_lines,
+      ) {
       children.push(
-        @html.div(class="search-show-more", [
-          @html.button(
-            on_click=emit(ShowMore),
-            "Show \{next} more matching lines",
-          ),
-          @html.div(
-            class="search-show-more-detail",
-            "\{shown} of \{page.text.matches.length()} matching lines rendered",
-          ),
-        ]),
+        semantic_pattern_group_view(locale~, page, group, emit, open_match),
       )
     }
+  } else {
+    for group in visible_file_groups(items, page.visible_lines) {
+      children.push(file_group_view(locale~, page, group, emit, open_match))
+    }
+  }
+  // Pagination follows the visible selection filter in semantic mode.
+  let result_count = if page.mode is Semantic {
+    filtered_hits.length()
+  } else {
+    items.length()
+  }
+  let shown = page.visible_lines.min(result_count)
+  if shown < result_count {
+    let next = VisibleSearchLineStep.min(result_count - shown)
+    children.push(
+      @html.div(class="search-show-more", [
+        @html.button(
+          on_click=emit(ShowMore),
+          dynamic_text(locale, DMoreResults(next.to_string())),
+        ),
+        @html.div(
+          class="search-show-more-detail",
+          "\{shown} of \{result_count} results displayed",
+        ),
+      ]),
+    )
   }
   @html.div(class="search-results", children)
 }
 
 ///|
-priv struct SemanticFileGroup {
-  path : String
-  hits : Array[@protocol.SemanticSearchHit]
-  count : Int
-}
-
-///|
-fn semantic_grouped_hits(
-  hits : Array[@protocol.SemanticSearchHit],
-) -> Array[SemanticFileGroup] {
-  let groups : Array[SemanticFileGroup] = []
-  let indexes : Map[String, Int] = Map([])
-  for hit in hits {
-    match indexes.get(hit.path) {
-      Some(index) => {
-        let group = groups[index]
-        let rows = group.hits
-        rows.push(hit)
-        groups[index] = { ..group, hits: rows, count: group.count + 1, }
-      }
-      None => {
-        indexes[hit.path] = groups.length()
-        groups.push({ path: hit.path, hits: [hit], count: 1, })
-      }
-    }
-  }
-  groups
-}
-
-///|
-fn visible_semantic_file_groups(page : Page) -> Array[SemanticFileGroup] {
-  let visible : Array[SemanticFileGroup] = []
-  let mut remaining = page.visible_lines.max(0)
-  for group in semantic_grouped_hits(page.semantic.hits) {
-    guard remaining > 0 else { break }
-    let rows = group.hits.iter().take(remaining).to_array()
-    visible.push({ ..group, hits: rows, })
-    remaining -= rows.length()
-  }
-  visible
-}
-
-///|
-/// One moongrep context line: gutter line number plus the source text, with the
-/// matched lines highlighted, in the style of semgrep's pattern-match output.
-fn semantic_context_line_view(
-  line : @protocol.SemanticContextLine,
-) -> @html.Html {
-  @html.div(
-    class=if line.is_match {
-      "search-context-line matched"
-    } else {
-      "search-context-line"
-    },
-    [
-      @html.span(class="search-context-gutter", "\{line.line}"),
-      @html.span(class="search-context-text", line.text),
-    ],
-  )
-}
-
-///|
 fn semantic_hit_view(
+  locale~ : @i18n.Locale = English,
+  page : Page,
   hit : @protocol.SemanticSearchHit,
+  emit : @cmd.Emit[Msg],
   open_match : (String, @common.Range) -> @cmd.Cmd,
 ) -> @html.Html {
-  let target = @common.Range(
-    hit.start_line,
-    hit.start_column,
-    hit.end_line,
-    hit.end_column,
-  )
+  let key = semantic_hit_key(hit)
+  let selected = page.selected.contains(key)
   @html.div(
-    class="search-semantic-hit",
-    attrs=@html.Attrs::build().on_click(_ => open_match(hit.path, target)),
+    class=if selected {
+      "search-semantic-hit selected"
+    } else {
+      "search-semantic-hit"
+    },
+    attrs=@html.Attrs::build().data_set("semantic-hit-key", key),
     [
-      @html.div(class="search-semantic-meta", [
-        @html.span(class="search-semantic-rule", hit.rule_id),
-        if hit.description is Some(description) && !description.is_empty() {
-          @html.span(class="search-semantic-desc", description)
-        } else {
-          @html.nothing
-        },
-      ]),
       @html.div(
         class="search-semantic-context",
-        hit.source_context.map(line => semantic_context_line_view(line)),
+        // Keep the shared UTF-16 highlights and matched-source fallback while
+        // selection identifies each structural hit independently.
+        [result_row(locale~, SearchResultItem::from_semantic(hit), open_match)],
+      ),
+      @html.button(
+        class="search-semantic-select",
+        attrs=@html.Attrs::build()
+          .aria_label(if selected { "Deselect match" } else { "Select match" })
+          .aria_pressed(selected.to_string())
+          .on_click(_ => emit(ToggleSemanticHit(key))),
+        if selected {
+          "☑"
+        } else {
+          "☐"
+        },
       ),
     ],
   )
 }
 
 ///|
+/// The checkbox on a pattern or file header. It stops the click so the
+/// header's collapse toggle does not fire as well.
+fn semantic_group_select_view(
+  selected : Bool,
+  subject : String,
+  msg : Msg,
+  emit : @cmd.Emit[Msg],
+) -> @html.Html {
+  @html.span(
+    class="search-semantic-group-select",
+    attrs=@html.Attrs::build()
+      .aria_label(
+        if selected {
+          "Deselect \{subject}"
+        } else {
+          "Select \{subject}"
+        },
+      )
+      .aria_pressed(selected.to_string())
+      .on_click(event => {
+        event.stop_propagation()
+        emit(msg)
+      }),
+    if selected {
+      "☑"
+    } else {
+      "☐"
+    },
+  )
+}
+
+///|
 fn semantic_file_group_view(
+  locale~ : @i18n.Locale = English,
   page : Page,
-  group : SemanticFileGroup,
+  pattern : String,
+  group : SemanticGroup,
   emit : @cmd.Emit[Msg],
   open_match : (String, @common.Range) -> @cmd.Cmd,
 ) -> @html.Html {
-  let collapsed = page.collapsed.get(group.path).unwrap_or(false)
-  let (name, parent) = file_label(group.path)
+  let path = group.key
+  let collapsed = page.collapsed
+    .get(semantic_file_key(pattern, path))
+    .unwrap_or(false)
+  let (name, parent) = file_label(path)
   let rows = if collapsed {
     ([] : Array[@html.Html])
   } else {
-    group.hits.map(hit => semantic_hit_view(hit, open_match))
+    group.hits.map(hit => {
+      semantic_hit_view(locale~, page, hit, emit, open_match)
+    })
   }
   @html.div(class="search-file-group", [
     @html.button(
       class="search-file-header",
-      title=group.path,
+      title=path,
       attrs=@html.Attrs::build()
         .aria_expanded((!collapsed).to_string())
-        .on_click(_ => emit(ToggleFile(group.path))),
+        .on_click(_ => emit(ToggleFile(semantic_file_key(pattern, path)))),
       [
         @html.span(
           class="search-file-chevron",
@@ -731,6 +779,12 @@ fn semantic_file_group_view(
         @html.span(class="search-file-name", name),
         @html.span(class="search-file-parent", parent),
         @html.span(class="search-file-count", "\{group.count}"),
+        semantic_group_select_view(
+          page.semantic_group_selected(pattern~, path~),
+          "file",
+          ToggleSemanticGroup(pattern~, path=Some(path)),
+          emit,
+        ),
       ],
     ),
     @html.div(class="search-file-results", rows),
@@ -738,105 +792,88 @@ fn semantic_file_group_view(
 }
 
 ///|
-fn semantic_search_body(
+fn semantic_pattern_group_view(
+  locale~ : @i18n.Locale = English,
   page : Page,
+  group : SemanticGroup,
   emit : @cmd.Emit[Msg],
   open_match : (String, @common.Range) -> @cmd.Cmd,
 ) -> @html.Html {
-  let children : Array[@html.Html] = []
-  let busy = page.phase is Debouncing || page.phase is Loading
-  let result_summary = page.result_summary()
-  let file_count = page.active_file_count()
-  let summary = if busy {
-    if page.semantic.hits.is_empty() {
-      "Searching…"
-    } else {
-      // The scan is still running; these counts are the partial stream, not
-      // the final totals the reply will replace.
-      "\{result_summary.match_count} matches in \{file_count} files so far…"
-    }
-  } else if result_summary.match_count == 1 {
-    "1 match in \{file_count} file"
+  let pattern = group.key
+  let collapsed = page.collapsed
+    .get(semantic_pattern_key(pattern))
+    .unwrap_or(false)
+  let files = if collapsed {
+    []
   } else {
-    "\{result_summary.match_count} matches in \{file_count} files"
+    semantic_groups(group.hits, hit => hit.path).map(file => {
+      semantic_file_group_view(locale~, page, pattern, file, emit, open_match)
+    })
   }
-  children.push(
-    @html.div(
-      class="search-summary",
-      attrs=@html.Attrs::build().aria_live("polite").aria_busy(busy.to_string()),
-      summary,
-    ),
-  )
-  if result_summary.limit_hit {
-    children.push(
-      @html.div(
-        class="search-truncated",
-        attrs=@html.Attrs::build().role("status"),
-        "Only the first 20,000 matches are shown. Narrow the search to see more.",
-      ),
-    )
-  }
-  if page.semantic.partial {
-    children.push(
-      @html.div(
-        class="search-truncated",
-        attrs=@html.Attrs::build().role("status"),
-        "Results may be incomplete — moongrep could not parse some files.",
-      ),
-    )
-  }
-  if search_message(page, emit) is Some(message) {
-    children.push(message)
-  }
-  for group in visible_semantic_file_groups(page) {
-    children.push(semantic_file_group_view(page, group, emit, open_match))
-  }
-  let shown = page.visible_lines.min(page.semantic.hits.length())
-  if shown < page.semantic.hits.length() {
-    let next = VisibleSearchLineStep.min(page.semantic.hits.length() - shown)
-    children.push(
-      @html.div(class="search-show-more", [
-        @html.button(on_click=emit(ShowMore), "Show \{next} more matches"),
-        @html.div(
-          class="search-show-more-detail",
-          "\{shown} of \{page.semantic.hits.length()} matches rendered",
+  @html.div(class="search-semantic-pattern-group", [
+    @html.button(
+      class="search-semantic-pattern-header",
+      title=pattern,
+      attrs=@html.Attrs::build()
+        .aria_expanded((!collapsed).to_string())
+        .on_click(_ => emit(ToggleFile(semantic_pattern_key(pattern)))),
+      [
+        @html.span(
+          class="search-file-chevron",
+          attrs=@html.Attrs::build().aria_hidden("true"),
+          if collapsed {
+            "›"
+          } else {
+            "⌄"
+          },
         ),
-      ]),
-    )
-  }
-
-  @html.div(class="search-results", children)
+        @html.span(class="search-semantic-pattern", pattern),
+        @html.span(class="search-file-count", "\{group.count}"),
+        semantic_group_select_view(
+          page.semantic_group_selected(pattern~),
+          "pattern",
+          ToggleSemanticGroup(pattern~, path=None),
+          emit,
+        ),
+      ],
+    ),
+    @html.div(class="search-semantic-pattern-results", files),
+  ])
 }
 
 ///|
 fn page_view(
+  locale~ : @i18n.Locale = English,
   page : Page,
+  semantic_enabled~ : Bool = true,
   emit : @cmd.Emit[Msg],
   open_match : (String, @common.Range) -> @cmd.Cmd,
 ) -> @html.Html {
   let details = if page.details_open {
     let details : Array[@html.Html] = [
       @html.label([
-        @html.span("files to include"),
+        @html.span(ui(locale, IncludeFiles)),
         @html.input(
+          class="field-surface",
           input_type=@html.InputType::Text,
           value=page.include_glob,
-          placeholder="e.g. src/**, tests/**",
+          placeholder=ui(locale, IncludeExample),
           on_input=emit.map(value => IncludeChanged(value)),
           attrs=@html.Attrs::build()
-            .aria_label("files to include")
+            .aria_label(ui(locale, IncludeFiles))
             .data_set("focus-owner", ""),
         ),
       ]),
       @html.label([
-        @html.span("files to exclude"),
+        @html.span(ui(locale, ExcludeFiles)),
         @html.input(
+          class="field-surface",
           input_type=@html.InputType::Text,
           value=page.exclude_glob,
-          placeholder="e.g. **/*.snap, generated/**",
+          placeholder=ui(locale, ExcludeExample),
           on_input=emit.map(value => ExcludeChanged(value)),
           attrs=@html.Attrs::build()
-            .aria_label("files to exclude")
+            .aria_label(ui(locale, ExcludeFiles))
             .data_set("focus-owner", ""),
         ),
       ]),
@@ -847,39 +884,46 @@ fn page_view(
   }
   @html.div(class="workspace-search", [
     @html.div(class="search-query-row", [
-      mode_control(page.mode, emit),
+      if semantic_enabled {
+        mode_control(locale~, page.mode, emit)
+      } else {
+        @html.nothing
+      },
       if page.mode is Text {
-        @html.input(
-          input_type=@html.InputType::Text,
+        @html.textarea(
+          class="field-surface",
           value=page.text.query,
-          placeholder="Search",
+          placeholder=ui(locale, SearchLabel),
           on_input=emit.map(value => QueryChanged(value)),
-          attrs=query_key_attrs(emit),
+          attrs=query_key_attrs(locale~, emit),
+          "",
         )
       } else {
-        @html.input(
-          input_type=@html.InputType::Text,
+        @html.textarea(
+          class="field-surface",
           value=page.semantic.patterns[0],
           placeholder="inspect($(x:arg))",
           on_input=emit.map(value => PatternChanged(0, value)),
           attrs=@html.Attrs::build()
-            .aria_label("pattern")
-            .data_set("focus-owner", ""),
+            .aria_label(ui(locale, PatternLabel))
+            .data_set("focus-owner", "")
+            .on_keydown(event => submit_search_on_enter(event, emit)),
+          "",
         )
       },
       if page.mode is Semantic {
-        pattern_repair_control(page, emit)
+        pattern_repair_control(locale~, page, emit)
       } else {
         @html.nothing
       },
-      mode_options(page, emit),
+      mode_options(locale~, page, emit),
       @html.button(
         class=if page.details_open {
           "search-option pressed search-details-toggle"
         } else {
           "search-option search-details-toggle"
         },
-        title="Toggle Search Details",
+        title=ui(locale, ToggleDetails),
         attrs=@html.Attrs::build()
           .aria_expanded(page.details_open.to_string())
           .on_click(_ => emit(ToggleDetails)),
@@ -892,14 +936,16 @@ fn page_view(
         if index > 0 {
           patterns.push(
             @html.div(class="search-semantic-source", [
-              @html.input(
-                input_type=@html.InputType::Text,
+              @html.textarea(
+                class="field-surface",
                 value=pattern,
                 placeholder="inspect($(x:arg))",
                 on_input=emit.map(value => PatternChanged(index, value)),
                 attrs=@html.Attrs::build()
-                  .aria_label("pattern")
-                  .data_set("focus-owner", ""),
+                  .aria_label(ui(locale, PatternLabel))
+                  .data_set("focus-owner", "")
+                  .on_keydown(event => submit_search_on_enter(event, emit)),
+                "",
               ),
               @html.button(on_click=emit(RemovePattern(index)), "−"),
             ]),
@@ -911,25 +957,29 @@ fn page_view(
       @html.nothing
     },
     if page.mode is Semantic {
-      pattern_repair_notice(page, emit)
+      pattern_repair_notice(locale~, page)
     } else {
       @html.nothing
     },
     details,
     @html.div(class="search-toolbar", [
-      @html.button(title="Refresh", on_click=emit(Refresh), "Refresh"),
       @html.button(
-        title="Clear Search Results",
-        on_click=emit(ClearResults),
-        "Clear",
+        title=ui(locale, RefreshLabel),
+        on_click=emit(Refresh),
+        ui(locale, RefreshLabel),
       ),
       @html.button(
-        title="Collapse All",
+        title=ui(locale, ClearResults),
+        on_click=emit(ClearResults),
+        ui(locale, ClearLabel),
+      ),
+      @html.button(
+        title=ui(locale, CollapseAll),
         on_click=emit(CollapseAll),
-        "Collapse All",
+        ui(locale, CollapseAll),
       ),
     ]),
-    search_body(page, emit, open_match),
+    search_body(locale~, page, emit, open_match),
   ])
 }
 
@@ -937,19 +987,20 @@ fn page_view(
 /// Search is composed into the file explorer beside its Files and Changes
 /// inventories. Fileeditor supplies the one active checkout projection.
 pub fn State::explorer_view(
+  locale~ : @i18n.Locale = English,
   self : State,
   input : Input,
   emit : @cmd.Emit[Msg],
   open_match : (String, @common.Range) -> @cmd.Cmd,
 ) -> @html.Html {
   match input.root {
-    Some(_) => page_view(self.page, emit, open_match)
+    Some(_) => page_view(locale~, self.page, emit, open_match)
     None =>
       @html.div(class="workspace-search search-no-workspace", [
-        @html.div(class="search-empty-title", "No checkout available"),
+        @html.div(class="search-empty-title", ui(locale, NoCheckout)),
         @html.div(
           class="search-empty-detail",
-          "Open a conversation or task with a checkout to search its files.",
+          ui(locale, OpenCheckoutDescription),
         ),
       ])
   }

@@ -10,19 +10,21 @@
 
 ///|
 /// One immutable reference in deterministic display order.
+#derive(Eq, Debug)
 pub(all) struct ReferenceItem {
-  flat_index : Int
-  group_index : Int
-  index_in_group : Int
+  flat_index : Int32
+  group_index : Int32
+  index_in_group : Int32
   uri : @base_common.Uri
   uri_string : String
   range : @base_common.Range
-} derive(Eq, Debug)
+  is_test : Bool?
+}
 
 ///|
 /// Reconstructs the host-neutral location used by open callbacks.
 pub fn ReferenceItem::location(self : ReferenceItem) -> @language.Location {
-  { uri: self.uri, range: self.range, }
+  { uri: self.uri, range: self.range, is_test: self.is_test, }
 }
 
 ///|
@@ -32,34 +34,37 @@ pub fn ReferenceItem::fallback_label(self : ReferenceItem) -> String {
 }
 
 ///|
-/// One canonical-URI group in deterministic resource order.
+/// One canonical-URI group within the ordinary or test partition.
+#derive(Eq, Debug)
 pub(all) struct ReferenceGroup {
-  group_index : Int
+  group_index : Int32
   uri : @base_common.Uri
   uri_string : String
   references : Array[ReferenceItem]
-} derive(Eq, Debug)
+  is_test : Bool
+}
 
 ///|
 /// Normalized reference results. `references` is the flat navigation order;
 /// `groups` partitions that exact sequence without changing item identity.
+#derive(Eq, Debug)
 pub(all) struct ReferencesModel {
   groups : Array[ReferenceGroup]
   references : Array[ReferenceItem]
-} derive(Eq, Debug)
+}
 
 ///|
 priv struct IndexedReferenceLocation {
   location : @language.Location
   uri_string : String
-  original_index : Int
+  original_index : Int32
 }
 
 ///|
 fn compare_indexed_reference_locations(
   left : IndexedReferenceLocation,
   right : IndexedReferenceLocation,
-) -> Int {
+) -> Int32 {
   let uri_order = @base_common.compare(left.uri_string, right.uri_string)
   if uri_order != 0 {
     return uri_order
@@ -102,8 +107,10 @@ fn normalize_reference_locations(
   let mut previous_uri : String? = None
   let mut previous_range : @base_common.Range? = None
   for entry in sorted_indexed_reference_locations(locations) {
-    let duplicate = previous_uri == Some(entry.uri_string) &&
-      previous_range == Some(entry.location.range)
+    let duplicate = previous_uri is Some(uri) &&
+      uri == entry.uri_string &&
+      previous_range is Some(loc_range) &&
+      loc_range == entry.location.range
     if !duplicate {
       result.push(entry.location)
       previous_uri = Some(entry.uri_string)
@@ -114,19 +121,25 @@ fn normalize_reference_locations(
 }
 
 ///|
-/// Constructs the immutable grouped and flat result model from a caller-owned
-/// location array. The input array is never sorted or retained.
+/// Constructs the immutable grouped and flat result model, ordinary references
+/// first and test references last, from a caller-owned location array. The input
+/// array is never sorted or retained.
 pub fn ReferencesModel::ReferencesModel(
   locations : Array[@language.Location],
 ) -> ReferencesModel {
   let groups : Array[ReferenceGroup] = []
   let references : Array[ReferenceItem] = []
-  let normalized = normalize_reference_locations(locations)
+  let unique = normalize_reference_locations(locations)
+  // Partition after deduplication so metadata never changes location identity.
+  let normalized = unique.filter(location => location.is_test != Some(true))
+  normalized.append(unique.filter(location => location.is_test == Some(true)))
   for location in normalized {
     let uri_string = location.uri.to_string()
     let needs_group = match groups.last() {
       None => true
-      Some(group) => group.uri_string != uri_string
+      Some(group) =>
+        group.uri_string != uri_string ||
+        group.is_test != (location.is_test == Some(true))
     }
     if needs_group {
       groups.push({
@@ -134,6 +147,7 @@ pub fn ReferencesModel::ReferencesModel(
         uri: location.uri,
         uri_string,
         references: [],
+        is_test: location.is_test == Some(true),
       })
     }
     let group_index = groups.length() - 1
@@ -145,6 +159,7 @@ pub fn ReferencesModel::ReferencesModel(
       uri: location.uri,
       uri_string,
       range: location.range,
+      is_test: location.is_test,
     }
     group.references.push(item)
     references.push(item)
@@ -158,7 +173,7 @@ pub fn ReferencesModel::is_empty(self : ReferencesModel) -> Bool {
 }
 
 ///|
-fn common_uri_prefix_length(left : String, right : String) -> Int {
+fn common_uri_prefix_length(left : String, right : String) -> Int32 {
   let left_chars = left.to_array()
   let right_chars = right.to_array()
   let limit = left_chars.length().min(right_chars.length())
@@ -172,17 +187,24 @@ fn common_uri_prefix_length(left : String, right : String) -> Int {
 ///|
 /// Selects the reference nearest to the source resource and anchor. Longer
 /// URI-string prefix wins, then the pinned line/column distance, then the
-/// existing stable sorted order.
+/// existing stable sorted order. Peek may prefer non-test results for its
+/// initial selection while leaving an all-test result set navigable.
 pub fn ReferencesModel::nearest_reference(
   self : ReferencesModel,
   source_resource : @base_common.Uri,
   anchor : @base_common.Position,
+  prefer_non_test~ : Bool = false,
 ) -> ReferenceItem? {
   let source = source_resource.to_string()
   let mut best : ReferenceItem? = None
   let mut best_prefix = -1
   let mut best_distance = 0
+  let skip_tests = prefer_non_test &&
+    self.references.any(reference => reference.is_test != Some(true))
   for reference in self.references {
+    if skip_tests && reference.is_test == Some(true) {
+      continue
+    }
     let prefix = common_uri_prefix_length(reference.uri_string, source)
     let distance = (reference.range.start_line_number - anchor.line_number).abs() *
       100 +
@@ -239,11 +261,12 @@ pub fn ReferencesModel::previous_reference(
 
 ///|
 /// One single-row source preview with the exact match kept as a distinct part.
+#derive(Eq, Debug)
 pub(all) struct ReferenceSnippet {
   before : String
   matched : String
   after : String
-} derive(Eq, Debug)
+}
 
 ///|
 pub fn ReferenceSnippet::display_text(self : ReferenceSnippet) -> String {
@@ -253,10 +276,11 @@ pub fn ReferenceSnippet::display_text(self : ReferenceSnippet) -> String {
 ///|
 /// A row is always renderable: failed or unavailable snippets retain their
 /// stable location fallback and remain selectable.
+#derive(Eq, Debug)
 pub(all) enum ReferenceRowPreview {
   Snippet(ReferenceSnippet)
   LocationFallback(String)
-} derive(Eq, Debug)
+}
 
 ///|
 fn normalize_snippet_line_breaks(value : String) -> String {

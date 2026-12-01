@@ -1,9 +1,22 @@
 ///|
+/// Image attachments and their descriptive text, retained by a PTC program or job.
+#derive(Debug, Eq)
+pub(all) struct ImageOutput {
+  content : String
+  images : Array[@protocol.Image]
+}
+
+///|
+pub extend ImageOutput with Debug::{to_repr}
+
+///|
+pub extend ImageOutput with Eq::{equal, not_equal}
+
+///|
 /// Default retained-output budget for a background job's inline preview, in
-/// characters. Matches the `shell` tool's foreground default so a command reads
-/// the same whether it runs in the foreground or the background. Full output
-/// beyond this spills to the job's file (see `ShellOutputSink`).
-let default_max_output_chars : Int = 12000
+/// characters. Full output beyond this spills to the job's file (see
+/// `ShellOutputSink`).
+let default_max_output_chars : Int32 = 12000
 
 ///|
 /// Terminal or live state of a background job.
@@ -12,17 +25,38 @@ let default_max_output_chars : Int = 12000
 ///   `Running` — a poller has no separate "detached" state).
 /// - `Exited(code)`: exited on its own with `code`.
 /// - `Stopped`: cancelled (`stop`, a reader error, or teardown) before exit.
+#derive(Eq)
 pub enum BgJobStatus {
   Running
-  Exited(Int)
+  Exited(Int32)
   Stopped
-} derive(Eq)
+}
+
+///|
+/// How a job's process ended, as its launcher's `on_end` hook is told before
+/// the job's terminal record is published.
+pub(all) enum JobEnd {
+  /// It exited on its own with this code.
+  Exited(Int32)
+  /// It was stopped on request (`stop`) or by session teardown.
+  Stopped
+  /// The output watchdog killed it.
+  OutputLimit
+  /// The wall-clock reaper killed it.
+  TimeLimit
+  /// Its output could not be captured, with the reason; it was killed.
+  CaptureFailed(String)
+}
 
 ///|
 /// Default wall-clock lifetime for a background job (thirty minutes): long
 /// enough for real builds and suites, short enough that a runaway spinner —
 /// issue #419 saw one burn 131 minutes unnoticed — is reaped and surfaced.
-let default_hard_timeout_ms : Int = 1_800_000
+let default_hard_timeout_ms : Int32 = 1_800_000
+
+///|
+/// How often a pinned job past its wall-clock cap is checked again.
+let pinned_recheck_ms : Int32 = 10_000
 
 ///|
 /// Session-scoped registry of background ("detached") jobs, each backed by one
@@ -34,8 +68,8 @@ let default_hard_timeout_ms : Int = 1_800_000
 /// exposes no process-group kill, so a command that daemonizes its own children
 /// can leave descendants running after the job is reported terminal.
 ///
-/// One `BgJobRuntime` is created per session and shared by the `shell`
-/// (`run_in_background`), `shell_output`, and `shell_stop` tools. the constructor captures
+/// One `BgJobRuntime` is created per session and shared by the `mbtx`,
+/// `job_output`, `job_wait`, and `job_stop` tools. The constructor captures
 /// the session group in a spawn closure, so the runtime is not generic and can be
 /// an optional tool argument.
 struct BgJobRuntime {
@@ -46,9 +80,10 @@ struct BgJobRuntime {
     String,
     Array[String],
     String?,
-    Int,
+    Int32,
     String?,
-    &@process.ProcessInput?,
+    @process.ProcessInput?,
+    Map[String, String]?,
   ) -> @shell_exec.ShellExecution
   // Spawn a *retained* foreground execution (may be detached on timeout):
   // file-backed with a large hard cap, but still killed on exceeding the inline
@@ -59,31 +94,52 @@ struct BgJobRuntime {
     String,
     Array[String],
     String?,
-    Int,
+    Int32,
     String?,
-    &@process.ProcessInput?,
+    @process.ProcessInput?,
   ) -> @shell_exec.ShellExecution
   // Spawn a per-job watcher task on that same group.
   spawn_watcher : (async () -> Unit) -> Unit
   // Directory for per-job spill files (full output beyond the inline preview).
   // None → memory-only jobs (no full-output file).
-  spill_dir : String?
+  mut spill_dir : String?
+  prepare_output_dir : (async () -> String)?
+  prepare_lock : @async.Mutex
+  mut output_prepared : Bool
+  persistent_logs : Bool
   // Wall-clock lifetime cap for any registered job, measured from process
   // start (an adopted job keeps its original deadline). Bounded lifetime,
   // not machine protection: the kill reaches the direct child only, so a
   // spinning grandchild can be orphaned — true process-group kill is
   // upstream work in moonbitlang/async. Tests shrink it to fire cheaply.
-  hard_timeout_ms : Int
-  // Called once, with the terminal snapshot, when a job exits on its own (not on
-  // `stop`/teardown) — e.g. to push a completion notice into the agent loop.
+  hard_timeout_ms : Int32
+  // Called once for natural exits, watchdog kills, or capture failures. Normal
+  // stop/teardown is already user-visible; a capture failure is still reported
+  // even if it races a requested stop.
   on_job_exit : ((BgJobSnapshot) -> Unit)?
   jobs : Map[String, BgJob]
-  settled : @async.CondVar
-  mut next_index : Int
+  generation : String
+  publish_lock : @async.Mutex
+  on_job_event : ((@protocol.JobEventKind, @protocol.JobRecord) -> Unit)?
+  settled : @async.Cond
+  mut last_id_ms : UInt64?
   // Separate counter for the spill files of detachable foreground executions
   // (which are not registered until adopted), so their `fg-<n>.out` files never
-  // collide with a job's `bg-<n>.out`.
-  mut fg_index : Int
+  // collide with a job's `<uuid>.out`.
+  mut fg_index : Int32
+}
+
+///|
+/// The finish sequence of a job, advanced only by `finish_job`. A process may
+/// already be terminal while the job is still `Live`: launcher cleanup, the
+/// frozen final data, and the completion notice each mark a later milestone,
+/// and readers report a job as running/stopping until `CleanedUp`.
+#derive(Eq)
+priv enum JobPhase {
+  Live
+  Finishing
+  CleanedUp
+  Published
 }
 
 ///|
@@ -92,6 +148,12 @@ struct BgJobRuntime {
 /// `BgJobSnapshot`.
 priv struct BgJob {
   id : String
+  mut revision : Int32
+  mut announced : Bool
+  backgrounded_at_ms : Int64
+  mut requested_stop : Bool
+  mut persistence_error : String?
+  mut cleanup_error : String?
   command : String
   description : String?
   exec : @shell_exec.ShellExecution
@@ -104,15 +166,25 @@ priv struct BgJob {
   // Display-only rewrites carried by the launching tool (for example, mapping
   // a throwaway compiler path back to the submitted source name).
   output_rewrites : Array[(String, String)]
+  display_tail : @shell_exec.DisplayTail?
   // True only when the launching tool enabled moonrun's policy, so ordinary
   // job output resembling a refusal cannot be misclassified as one.
   moonrun_policy_active : Bool
-  // Optional launcher-owned resources to reclaim once the process is terminal.
-  // Cleared before invocation so cleanup is exactly once even if more terminal
+  // Optional launcher-owned work once the process is terminal: reclaiming its
+  // resources, reading what it left behind. Told how the process ended.
+  // Cleared before invocation so it runs exactly once even if more terminal
   // observers are added later.
-  mut on_terminal : (async () -> Unit)?
-  // True only after launcher cleanup and the existing completion notification.
-  mut completion_published : Bool
+  mut on_terminal : (async (JobEnd) -> Unit)?
+  // Called once the job's terminal record is published: the job is fully
+  // settled.
+  mut on_published : (() -> Unit)?
+  // Where the job is in its finish sequence; see `JobPhase`.
+  mut phase : JobPhase
+  // Launcher-supplied structured results; frozen to a constant at `CleanedUp`.
+  mut data : (() -> Json)?
+  // What the job is when it is a subagent; frozen at `CleanedUp` like `data`.
+  mut subagent : (() -> @protocol.SubagentInfo)?
+  mut image_output : (() -> ImageOutput)?
   // A terminal denial scan may read a large retained log. Cache its
   // classification so repeated job_output calls do not repeat that allocation.
   mut denial_scanned : Bool
@@ -124,15 +196,22 @@ priv struct BgJob {
 /// (the first inline-budget characters); the *full* output — when `over_inline_cap`
 /// — is read with `BgJobRuntime::read_output`.
 pub struct BgJobSnapshot {
+  image_output : ImageOutput?
+  data : Json?
+  subagent : @protocol.SubagentInfo?
+  cleanup_error : String?
   id : String
   command : String
   description : String?
   status : BgJobStatus
   priv output : String
+  output_file : String?
+  output_persistent : Bool
+  output_error : String?
   output_truncated : Bool
   priv over_inline_cap : Bool
-  size : Int
-  priv exit_code : Int?
+  size : Int32
+  priv exit_code : Int32?
   // Preserved so a reader can match the foreground path's error semantics: mark
   // binary output as an error, and detect a sandboxed source-write denial.
   had_invalid_utf8 : Bool
@@ -154,16 +233,27 @@ pub struct BgJobSnapshot {
 /// `hard_output_cap` bounds any single job's *full* retained output (characters);
 /// the watchdog kills a job that floods past it — production uses the default,
 /// tests shrink it to exercise the watchdog cheaply.
-pub fn[X] BgJobRuntime::BgJobRuntime(
-  scope : @agent_runtime.AgentTaskScope[X],
+pub fn BgJobRuntime::BgJobRuntime(
+  scope : @agent_runtime.AgentTaskScope,
   spill_dir? : String,
-  hard_output_cap? : Int = @shell_exec.default_hard_cap,
-  hard_timeout_ms? : Int = default_hard_timeout_ms,
+  persistent_logs~ : Bool = false,
+  prepare_output_dir? : async () -> String,
+  hard_output_cap~ : Int32 = @shell_exec.default_hard_cap,
+  hard_timeout_ms~ : Int32 = default_hard_timeout_ms,
   on_job_exit? : (BgJobSnapshot) -> Unit,
+  on_job_event? : (@protocol.JobEventKind, @protocol.JobRecord) -> Unit,
 ) -> BgJobRuntime {
   let group = scope.group()
   {
-    spawn_exec: (program, args, cwd, max_output_chars, spill_path, stdin) => {
+    spawn_exec: (
+      program,
+      args,
+      cwd,
+      max_output_chars,
+      spill_path,
+      stdin,
+      extra_env,
+    ) => {
       // Background retention: inline preview up to the budget, full output to
       // the spill file, and the hard-cap watchdog so a flooding job is killed
       // (and surfaced) rather than left burning CPU with its output dropped.
@@ -177,6 +267,7 @@ pub fn[X] BgJobRuntime::BgJobRuntime(
         hard_cap=hard_output_cap,
         spill_path?,
         kill_at_hard_cap=true,
+        extra_env?,
       )
     },
     spawn_foreground_retained_exec: (
@@ -206,38 +297,40 @@ pub fn[X] BgJobRuntime::BgJobRuntime(
       group.spawn_bg(task, no_wait=true, allow_failure=true)
     },
     spill_dir,
+    prepare_output_dir,
+    prepare_lock: Mutex(),
+    output_prepared: prepare_output_dir is None,
+    persistent_logs,
     hard_timeout_ms,
     on_job_exit,
     jobs: Map([]),
+    generation: match spill_dir {
+      Some(dir) => artifact_basename(dir)
+      None => "memory-\{@env.now()}"
+    },
+    publish_lock: Mutex(),
+    on_job_event,
     settled: Cond(),
-    next_index: 1,
+    last_id_ms: None,
     fg_index: 1,
   }
 }
 
 ///|
-fn BgJobRuntime::next_id(self : BgJobRuntime) -> String {
-  let id = "bg-\{self.next_index}"
-  self.next_index += 1
-  id
-}
-
-///|
-/// Spawn a foreground execution that may be *detached* (adopted) on timeout: it
-/// uses the background retention config — file-backed (spill), a large hard cap,
-/// no output-limit kill — so that if it is detached and keeps producing output,
-/// `shell_output` still sees it. The foreground output-limit (over
-/// `max_output_chars`) is enforced by the caller at display time, not by killing;
-/// the caller's `timeout_ms` bounds the wait. Reuses the background spawn with a
-/// distinct `fg-<n>.out` spill file.
+/// Spawn a foreground execution that can be adopted as a background job.
+/// Full output spills to a distinct `fg-<n>.out` file. The foreground watchdog
+/// kills output past `max_output_chars`; detaching clears that watchdog while
+/// retaining the hard output cap. `job_output` can read the retained output
+/// after adoption, and the caller bounds the foreground wait.
 pub async fn BgJobRuntime::spawn_foreground_retained(
   self : BgJobRuntime,
   program : String,
   args : Array[String],
   cwd : String?,
-  max_output_chars : Int,
-  stdin? : &@process.ProcessInput,
+  max_output_chars : Int32,
+  stdin? : @process.ProcessInput,
 ) -> @shell_exec.ShellExecution {
+  self.prepare_output()
   let spill_path = self.spill_dir.map(dir => {
     let index = self.fg_index
     self.fg_index += 1
@@ -259,20 +352,36 @@ pub async fn BgJobRuntime::start(
   command~ : String,
   description? : String,
   cwd? : String,
-  max_output_chars? : Int = default_max_output_chars,
+  max_output_chars~ : Int32 = default_max_output_chars,
   sandboxed_command? : @sandbox.SandboxedCommand,
-  read_only_review? : Bool = false,
-  output_rewrites? : Array[(String, String)] = [],
-  moonrun_policy_active? : Bool = false,
-  stdin? : &@process.ProcessInput,
+  read_only_review~ : Bool = false,
+  output_rewrites~ : Array[(String, String)] = [],
+  moonrun_policy_active~ : Bool = false,
+  stdin? : @process.ProcessInput,
+  extra_env? : Map[String, String],
+  on_end? : async (JobEnd) -> Unit,
+  on_published? : () -> Unit,
+  subagent? : () -> @protocol.SubagentInfo,
+  reaped~ : Bool = true,
 ) -> String {
   // Reserve one id and use it for both the spill file and the registry entry, so
   // the job id and its `<id>.out` file never diverge.
+  self.prepare_output()
   let id = self.next_id()
-  let spill_path = self.spill_dir.map(dir => "\{dir}/\{id}.out")
+  let spill_path = self.spill_dir.map(dir => {
+    "\{dir}/\{@protocol.job_storage_name(id)}.out"
+  })
   let exec = (self.spawn_exec)(
-    program, args, cwd, max_output_chars, spill_path, stdin,
+    program, args, cwd, max_output_chars, spill_path, stdin, extra_env,
   )
+  // A start that fails after the spawn returns once that process is gone,
+  // so its caller never counts it as ended while it winds down.
+  errdefer {
+    exec.request_stop()
+    @async.protect_from_cancel(() => exec.wait())
+  }
+  exec.materialize_output()
+  let _ = exec.background()
   self.register(
     id,
     exec,
@@ -282,7 +391,12 @@ pub async fn BgJobRuntime::start(
     read_only_review~,
     output_rewrites~,
     moonrun_policy_active~,
-    on_terminal=None,
+    on_terminal=on_end,
+    on_published~,
+    data=None,
+    subagent~,
+    image_output=None,
+    reaped~,
   )
   id
 }
@@ -290,20 +404,27 @@ pub async fn BgJobRuntime::start(
 ///|
 /// Register an already-running `ShellExecution` as a background job and return
 /// its id. Used by detach-on-timeout: a foreground command that outlived its
-/// timeout is `background()`-ed and adopted here, so `shell_output`/`shell_stop`
+/// timeout is `background()`-ed and adopted here, so `job_output`/`job_stop`
 /// and the completion notice see it like any explicit background job.
-pub fn BgJobRuntime::adopt(
+pub async fn BgJobRuntime::adopt(
   self : BgJobRuntime,
   exec : @shell_exec.ShellExecution,
   command~ : String,
   description? : String,
   sandboxed_command? : @sandbox.SandboxedCommand,
-  read_only_review? : Bool = false,
-  output_rewrites? : Array[(String, String)] = [],
-  moonrun_policy_active? : Bool = false,
+  read_only_review~ : Bool = false,
+  output_rewrites~ : Array[(String, String)] = [],
+  moonrun_policy_active~ : Bool = false,
   on_terminal? : async () -> Unit,
+  data? : () -> Json,
+  image_output? : () -> ImageOutput,
+  pinned? : () -> Bool,
 ) -> String {
+  errdefer exec.request_stop()
+  self.prepare_output()
   let id = self.next_id()
+  exec.materialize_output()
+  let _ = exec.background()
   self.register(
     id,
     exec,
@@ -313,14 +434,20 @@ pub fn BgJobRuntime::adopt(
     read_only_review~,
     output_rewrites~,
     moonrun_policy_active~,
-    on_terminal~,
+    on_terminal=on_terminal.map(cleanup => _ => cleanup()),
+    on_published=None,
+    data~,
+    subagent=None,
+    image_output~,
+    reaped=true,
+    pinned?,
   )
   id
 }
 
 ///|
 /// Add a job to the registry under `id` and start its exit watcher.
-fn BgJobRuntime::register(
+async fn BgJobRuntime::register(
   self : BgJobRuntime,
   id : String,
   exec : @shell_exec.ShellExecution,
@@ -330,61 +457,70 @@ fn BgJobRuntime::register(
   read_only_review~ : Bool,
   output_rewrites~ : Array[(String, String)],
   moonrun_policy_active~ : Bool,
-  on_terminal~ : (async () -> Unit)?,
+  on_terminal~ : (async (JobEnd) -> Unit)?,
+  on_published~ : (() -> Unit)?,
+  data~ : (() -> Json)?,
+  subagent~ : (() -> @protocol.SubagentInfo)?,
+  image_output~ : (() -> ImageOutput)?,
+  reaped~ : Bool,
+  pinned? : () -> Bool,
 ) -> Unit {
+  let output_rewrites = output_rewrites.copy()
+  let display_tail = if output_rewrites.is_empty() {
+    None
+  } else {
+    Some(exec.track_display_tail(output_rewrites, JobOutputWindow))
+  }
   self.jobs[id] = {
     id,
+    revision: 1,
+    announced: false,
+    backgrounded_at_ms: @env.now().reinterpret_as_int64(),
+    requested_stop: false,
+    persistence_error: None,
+    cleanup_error: None,
     command,
     description,
     exec,
     sandboxed_command,
     read_only_review,
-    output_rewrites: output_rewrites.copy(),
+    output_rewrites,
+    display_tail,
     moonrun_policy_active,
     on_terminal,
-    completion_published: false,
+    on_published,
+    phase: Live,
+    data,
+    subagent,
+    image_output,
     denial_scanned: false,
     denial_feedback: None,
   }
-  // Watch for the job ending on its own and fire `on_job_exit` once: a natural
-  // exit, or the output-limit watchdog killing a flooding job — both must be
-  // surfaced (a watchdog kill silently eating an unwatched job would look like
-  // it just never finished). A requested stop (shell_stop, session teardown) is
-  // already user-visible and fires nothing. The job entry is set above before
-  // the watcher runs (the watcher first awaits the exit, ≥ one tick later), so
-  // `snapshot(id)` always resolves.
+  // Persist and announce before starting the watcher: even a process that
+  // exited during adoption has one Started followed by one terminal event.
+  @async.protect_from_cancel(() => self.publish(id, Started))
   (self.spawn_watcher)(() => {
     exec.wait()
-    // Publish even if launcher cleanup fails. Keep the job pending until the
-    // notice is queued, then wake waiters; a terminal snapshot alone is too
-    // early for the loop's finish decision.
-    defer (if self.jobs.get(id) is Some(job) {
-      if self.on_job_exit is Some(callback) &&
-        self.snapshot(id) is Some(snapshot) &&
-        (
-          snapshot.status is Exited(_) ||
-          snapshot.killed_by_output_limit ||
-          snapshot.killed_by_time_limit
-        ) {
-        callback(snapshot)
-      }
-      job.completion_published = true
-      self.settled.broadcast()
-    })
-    if self.jobs.get(id) is Some(job) && job.on_terminal is Some(cleanup) {
-      job.on_terminal = None
-      cleanup()
-    }
+    self.finish_job(id)
   })
-  // Wall-clock reaper: every registered job has a bounded lifetime measured
+  // Wall-clock reaper: a registered job has a bounded lifetime measured
   // from its process start, so a detached job's foreground wait counts
   // against the same deadline. The trip marks the reason before cancelling,
-  // and the exit watcher above surfaces it like an output-limit kill.
+  // and the exit watcher above surfaces it like an output-limit kill. A job
+  // started with `reaped=false` is bounded by its launcher instead.
+  guard reaped else { return }
   let remaining = self.hard_timeout_ms.to_int64() -
     (@env.now().reinterpret_as_int64() - exec.started_at_ms())
   (self.spawn_watcher)(() => {
     if remaining > 0L {
       @async.sleep(remaining.to_int())
+    }
+    // A pinned job (a script orchestrating live subagents) is reaped only
+    // once it is no longer pinned.
+    if pinned is Some(pinned) {
+      while pinned() && bg_status(exec.status()) is Running {
+        @async.sleep(pinned_recheck_ms)
+      }
     }
     exec.kill_for_time_limit()
   })
@@ -402,13 +538,27 @@ fn bg_status(status : @shell_exec.ExecStatus) -> BgJobStatus {
 }
 
 ///|
-fn BgJob::to_snapshot(self : BgJob) -> BgJobSnapshot {
+fn BgJob::to_snapshot(self : BgJob, persistent_logs : Bool) -> BgJobSnapshot {
   {
     id: self.id,
     command: self.command,
     description: self.description,
-    status: bg_status(self.exec.status()),
+    status: if self.phase is (Live | Finishing) {
+      Running
+    } else {
+      bg_status(self.exec.status())
+    },
+    data: self.data.map(get => get()),
+    subagent: self.subagent.map(get => get()),
+    image_output: self.image_output.map(get => {
+      let output = get()
+      { content: output.content, images: output.images.copy(), }
+    }),
+    cleanup_error: self.cleanup_error,
     output: self.exec.head(),
+    output_file: self.exec.spill_path(),
+    output_persistent: persistent_logs,
+    output_error: self.exec.output_error(),
     output_truncated: self.exec.output_truncated(),
     over_inline_cap: self.exec.over_inline_cap(),
     size: self.exec.size(),
@@ -445,6 +595,14 @@ pub async fn BgJobRuntime::terminal_denial_feedback(
     job.denial_scanned = true
     return None
   }
+  // A job that exited 0 is not classified, whatever it printed: its output is
+  // data, and a refusal it survived is its own report (the foreground path
+  // applies the same rule, see mbtx's `refusal_guidance`). A stopped job has
+  // no exit of its own and is still scanned.
+  if job.exec.exit_code() is Some(0) {
+    job.denial_scanned = true
+    return None
+  }
   let output = job.exec.read_all()
   let feedback = if job.moonrun_policy_active &&
     @sandbox.output_reports_policy_refusal(output) {
@@ -466,7 +624,17 @@ pub fn BgJobRuntime::snapshot(
   self : BgJobRuntime,
   id : String,
 ) -> BgJobSnapshot? {
-  self.jobs.get(id).map(job => job.to_snapshot())
+  self.jobs.get(id).map(job => job.to_snapshot(self.persistent_logs))
+}
+
+///|
+/// Snapshot every job, oldest first. The turn loop reads it to surface still-
+/// pending jobs at a step boundary; the `agent` package's job tests observe
+/// runtime state through it.
+pub fn BgJobRuntime::list(self : BgJobRuntime) -> Array[BgJobSnapshot] {
+  [
+    for _, job in self.jobs => job.to_snapshot(self.persistent_logs)
+  ]
 }
 
 ///|
@@ -476,42 +644,68 @@ pub async fn BgJobRuntime::read_output(
   self : BgJobRuntime,
   id : String,
 ) -> String? {
-  match self.jobs.get(id) {
-    Some(job) => Some(job.exec.read_all())
-    None => None
-  }
+  guard self.jobs.get(id) is Some(job) else { return None }
+  Some(job.exec.read_all())
 }
 
 ///|
 /// The last `n` characters of one job's output — a bounded window onto recent
-/// output — or `None` for an unknown id. Used by `shell_output` so a poll cannot
+/// output — or `None` for an unknown id. Used by `job_output` so a poll cannot
 /// flood the conversation with a large job's full log.
 pub async fn BgJobRuntime::read_output_tail(
   self : BgJobRuntime,
   id : String,
-  n : Int,
+  n : Int32,
 ) -> String? {
-  match self.jobs.get(id) {
-    Some(job) => Some(job.exec.read_tail(n))
-    None => None
-  }
+  guard self.jobs.get(id) is Some(job) else { return None }
+  Some(job.exec.read_tail(n))
 }
 
 ///|
-/// Await the job reaching a terminal status, up to `timeout_ms`. Returns `true`
-/// once terminal, `false` on deadline or an unknown id. Retained for bounded
-/// runtime callers; agent turns use `wait_any`, which also waits for completion
-/// publication, while `job_output` only reads available output.
-pub async fn BgJobRuntime::wait_exit(
+/// Character budget shared by the background display and job_output paging.
+pub const JobOutputWindow : Int32 = 12000
+
+///|
+/// Rewritten tail and whether retained text was clipped or dropped from a
+/// memory-only job. Absent for unknown jobs and jobs with no display rules.
+pub fn BgJobRuntime::rewritten_output_tail(
   self : BgJobRuntime,
   id : String,
-  timeout_ms : Int,
-) -> Bool {
-  match self.jobs.get(id) {
-    Some(job) =>
-      @async.with_timeout_opt(timeout_ms, () => job.exec.wait()) is Some(_)
-    None => false
+) -> @shell_exec.DisplayTailSnapshot? {
+  guard self.jobs.get(id) is Some(job) && job.display_tail is Some(view) else {
+    return None
   }
+  let tail = view.snapshot()
+  Some({
+    text: tail.text,
+    truncated: tail.truncated ||
+    (job.exec.spill_path() is None && job.exec.over_inline_cap()),
+  })
+}
+
+///|
+/// Whether `id` has been asked to stop, for any reason, as of now: set
+/// synchronously with the request, before the process has wound down.
+/// `false` for an unknown id.
+pub fn BgJobRuntime::stop_requested(self : BgJobRuntime, id : String) -> Bool {
+  self.jobs.get(id) is Some(job) && job.exec.stop_cause() is Some(_)
+}
+
+///|
+/// Ask a running job to stop and return without waiting for it to end:
+/// for a caller inside another job's finish sequence, which shutdown runs
+/// before it reaches this job's. Idempotent; an unknown id returns `false`.
+pub async fn BgJobRuntime::request_stop(
+  self : BgJobRuntime,
+  id : String,
+) -> Bool {
+  guard self.jobs.get(id) is Some(job) else { return false }
+  if bg_status(job.exec.status()) is Running && !job.requested_stop {
+    job.requested_stop = true
+    job.exec.request_stop()
+    self.publish(id, Updated)
+  }
+  true
 }
 
 ///|
@@ -519,7 +713,9 @@ pub async fn BgJobRuntime::wait_exit(
 /// already-terminal known job returns `true`; an unknown id returns `false`.
 pub async fn BgJobRuntime::stop(self : BgJobRuntime, id : String) -> Bool {
   guard self.jobs.get(id) is Some(job) else { return false }
-  let _ = job.exec.stop()
+  ignore(self.request_stop(id))
+  job.exec.wait()
+  self.wait_any([id])
   true
 }
 
@@ -531,7 +727,7 @@ pub async fn BgJobRuntime::stop(self : BgJobRuntime, id : String) -> Bool {
 async fn poll_until_terminal(
   rt : BgJobRuntime,
   id : String,
-  ticks? : Int = 200,
+  ticks~ : Int32 = 200,
 ) -> BgJobSnapshot {
   for _ in 0..<ticks {
     if rt.snapshot(id) is Some(snap) && !(snap.status is Running) {
@@ -602,8 +798,13 @@ async test "stop terminates a running job" {
 ///|
 #cfg(not(platform="windows"))
 async test "a large-output job spills; snapshot previews, read_output is full" {
+  let directory = @fs.tmpdir(prefix="bg-job-test-")
+  defer @fs.remove(directory, recursive=true)
   @async.with_task_group(group => {
-    let rt = BgJobRuntime::BgJobRuntime(AgentTaskScope(group), spill_dir="/tmp")
+    let rt = BgJobRuntime::BgJobRuntime(
+      AgentTaskScope(group),
+      spill_dir=directory,
+    )
     let id = rt.start(
       program="sh",
       args=["-c", "seq 1 5000"],
@@ -626,7 +827,7 @@ async test "a large-output job spills; snapshot previews, read_output is full" {
 #cfg(not(platform="windows"))
 async test "adopt registers an already-running execution as a job" {
   @async.with_task_group(group => {
-    let scope : @agent_runtime.AgentTaskScope[Unit] = AgentTaskScope(group)
+    let scope : @agent_runtime.AgentTaskScope = AgentTaskScope(group)
     let rt = BgJobRuntime::BgJobRuntime(scope)
     let exec = @shell_exec.ShellExecution::start(scope, program="sleep", args=[
       "30",
@@ -644,7 +845,7 @@ async test "adopt registers an already-running execution as a job" {
 #cfg(not(platform="windows"))
 async test "an adopted job runs terminal cleanup once when stopped" {
   @async.with_task_group(group => {
-    let scope : @agent_runtime.AgentTaskScope[Unit] = AgentTaskScope(group)
+    let scope : @agent_runtime.AgentTaskScope = AgentTaskScope(group)
     let rt = BgJobRuntime::BgJobRuntime(scope)
     let exec = @shell_exec.ShellExecution::start(scope, program="sleep", args=[
       "30",
@@ -680,6 +881,44 @@ async test "job snapshots do not alias launcher rewrite arrays" {
     first.output_rewrites.push(("snapshot", "mutation"))
     let second = rt.snapshot(id).unwrap()
     assert_eq(second.output_rewrites, [("temporary", "source")])
+  })
+}
+
+///|
+#cfg(not(platform="windows"))
+async test "failed display replay stops the process before publishing an adoption" {
+  @async.with_timeout(10000, () => {
+    @async.with_task_group(group => {
+      let dir = @fs.tmpdir(prefix="openseek-failed-display-")
+      defer @fs.remove(dir, recursive=true)
+      let rt = BgJobRuntime(AgentTaskScope(group), spill_dir=dir)
+      let (input, release) = @process.write_to_process()
+      defer input.close()
+      defer release.close()
+      let path = dir + "/early"
+      let exec = @shell_exec.ShellExecution::start(
+        AgentTaskScope(group),
+        program="/bin/sh",
+        args=["-c", "printf ready; exec cat"],
+        stdin=Shared(input),
+        inline_cap=1,
+        spill_path=path,
+      )
+      while exec.size() < 5 {
+        @async.sleep(10)
+      }
+      @fs.remove(path)
+      try
+        rt.adopt(exec, command="gate", output_rewrites=[("ready", "ok")])
+      catch {
+        _ => assert_true(rt.list().is_empty())
+      } noraise {
+        _ => fail("expected missing spill file to fail the adoption")
+      }
+      // The gate is still held open: only the failed adoption could stop it.
+      exec.wait()
+      assert_true(exec.stop_cause() is Some(Requested))
+    })
   })
 }
 
@@ -721,15 +960,27 @@ async test "snapshot, read_output, and stop handle unknown ids" {
 
 ///|
 #cfg(not(platform="windows"))
+#skip("flaky: moonbitlang/async 0.22.x raises EAGAIN on a spurious process-read wake-up; unskip after bumping to a release with moonbitlang/async#634")
 async test "start allocates one id per job (id matches its spill file)" {
+  let directory = @fs.tmpdir(prefix="bg-job-test-")
+  defer @fs.remove(directory, recursive=true)
   @async.with_task_group(group => {
-    let rt = BgJobRuntime::BgJobRuntime(AgentTaskScope(group), spill_dir="/tmp")
-    // The first started job is bg-1 (not bg-2): start must not reserve an id for
-    // the spill path and then allocate a second one for the registry entry.
+    let rt = BgJobRuntime::BgJobRuntime(
+      AgentTaskScope(group),
+      spill_dir=directory,
+    )
     let a = rt.start(program="sh", args=["-c", "printf a"], command="a")
-    assert_true(a == "bg-1")
+    assert_eq(a.length(), 22)
+    assert_eq(
+      poll_until_terminal(rt, a).output_file,
+      Some("\{directory}/\{@protocol.job_storage_name(a)}.out"),
+    )
     let b = rt.start(program="sh", args=["-c", "printf b"], command="b")
-    assert_true(b == "bg-2")
+    assert_true(a != b)
+    assert_eq(
+      poll_until_terminal(rt, b).output_file,
+      Some("\{directory}/\{@protocol.job_storage_name(b)}.out"),
+    )
   })
 }
 
@@ -800,6 +1051,7 @@ async test "the reaper kills a background job that outlives the time cap" {
 
 ///|
 #cfg(not(platform="windows"))
+#skip("flaky: moonbitlang/async 0.22.x raises EAGAIN on a spurious process-read wake-up; unskip after bumping to a release with moonbitlang/async#634")
 async test "an adopted job keeps its original wall-clock deadline" {
   @async.with_task_group(group => {
     let rt = BgJobRuntime::BgJobRuntime(
@@ -836,4 +1088,31 @@ async test "a requested stop is not blamed on the reaper" {
 }
 
 ///|
-pub extend BgJobStatus with Eq::{equal, not_equal}
+/// Reserve durable storage lazily at the first execution, after the turn's
+/// first durable append. A failed serve setup therefore leaves no fake session.
+async fn BgJobRuntime::prepare_output(self : BgJobRuntime) -> Unit {
+  if self.output_prepared {
+    return
+  }
+  self.prepare_lock.acquire()
+  defer self.prepare_lock.release()
+  if self.output_prepared {
+    return
+  }
+  if self.prepare_output_dir is Some(prepare) {
+    let directory = prepare()
+    guard artifact_basename(directory) == self.generation else {
+      fail("job artifact preparation changed runtime identity")
+    }
+    self.spill_dir = Some(directory)
+  }
+  self.output_prepared = true
+}
+
+///|
+/// Prepare the job-owned output directory for durable auxiliary results.
+/// Memory-only runtimes have no directory; their results remain in snapshots.
+pub async fn BgJobRuntime::output_directory(self : BgJobRuntime) -> String? {
+  self.prepare_output()
+  self.spill_dir
+}

@@ -1,5 +1,5 @@
 ///|
-async fn tool_batch_test_server(group : @async.TaskGroup[Unit]) -> String? {
+async fn tool_batch_test_server(group : @async.TaskGroup) -> String? {
   let mut requests = 0
   serve_chat_completions(
     group,
@@ -14,7 +14,7 @@ async fn tool_batch_test_server(group : @async.TaskGroup[Unit]) -> String? {
       if requests == 1 {
         assert_true(request_body.contains("\"name\":\"first_test\""))
         assert_true(request_body.contains("\"name\":\"second_test\""))
-        conn.write(
+        conn.text.write(
           (
             #|data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_first","type":"function","function":{"name":"first_test","arguments":"{}"}},{"index":1,"id":"call_second","type":"function","function":{"name":"second_test","arguments":"{}"}}]}}]}
             #|
@@ -24,7 +24,7 @@ async fn tool_batch_test_server(group : @async.TaskGroup[Unit]) -> String? {
       } else {
         assert_true(request_body.contains("first-result"))
         assert_true(request_body.contains("second-result"))
-        conn.write(
+        conn.text.write(
           (
             #|data: {"choices":[{"delta":{"content":"done"}}]}
             #|
@@ -32,7 +32,7 @@ async fn tool_batch_test_server(group : @async.TaskGroup[Unit]) -> String? {
           ),
         )
       }
-      conn.write("data: [DONE]\n\n")
+      conn.text.write("data: [DONE]\n\n")
     },
   )
 }
@@ -75,7 +75,7 @@ async test "agent executes each normal tool call in a response batch" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="run both tools",
+      content=Content([Text("run both tools")]),
       append_item=(session, item) => session.append(item),
       max_steps=2,
       api_url=url,
@@ -94,12 +94,12 @@ async test "agent executes each normal tool call in a response batch" {
       fail("expected first tool result")
     }
     assert_eq(first_result.tool_call_id(), "call_first")
-    assert_eq(first_result.content(), "first-result")
+    assert_eq(first_result.content().text(), "first-result")
     guard events[3].item() is Tool(second_result) else {
       fail("expected second tool result")
     }
     assert_eq(second_result.tool_call_id(), "call_second")
-    assert_eq(second_result.content(), "second-result")
+    assert_eq(second_result.content().text(), "second-result")
     guard events[4].item() is Assistant(final_response) else {
       fail("expected durable final response")
     }
@@ -115,7 +115,7 @@ async test "agent executes each normal tool call in a response batch" {
 /// A stand-in that answers every request with a single `tool_name` call
 /// (id `call_id`), after checking the request advertised that tool.
 async fn one_tool_call_server(
-  group : @async.TaskGroup[Unit],
+  group : @async.TaskGroup,
   skip_message : String,
   tool_name~ : String,
   call_id~ : String,
@@ -129,10 +129,10 @@ async fn one_tool_call_server(
     conn.send_response(200, "OK", extra_headers={
       "Content-Type": "text/event-stream",
     })
-    conn.write(
+    conn.text.write(
       "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"\{call_id}\",\"type\":\"function\",\"function\":{\"name\":\"\{tool_name}\",\"arguments\":\"{}\"}}]}}]}\n\n",
     )
-    conn.write("data: [DONE]\n\n")
+    conn.text.write("data: [DONE]\n\n")
   })
 }
 
@@ -168,7 +168,7 @@ async test "max-step exhaustion preserves continued session state" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session~,
-      task="run one tool then exhaust",
+      content=Content([Text("run one tool then exhaust")]),
       append_item=(session, item) => session.append(item),
       max_steps=1,
       api_url=url,
@@ -185,11 +185,8 @@ async test "max-step exhaustion preserves continued session state" {
       fail("expected tool result")
     }
     assert_eq(tool_result.tool_call_id(), "call_continue")
-    assert_eq(tool_result.content(), "continue-result")
-    guard events[3].item() is Terminal(Failed(message)) else {
-      fail("expected exhausted terminal")
-    }
-    assert_eq(message, "max steps exhausted")
+    assert_eq(tool_result.content().text(), "continue-result")
+    assert_true(events[3].item() is Terminal(MaxStepsExhausted))
   }
 }
 
@@ -227,7 +224,7 @@ async test "agent failure terminal uses the latest persisted session" {
       api_key="test-key",
       model=Deepseek(V4Flash),
       session=initial,
-      task="run the append failure tool",
+      content=Content([Text("run the append failure tool")]),
       append_item=(session, item) => {
         assert_eq(session.events().length(), persisted.events().length())
         if item is Tool(_) && !rejected_tool_result {

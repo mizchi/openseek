@@ -84,17 +84,25 @@ test('public locations render an accessible lazy tree, snippets, and decorated p
     );
     await expect(dialog.locator(groupRow)).toHaveCount(3);
 
+    // Explicitly supplied results replace the existing Peek at this anchor.
+    await control(page, 'show_code');
+    await expect(dialog).toBeVisible();
+    await expect(tree).toHaveAttribute('aria-label', 'Found 6 results in 3 files');
+
     const remoteGroup = group(tree, 0);
     const sourceGroup = group(tree, 1);
     const otherGroup = group(tree, 2);
     await expect(remoteGroup).toHaveAttribute('aria-expanded', 'false');
     await expect(remoteGroup).toHaveAttribute(
       'aria-label',
-      '2 results in remote.mbt, full path /workspace/lib',
+      '2 results in remote.mbt',
     );
     await expect(sourceGroup).toHaveAttribute('aria-expanded', 'true');
     await expect(sourceGroup).toContainText('source.mbt');
-    await expect(sourceGroup).toContainText('/workspace/src');
+    await expect(sourceGroup.locator('.moonbit-viewer-reference-results-file-parent')).toHaveText('src');
+    await expect(sourceGroup).toHaveAttribute('title', 'src/source.mbt');
+    await expect(remoteGroup).toHaveAttribute('title', 'remote.mbt');
+    await expect(remoteGroup.locator('.moonbit-viewer-reference-results-file-parent')).toHaveText('');
     await expect(sourceGroup).toContainText('3');
     await expect(otherGroup).toHaveAttribute('aria-expanded', 'false');
 
@@ -202,7 +210,7 @@ test('Enter uses Current and Ctrl+Enter uses Side before closing Peek', async ({
       .poll(async () => (await state(page)).openModes)
       .toEqual(['Current']);
     expect((await state(page)).openUris[0]).toContain(
-      '/workspace/lib/remote.mbt',
+      '/workspace/remote.mbt',
     );
     expect((await state(page)).openLines).toEqual([1]);
     expect((await state(page)).openColumns).toEqual([8]);
@@ -223,5 +231,43 @@ test('Enter uses Current and Ctrl+Enter uses Side before closing Peek', async ({
     expect((await state(page)).openColumns).toEqual([1]);
   } finally {
     reporter.dispose();
+  }
+});
+
+
+test('test references are last and collapsed, with keyboard reveal and navigation', async ({ page }, testInfo) => {
+  const reporter = await mountPeekReferencesFixture(page, testInfo);
+  try {
+    await control(page, 'show_mixed_tests');
+    const tree = treeIn(page);
+    const tests = tree.locator('[data-reference-row-kind="tests"]');
+    await expect(tests).toHaveText('▶Tests2');
+    await expect(tests).toHaveAttribute('aria-expanded', 'false');
+    await expect(reference(tree, 0)).toBeVisible();
+    await expect(reference(tree, 2)).toBeHidden();
+    await expect(tree).toHaveAttribute('aria-label', 'Found 3 results in 2 files');
+    await page.locator(codePeek).screenshot({ path: testInfo.outputPath('test-references-collapsed.png') });
+    await tests.focus();
+    await page.keyboard.press('ArrowRight');
+    await expect(tests).toHaveAttribute('aria-expanded', 'true');
+    await page.keyboard.press('ArrowRight');
+    await expect(group(tree, 1)).toBeFocused();
+    await page.keyboard.press('ArrowRight');
+    await expect(reference(tree, 1)).toBeVisible();
+    await page.keyboard.press('ArrowRight');
+    await expect(reference(tree, 1)).toBeFocused();
+    await page.keyboard.press('Enter');
+    await expect(page.locator(codePeek)).toHaveCount(0);
+    await expect.poll(async () => (await state(page)).openLines.at(-1)).toBe(1);
+    await control(page, 'show_only_tests');
+    await expect(tests).toHaveAttribute('aria-expanded', 'false');
+    await expect(reference(tree, 0)).toBeHidden();
+    await tests.click();
+    await expect(reference(tree, 0)).toBeVisible();
+    await reference(tree, 0).dblclick();
+    await expect(page.locator(codePeek)).toHaveCount(0);
+    await expect.poll(async () => (await state(page)).position).toEqual([3, 1]);
+  } finally {
+    await reporter.dispose();
   }
 });

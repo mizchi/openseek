@@ -9,16 +9,17 @@
 ///|
 /// One registry row of `worktree.list` / `worktree.changed`, reduced to
 /// what the sidebar and file root projection read: the name (the glyph's
-/// tooltip), the distinct OpenSeek/Codex owner ids, its concrete checkout
-/// path, and whether that checkout still exists on disk.
+/// tooltip), the OpenSeek conversations bound to it or its Codex owner, its
+/// concrete checkout path, and whether that checkout still exists on disk.
+#derive(Eq)
 priv struct WorktreeRow {
   name : String
-  session : String?
+  sessions : Array[String]
   codex_thread : String?
   // The host's concrete checkout root, already bound to its device channel.
   path : @common.Uri?
   present : Bool
-} derive(Eq)
+}
 
 ///|
 /// One project's worktree rows, keyed by the registry path the host also
@@ -26,41 +27,48 @@ priv struct WorktreeRow {
 /// were applied under — the staleness fence is per project, so a
 /// broadcast for one project can never discard another's still-current
 /// list reply.
+#derive(Eq)
 priv struct ProjectWorktrees {
   project : @common.Uri
   rows : Array[WorktreeRow]
-  generation : Int
-} derive(Eq)
+  generation : Int32
+}
 
 ///|
 /// The archive-discard confirmation: the host refused to archive because
 /// the conversation's worktree holds uncommitted changes; confirming
 /// retries the archive with force. The structured refusal names the worktree
 /// and carries a bounded path preview without exposing arbitrary host errors.
+#derive(Eq)
 priv struct ArchiveConfirm {
   channel : @interop.ChannelId
   session : String
   refusal : @protocol.ArchiveNeedsForceReply
-} derive(Eq)
+}
 
 ///|
 fn fetch_worktrees(
   dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
   workspace : @common.Uri,
-  connection_generation : Int,
-  request_generation : Int,
+  connection_generation : Int32,
+  request_generation : Int32,
 ) -> @cmd.Cmd {
   guard @resource.belongs_to(workspace, channel) else { return @cmd.none }
   let dispatch = dispatch.map((msg : DeviceMsg) => FromDevice(channel, msg))
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let reply : @protocol.WorktreesReply = @interop.bridge_request(
         channel,
         @commands.worktree_list,
         { workspace: workspace.path, },
       ) catch {
         error => {
+          // The connection banner owns transport loss; BridgeReady reloads
+          // the inventory without treating an unavailable registry as empty.
+          if @interop.bridge_connection_lost(channel, error) {
+            return
+          }
           // A failed list is not an empty registry: until a real reply arrives
           // the client cannot safely decide whether a durable conversation is
           // rooted in the project or one of its worktrees.
@@ -88,6 +96,7 @@ fn fetch_worktrees(
         ),
       )
     })
+    |> ignore
   })
 }
 
@@ -98,22 +107,20 @@ fn fetch_worktrees(
 /// settles through the ordinary start-rejection path and restores the
 /// draft.
 fn start_in_new_worktree(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
-  task : String,
-  submission_id : String,
-  selected_model : EngineModel,
-  reasoning : OpenSeekReasoning,
-  max_steps : String,
-  session : String,
+  payload : @protocol.StartPayload,
   workspace : @common.Uri,
 ) -> @cmd.Cmd {
   guard @resource.belongs_to(workspace, channel) else { return @cmd.none }
+  let session = payload.session
+  let submission_id = payload.submission_id.unwrap()
   let device_dispatch = dispatch.map((msg : DeviceMsg) => {
     FromDevice(channel, msg)
   })
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       // The whole chain holds this session's command lane, not just the
       // start: two of these started together would run independent creates,
       // and whichever reply came back first would start its run first.
@@ -138,7 +145,18 @@ fn start_in_new_worktree(
                   WorktreeSetupFailed(
                     session~,
                     submission_id~,
-                    message="Couldn’t create the worktree because the desktop host did not respond. Retry, or switch this chat to Local.",
+                    message=match locale {
+                      SimplifiedChinese =>
+                        "桌面主机未响应，无法创建工作树。请重试，或将此对话切换为本地模式。"
+                      TraditionalChinese =>
+                        "桌面主機未響應，無法建立工作樹。請重試，或將此對話切換為本地模式。"
+                      Japanese =>
+                        "デスクトップホストが応答しないため、ワークツリーを作成できません。再試行するか、このチャットをローカルに切り替えてください。"
+                      English =>
+                        "Couldn’t create the worktree because the desktop host did not respond. Retry, or switch this chat to Local."
+                      Spanish =>
+                        "No se pudo crear el worktree porque el host de escritorio no respondió. Reintenta o cambia esta conversación al modo Local."
+                    },
                   ),
                 ),
               )
@@ -153,7 +171,15 @@ fn start_in_new_worktree(
                   WorktreeSetupFailed(
                     session~,
                     submission_id~,
-                    message="Couldn’t create the worktree. " + message,
+                    message=(match locale {
+                        SimplifiedChinese => "无法创建工作树。"
+                        TraditionalChinese => "無法建立工作樹。"
+                        Japanese =>
+                          "ワークツリーを作成できません。"
+                        English => "Couldn’t create the worktree. "
+                        Spanish => "No se pudo crear el worktree. "
+                      }) +
+                      message,
                   ),
                 ),
               )
@@ -168,7 +194,18 @@ fn start_in_new_worktree(
                 WorktreeSetupFailed(
                   session~,
                   submission_id~,
-                  message="Couldn’t create the worktree because the host returned an incomplete reply. Retry, or switch this chat to Local.",
+                  message=match locale {
+                    SimplifiedChinese =>
+                      "主机返回了不完整的响应，无法创建工作树。请重试，或将此对话切换为本地模式。"
+                    TraditionalChinese =>
+                      "主機返回了不完整的響應，無法建立工作樹。請重試，或將此對話切換為本地模式。"
+                    Japanese =>
+                      "ホストからの応答が不完全なため、ワークツリーを作成できません。再試行するか、このチャットをローカルに切り替えてください。"
+                    English =>
+                      "Couldn’t create the worktree because the host returned an incomplete reply. Retry, or switch this chat to Local."
+                    Spanish =>
+                      "No se pudo crear el worktree porque el host devolvió una respuesta incompleta. Reintenta o cambia esta conversación al modo Local."
+                  },
                 ),
               ),
             )
@@ -184,18 +221,7 @@ fn start_in_new_worktree(
               WorktreeCreated(workspace~, name=reply.name, session~),
             ),
           )
-          let start = start_payload(
-            task,
-            selected_model,
-            reasoning,
-            max_steps,
-            session,
-            submission_id,
-            workspace~,
-          )
-          request_agent_start(
-            scheduler, dispatch, channel, start, session, submission_id,
-          )
+          request_agent_start(scheduler, dispatch, channel, payload)
         },
       ) catch {
         // Unreachable: the lane only ever wakes its waiters, never fails
@@ -203,6 +229,7 @@ fn start_in_new_worktree(
         _ => ()
       }
     })
+    |> ignore
   })
 }
 
@@ -235,23 +262,21 @@ fn Conversation::goal_creates_worktree(self : Conversation) -> @common.Uri? {
 /// silently run in the main checkout with the launch mode they chose quietly
 /// discarded. A goal is not a turn, but it is the first thing that pins the
 /// session's placement, so it has to establish the environment too.
-fn set_goal_in_new_worktree(
+fn send_command_in_new_worktree(
+  locale : @i18n.Locale,
   dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
-  session : String,
   workspace : @common.Uri,
-  engine_model : EngineModel,
-  reasoning : OpenSeekReasoning,
-  max_steps : String,
-  command : String,
-  text : String?,
+  payload : @protocol.SessionCommandPayload,
+  id : String,
 ) -> @cmd.Cmd {
+  let session = payload.settings.session
   guard @resource.belongs_to(workspace, channel) else { return @cmd.none }
   let device_dispatch = dispatch.map((msg : DeviceMsg) => {
     FromDevice(channel, msg)
   })
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       // The whole chain holds this session's goal lane, not just the send.
       // Two of these started together would otherwise run independent
       // creates, and whichever reply came back first would send its goal
@@ -281,11 +306,25 @@ fn set_goal_in_new_worktree(
               // settle the placement (see `Model::checkout_placement`).
               scheduler.add(
                 device_dispatch(
-                  GoalRejected(
+                  SessionCommandDelivered(
                     session~,
-                    command~,
-                    draft=text,
-                    message="Couldn’t confirm worktree creation because the desktop host did not respond. This chat may already be bound to the new worktree; the goal was not sent.",
+                    id~,
+                    command=payload.command,
+                    delivery=@engine_session.Rejected,
+                    message=Some(
+                      match locale {
+                        SimplifiedChinese =>
+                          "桌面主机未响应，无法确认工作树是否已创建。此对话可能已绑定到新工作树；目标尚未发送。"
+                        TraditionalChinese =>
+                          "桌面主機未響應，無法確認工作樹是否已建立。此對話可能已繫結到新工作樹；目標尚未傳送。"
+                        Japanese =>
+                          "デスクトップホストが応答しないため、ワークツリーの作成を確認できません。このチャットはすでに新しいワークツリーに関連付けられている可能性があります。目標は送信されていません。"
+                        English =>
+                          "Couldn’t confirm worktree creation because the desktop host did not respond. This chat may already be bound to the new worktree; the goal was not sent."
+                        Spanish =>
+                          "No se pudo confirmar la creación del worktree porque el host de escritorio no respondió. Es posible que esta conversación ya esté asociada al nuevo worktree; el objetivo no se envió."
+                      },
+                    ),
                   ),
                 ),
               )
@@ -297,11 +336,22 @@ fn set_goal_in_new_worktree(
             @protocol.WorktreeCreateError(message) => {
               scheduler.add(
                 device_dispatch(
-                  GoalRejected(
+                  SessionCommandDelivered(
                     session~,
-                    command~,
-                    draft=text,
-                    message="Couldn’t create the worktree. " + message,
+                    id~,
+                    command=payload.command,
+                    delivery=@engine_session.Rejected,
+                    message=Some(
+                      (match locale {
+                        SimplifiedChinese => "无法创建工作树。"
+                        TraditionalChinese => "無法建立工作樹。"
+                        Japanese =>
+                          "ワークツリーを作成できません。"
+                        English => "Couldn’t create the worktree. "
+                        Spanish => "No se pudo crear el worktree. "
+                      }) +
+                      message,
+                    ),
                   ),
                 ),
               )
@@ -311,11 +361,25 @@ fn set_goal_in_new_worktree(
           guard !reply.name.is_empty() else {
             scheduler.add(
               device_dispatch(
-                GoalRejected(
+                SessionCommandDelivered(
                   session~,
-                  command~,
-                  draft=text,
-                  message="Couldn’t create the worktree because the host returned an incomplete reply. The goal was not sent.",
+                  id~,
+                  command=payload.command,
+                  delivery=@engine_session.Rejected,
+                  message=Some(
+                    match locale {
+                      SimplifiedChinese =>
+                        "主机返回了不完整的响应，无法创建工作树。目标尚未发送。"
+                      TraditionalChinese =>
+                        "主機返回了不完整的響應，無法建立工作樹。目標尚未傳送。"
+                      Japanese =>
+                        "ホストからの応答が不完全なため、ワークツリーを作成できません。目標は送信されていません。"
+                      English =>
+                        "Couldn’t create the worktree because the host returned an incomplete reply. The goal was not sent."
+                      Spanish =>
+                        "No se pudo crear el worktree porque el host devolvió una respuesta incompleta. El objetivo no se envió."
+                    },
+                  ),
                 ),
               ),
             )
@@ -330,12 +394,7 @@ fn set_goal_in_new_worktree(
               WorktreeCreated(workspace~, name=reply.name, session~),
             ),
           )
-          let payload = goal_payload(
-            session, engine_model, reasoning, max_steps, workspace, text,
-          )
-          request_agent_goal(
-            scheduler, dispatch, channel, payload, session, command, text,
-          )
+          request_session_command(scheduler, dispatch, channel, payload, id)
         },
       ) catch {
         // Unreachable: the lane only ever wakes its waiters, never fails
@@ -343,6 +402,80 @@ fn set_goal_in_new_worktree(
         _ => ()
       }
     })
+    |> ignore
+  })
+}
+
+///|
+/// Run the first `!` command of a conversation whose worktree launch mode has
+/// not bound an environment yet: create and bind it first, exactly as the
+/// first prompt or goal would, then run the command in it. Running it in the
+/// workspace root instead would leave output in the conversation that makes
+/// `wants_fresh_worktree` false, quietly discarding the launch mode the user
+/// chose. A failed setup runs nothing and hands the command back.
+fn run_shell_in_new_worktree(
+  locale~ : @i18n.Locale = English,
+  dispatch : @cmd.Emit[Msg],
+  channel : @interop.ChannelId,
+  session : String,
+  workspace : @common.Uri,
+  id~ : String,
+  command~ : String,
+) -> @cmd.Cmd {
+  guard @resource.belongs_to(workspace, channel) else { return @cmd.none }
+  @cmd.custom_cmd(scheduler => {
+    @js.Promise::from_async(() => {
+      // The create holds this session's command lane, like the start and goal
+      // chains: two of them started together must not run independent creates.
+      // The session is its idempotency key, so a retry after a lost reply gets
+      // the same worktree back.
+      let created : Result[String, String] = @interop.in_ordered_lane(
+        @interop.session_command_lane(channel, session),
+        () => {
+          match
+            @interop.bridge_request(channel, @commands.worktree_create, {
+              workspace: workspace.path,
+              session: Some(session),
+              codex_thread: None,
+            }) {
+            @protocol.WorktreeCreatedReply(reply) if !reply.name.is_empty() =>
+              Ok(reply.name)
+            @protocol.WorktreeCreatedReply(_) => Err("incomplete reply")
+            @protocol.WorktreeCreateError(message) => Err(message)
+          }
+        },
+      ) catch {
+        error => Err(@interop.bridge_error_text(error))
+      }
+      match created {
+        Ok(name) => {
+          // Bind before the command runs, so the chip and the next submit
+          // both know the environment; the terminal then opens in it.
+          scheduler.add(
+            dispatch(
+              FromDevice(channel, WorktreeCreated(workspace~, name~, session~)),
+            ),
+          )
+          scheduler.add(
+            dispatch(
+              RunShellCommand(channel~, session~, id~, command~, attempt=0),
+            ),
+          )
+        }
+        Err(detail) =>
+          scheduler.add(
+            dispatch(
+              ShellNotStarted(
+                channel~,
+                session~,
+                id~,
+                message=shell_text(locale, ShellWorktreeFailed) + detail,
+              ),
+            ),
+          )
+      }
+    })
+    |> ignore
   })
 }
 
@@ -352,6 +485,7 @@ fn set_goal_in_new_worktree(
 /// conversation's real environment; the canonical rows arrive as
 /// `worktree.changed` from the commit seam.
 fn repair_worktree_cmd(
+  locale~ : @i18n.Locale = English,
   dispatch : @cmd.Emit[Msg],
   channel : @interop.ChannelId,
   workspace : String,
@@ -359,7 +493,7 @@ fn repair_worktree_cmd(
 ) -> @cmd.Cmd {
   let dispatch = dispatch.map((msg : DeviceMsg) => FromDevice(channel, msg))
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let result : @protocol.WorktreeCreateResult = @interop.bridge_request(
         channel,
         @commands.worktree_create,
@@ -369,7 +503,18 @@ fn repair_worktree_cmd(
           scheduler.add(
             dispatch(
               WorktreeFailed(
-                "Couldn’t repair the worktree because the desktop host did not respond. Retry, or archive this chat.",
+                match locale {
+                  SimplifiedChinese =>
+                    "桌面主机未响应，无法修复工作树。请重试，或归档此对话。"
+                  TraditionalChinese =>
+                    "桌面主機未響應，無法修復工作樹。請重試，或歸檔此對話。"
+                  Japanese =>
+                    "デスクトップホストが応答しないため、ワークツリーを修復できません。再試行するか、このチャットをアーカイブしてください。"
+                  English =>
+                    "Couldn’t repair the worktree because the desktop host did not respond. Retry, or archive this chat."
+                  Spanish =>
+                    "No se pudo reparar el worktree porque el host de escritorio no respondió. Reintenta o archiva esta conversación."
+                },
               ),
             ),
           )
@@ -378,10 +523,22 @@ fn repair_worktree_cmd(
       }
       if result is @protocol.WorktreeCreateError(message) {
         scheduler.add(
-          dispatch(WorktreeFailed("Couldn’t repair the worktree. " + message)),
+          dispatch(
+            WorktreeFailed(
+              (match locale {
+                SimplifiedChinese => "无法修复工作树。"
+                TraditionalChinese => "無法修復工作樹。"
+                Japanese => "ワークツリーを修復できません。"
+                English => "Couldn’t repair the worktree. "
+                Spanish => "No se pudo reparar el worktree. "
+              }) +
+              message,
+            ),
+          ),
         )
       }
     })
+    |> ignore
   })
 }
 
@@ -393,18 +550,17 @@ fn worktree_rows(
   channel : @interop.ChannelId,
   infos : Array[@protocol.WorktreeInfo],
 ) -> Array[WorktreeRow] {
-  let rows : Array[WorktreeRow] = []
-  for info in infos {
-    guard !info.name.is_empty() else { continue }
-    rows.push({
-      name: info.name,
-      session: info.session.filter(id => !id.is_empty()),
-      path: @resource.of_path(channel, info.path),
-      codex_thread: info.codex_thread.filter(id => !id.is_empty()),
-      present: info.present,
-    })
-  }
-  rows
+  [
+    for info in infos if !info.name.is_empty() => {
+      {
+        name: info.name,
+        sessions: info.sessions.filter(id => !id.is_empty()),
+        path: @resource.of_path(channel, info.path),
+        codex_thread: info.codex_thread.filter(id => !id.is_empty()),
+        present: info.present,
+      }
+    }
+  ]
 }
 
 ///|
@@ -430,7 +586,7 @@ fn DeviceState::worktree_row(
   for group in self.worktrees {
     guard group.project == project else { continue }
     for row in group.rows {
-      if row.session is Some(bound) && bound == session {
+      if row.sessions.contains(session) {
         return Some(row)
       }
     }
@@ -452,7 +608,7 @@ fn DeviceState::conversation_workspace(
   for group in self.worktrees {
     guard group.project == project else { continue }
     for row in group.rows {
-      if row.session == Some(session) {
+      if row.sessions.contains(session) {
         return Worktree(project~, name=row.name)
       }
     }
@@ -487,7 +643,7 @@ fn Model::conversation_placement(
   match conv.workspace {
     Project(root~) => {
       guard self.device_state(conv.device) is Some(dev) &&
-        dev.worktrees.iter().any(group => group.project == root) else {
+        dev.worktrees.any(group => group.project == root) else {
         return None
       }
       Some(@interop.WorkspaceRoot(root~))
@@ -497,7 +653,7 @@ fn Model::conversation_placement(
       // exposing a live placement so no file or terminal request can combine
       // that name with the project's main checkout.
       guard self.device_state(conv.device) is Some(dev) else { return None }
-      guard dev.worktrees.iter().any(group => group.project == project) else {
+      guard dev.worktrees.any(group => group.project == project) else {
         return None
       }
       guard dev.worktree_row(project, conv.session_id) is Some(row) else {
@@ -527,7 +683,7 @@ fn DeviceState::with_worktrees(
   self : DeviceState,
   project : @common.Uri,
   rows : Array[WorktreeRow],
-  generation~ : Int,
+  generation~ : Int32,
 ) -> DeviceState {
   let groups = self.worktrees.filter(group => group.project != project)
   groups.push({ project, rows, generation, })
@@ -540,7 +696,7 @@ fn DeviceState::with_worktrees(
 fn DeviceState::worktree_generation(
   self : DeviceState,
   project : @common.Uri,
-) -> Int {
+) -> Int32 {
   self.worktrees
   .iter()
   .find_first(group => group.project == project)
@@ -557,7 +713,7 @@ fn DeviceState::worktree_generation(
 fn Conversation::wants_fresh_worktree(self : Conversation) -> Bool {
   self.worktree_mode &&
   self.workspace is Project(..) &&
-  self.messages.length() == 0
+  self.messages.is_empty()
 }
 
 ///|
@@ -568,16 +724,21 @@ fn Conversation::wants_fresh_worktree(self : Conversation) -> Bool {
 /// retrying the failing create with no way back to Local.
 ///
 /// A command already sent settles it, though — that command *is* the choice
-/// being exercised. Both the start and the goal chains create the worktree
+/// being exercised. The start, goal, and `!` chains create the worktree
 /// and bind it asynchronously, and neither re-reads the mode when the reply
 /// lands, so flipping the chip during that window would not move what is in
 /// flight. It would only leave the chip disagreeing with where the
 /// conversation is being pinned.
 fn Model::can_choose_launch_mode(self : Model, conv : Conversation) -> Bool {
+  if self.device_state(conv.device) is Some(dev) &&
+    dev.is_chat_workspace(conv.project()) {
+    return false
+  }
   guard conv.workspace is Project(root~) &&
-    conv.messages.length() == 0 &&
+    conv.messages.is_empty() &&
     conv.run is NoRun(..) &&
-    conv.goal_pending is None else {
+    conv.controls.pending is None &&
+    conv.shell_commands.is_empty() else {
     return false
   }
   // The registry, not the provisional Project variant, decides whether this
@@ -602,7 +763,11 @@ fn Model::worktree_control(
   self : Model,
   conv : Conversation,
 ) -> @composer.WorktreeControl? {
-  guard conv.messages.length() == 0 else { return None }
+  guard conv.messages.is_empty() else { return None }
+  if self.device_state(conv.device) is Some(dev) &&
+    dev.is_chat_workspace(conv.project()) {
+    return None
+  }
   let choice = match conv.workspace {
     Worktree(name~, ..) => @composer.BoundWorktree(name)
     Project(_) if conv.worktree_mode => @composer.FreshWorktree
@@ -620,7 +785,7 @@ fn test_worktree_rows() -> Array[WorktreeRow] {
   [
     {
       name: "wt",
-      session: Some("desktop-wt"),
+      sessions: ["desktop-wt"],
       codex_thread: None,
       path: None,
       present: true,
@@ -630,9 +795,9 @@ fn test_worktree_rows() -> Array[WorktreeRow] {
 
 ///|
 fn test_archive_refusal(
-  worktree? : String = "wt-1",
-  dirty_paths? : Array[String] = ["desktop/lepus"],
-  dirty_path_count? : Int = 1,
+  worktree~ : String = "wt-1",
+  dirty_paths~ : Array[String] = ["desktop/lepus"],
+  dirty_path_count~ : Int32 = 1,
 ) -> @protocol.ArchiveNeedsForceReply {
   { worktree, dirty_paths, dirty_path_count, }
 }
@@ -641,9 +806,8 @@ fn test_archive_refusal(
 test "worktree commit decoder carries the workspace and its rows" {
   let row : Json = {
     "name": "wt",
-    "branch": "openseek/wt",
     "base": "main",
-    "session": "s1",
+    "sessions": ["s1"],
     "path": "/proj/.worktrees/wt",
     "present": true,
   }
@@ -661,7 +825,7 @@ test "worktree commit decoder carries the workspace and its rows" {
   assert_eq(workspace.path, "/proj")
   inspect(rows.length(), content="1")
   inspect(rows[0].name, content="wt")
-  assert_eq(rows[0].session, Some("s1"))
+  assert_eq(rows[0].sessions, ["s1"])
   assert_true(rows[0].path is Some({ path: "/proj/.worktrees/wt", .. }))
   assert_true(rows[0].present)
   // A broadcast without its workspace is structurally unusable.
@@ -694,7 +858,9 @@ test "the launch mode toggles only before the conversation begins" {
   let begun = test_model().replace_conversation({
     ..test_conversation(),
     workspace: Project(root=workspace),
-    messages: [{ kind: User("hi"), ts: None, sequence: None, }],
+    messages: [
+      { kind: User(content=Content([Text("hi")])), ts: None, sequence: None, },
+    ],
   })
   let (_, still) = update(dispatch, ToggleWorktreeMode, begun)
   assert_false(still.active().worktree_mode)
@@ -789,7 +955,10 @@ test "the launch mode stops being a choice once a placement is in flight" {
     pinned in [
       {
         ..composing,
-        goal_pending: Some({ id: "goal-1", request: Clearing, since: 0, }),
+        controls: {
+          ..composing.controls,
+          pending: Some({ id: "goal-1", request: Clearing, since: 0, }),
+        },
       },
       { ..composing, run: Starting(submission_id="s-1"), },
     ] {
@@ -844,7 +1013,7 @@ test "a worktree the registry says is bound closes the choice" {
             rows: [
               {
                 name: "wt-1",
-                session: Some("desktop-test"),
+                sessions: ["desktop-test"],
                 path: None,
                 codex_thread: None,
                 present: true,
@@ -917,7 +1086,7 @@ test "a missing checkout stays bound while rebuild and archive remain reachable"
           rows: [
             {
               name: "wt",
-              session: Some("desktop-test"),
+              sessions: ["desktop-test"],
               path: Some(worktree_root),
               codex_thread: None,
               present: true,
@@ -938,6 +1107,7 @@ test "a missing checkout stays bound while rebuild and archive remain reachable"
     session: "desktop-test",
   }
   let review_path = @pathx.Relative("src/reviewed.mbt")
+  let review_file = bound.test_file(review_path.0)
   let review_change : @fileeditor.ChangedFile = {
     path: review_path,
     original_path: None,
@@ -945,14 +1115,10 @@ test "a missing checkout stays bound while rebuild and archive remain reachable"
     worktree_status: "M",
     kind: ChangeModified,
   }
-  let review_docs : Map[@pathx.Relative, @fileeditor.Doc] = Map([])
-  review_docs[review_path] = {
+  let review_docs : Map[@common.Uri, @fileeditor.Doc] = Map([])
+  review_docs[review_file] = {
     name: "reviewed.mbt",
-    state: TabLoaded(
-      content="working",
-      absolute=@interop.ChannelId::Local.test_resource("/proj/src/reviewed.mbt"),
-      sig="7:1",
-    ),
+    state: TabLoaded(content="working", sig="7:1"),
     review: Some({
       generation: 3,
       working_generation: 3,
@@ -963,16 +1129,15 @@ test "a missing checkout stays bound while rebuild and archive remain reachable"
     stale: false,
   }
   let review_dock = @dock.open_file(
-    { ..bound.dock, owner: Some(owner), },
-    review_path,
+    bound.dock_state_for(@interop.Host(owner)),
+    review_file,
   )
   let bound = {
-    ..bound,
+    ..bound.with_dock_state_for(@interop.Host(owner), review_dock),
     right_panel_open: true,
-    dock: review_dock,
     file_panel: {
       ..bound.file_panel,
-      owner: Some(owner),
+      owner: Some(@interop.Host(owner)),
       docs: review_docs,
       changes: ChangeListReady(
         repository=true,
@@ -994,7 +1159,7 @@ test "a missing checkout stays bound while rebuild and archive remain reachable"
       [
         {
           name: "wt",
-          session: Some("desktop-test"),
+          sessions: ["desktop-test"],
           path: None,
           codex_thread: None,
           present: false,
@@ -1008,16 +1173,16 @@ test "a missing checkout stays bound while rebuild and archive remain reachable"
     gone.conversation_placement(gone.active())
     is Some(@interop.MissingWorktree(name="wt", ..)),
   )
-  assert_true(file_ctx(gone).owner == owner)
+  assert_true(file_ctx(gone).owner == @interop.Host(owner))
   assert_false(gone.file_panel.review_recovery_pending)
   assert_true(gone.file_panel.placement.is_parked())
   assert_true(
-    gone.file_panel.docs.get(review_path)
+    gone.file_panel.docs.get(review_file)
     is Some(
       {
         review: Some({ generation: 4, baseline: ReviewContent("HEAD"), .. }),
         ..
-      }
+      },
     ),
   )
   let missing_epoch = gone.file_panel.request_epoch
@@ -1030,7 +1195,7 @@ test "a missing checkout stays bound while rebuild and archive remain reachable"
       [
         {
           name: "wt",
-          session: Some("desktop-test"),
+          sessions: ["desktop-test"],
           codex_thread: None,
           path: Some(worktree_root),
           present: true,
@@ -1040,12 +1205,12 @@ test "a missing checkout stays bound while rebuild and archive remain reachable"
     ),
     gone,
   )
-  assert_true(file_ctx(restored).owner == owner)
+  assert_true(file_ctx(restored).owner == @interop.Host(owner))
   assert_false(restored.file_panel.review_recovery_pending)
   assert_false(restored.file_panel.placement.is_parked())
   assert_eq(restored.file_panel.request_epoch, missing_epoch)
   assert_true(
-    restored.file_panel.docs.get(review_path)
+    restored.file_panel.docs.get(review_file)
     is Some({ review: Some({ generation: 4, .. }), stale: true, .. }),
   )
   assert_true(
@@ -1125,7 +1290,7 @@ test "a restored workspace conversation waits for placement before using root" {
   assert_true(terminal_ctx(unresolved).placement is None)
   // Placement is a separate typed fence; preserving the real identity lets
   // open review state survive while every host-backed action remains parked.
-  assert_eq(file_ctx(unresolved).owner.session, "desktop-test")
+  assert_eq(file_ctx(unresolved).owner.session(), "desktop-test")
   let generation = unresolved.dev().worktrees_request_generation
   let (_, retrying) = update(dispatch, RetryWorktreePlacement, unresolved)
   assert_eq(retrying.dev().worktrees_request_generation, generation + 1)
@@ -1144,7 +1309,7 @@ test "a restored workspace conversation waits for placement before using root" {
     loaded.conversation_placement(loaded.active())
     is Some(@interop.WorkspaceRoot(..)),
   )
-  assert_eq(file_ctx(loaded).owner.session, "desktop-test")
+  assert_eq(file_ctx(loaded).owner.session(), "desktop-test")
 }
 
 ///|
@@ -1226,7 +1391,7 @@ test "a worktree list failure stays unresolved and ignores stale errors" {
   )
   assert_true(failed.conversation_placement(failed.active()) is None)
   assert_eq(failed.notifications.length(), 1)
-  assert_true(failed.notifications[0].message.contains("offline"))
+  assert_true(failed.notifications[0].message.text(English).contains("offline"))
   let (_, loaded) = update_dev(
     dispatch,
     WorktreesLoaded(
@@ -1272,7 +1437,7 @@ test "a broadcast for one workspace never fences a sibling's reply" {
       [
         {
           name: "wt-a",
-          session: Some("s-a"),
+          sessions: ["s-a"],
           codex_thread: None,
           path: None,
           present: true,
@@ -1288,7 +1453,7 @@ test "a broadcast for one workspace never fences a sibling's reply" {
       [
         {
           name: "wt-b",
-          session: Some("s-b"),
+          sessions: ["s-b"],
           codex_thread: None,
           path: None,
           present: true,
@@ -1406,7 +1571,7 @@ test "a failed worktree setup is an actionable toast and keeps retry eligible" {
   // that never reached `agent.start` leaves nothing waiting for a receipt.
   assert_true(repeated.active().pending_prompt is None)
   assert_eq(repeated.notifications.length(), 1)
-  assert_eq(repeated.notifications[0].message, message)
+  assert_eq(repeated.notifications[0].message.text(English), message)
   assert_eq(
     repeated.dev().worktrees_request_generation,
     rejected.dev().worktrees_request_generation,
@@ -1415,7 +1580,7 @@ test "a failed worktree setup is an actionable toast and keeps retry eligible" {
   // an agent-style transcript error. The exact prompt returns to the composer.
   assert_eq(rejected.active().task, "go")
   assert_eq(rejected.notifications.length(), 1)
-  assert_eq(rejected.notifications[0].message, message)
+  assert_eq(rejected.notifications[0].message.text(English), message)
   // The next submit re-enters the create-then-start chain instead of silently
   // running in the workspace root.
   assert_true(rejected.active().worktree_mode)
@@ -1476,6 +1641,45 @@ test "a remote removal closes this client's discard dialog" {
 }
 
 ///|
+test "every conversation bound to a shared worktree is placed in it" {
+  let dispatch = test_dispatch()
+  let workspace = @interop.ChannelId::Local.test_resource("/proj")
+  let shared : WorktreeRow = {
+    name: "wt",
+    sessions: ["desktop-test", "desktop-else"],
+    codex_thread: None,
+    path: None,
+    present: true,
+  }
+  let model = test_model()
+    .replace_conversation({
+      ..test_conversation(),
+      workspace: Worktree(project=workspace, name="wt"),
+    })
+    .with_dev(dev => {
+      ..dev,
+      projects: [workspace],
+      worktrees: [{ project: workspace, rows: [shared], generation: 1, }],
+    })
+  assert_true(
+    worktree_name_for(model.dev(), workspace, "desktop-test") is Some("wt"),
+  )
+  assert_true(
+    worktree_name_for(model.dev(), workspace, "desktop-else") is Some("wt"),
+  )
+  // A member leaving the row unbinds that conversation alone.
+  let (_, left) = update_dev(
+    dispatch,
+    WorktreesChanged([{ ..shared, sessions: ["desktop-else"], }], workspace~),
+    model,
+  )
+  assert_true(left.active().workspace is Project(_))
+  assert_true(
+    worktree_name_for(left.dev(), workspace, "desktop-else") is Some("wt"),
+  )
+}
+
+///|
 test "worktree broadcasts and reconnect snapshots update an open Codex task" {
   let dispatch = test_dispatch()
   let workspace = @interop.ChannelId::Local.test_resource("/work/project")
@@ -1494,7 +1698,7 @@ test "worktree broadcasts and reconnect snapshots update an open Codex task" {
   let rows = [
     {
       name: "wt-1",
-      session: None,
+      sessions: [],
       codex_thread: Some("codex-thread-1"),
       path: Some(worktree),
       present: true,
@@ -1690,18 +1894,20 @@ test "a dirty archive stages the discard dialog and confirm retries forced" {
 }
 
 ///|
-test "a start payload never names a worktree" {
+test "a start payload keeps launch choices without naming a worktree" {
   // Creation is the binding; the host routes a bound session's cwd through
   // its registry, so the start wire shape has no worktree field to leak.
   let workspace = @interop.ChannelId::Local.test_resource("/proj")
   let payload = start_payload(
     "go",
-    DsPro,
-    ReasoningMax,
+    Deepseek(V4Pro),
+    ThinkingMax,
     "1000",
     "desktop-wt",
     "sub-1",
     workspace~,
+    approval=ApprovalReview,
+    system_prompt="Custom instructions\n中文",
   )
   // The typed wire shape has no worktree field at all; the workspace hint
   // is the only placement the start carries.
@@ -1710,14 +1916,50 @@ test "a start payload never names a worktree" {
   )
   assert_eq(payload.workspace, Some("/proj"))
   assert_eq(payload.thinking, Some(ThinkingMax))
-  let unknown_model = start_payload(
+  assert_eq(payload.approval, Some(ApprovalReview))
+  assert_eq(payload.system_prompt, Some("Custom instructions\n中文"))
+  let kimi_model = start_payload(
     "go",
-    Other("kimi-k2.5"),
-    ReasoningMax,
+    Kimi(K27Code),
+    ThinkingMax,
     "1000",
     "desktop-kimi",
     "sub-2",
     workspace~,
+    approval=ApprovalAsk,
+    system_prompt="",
   )
-  assert_true(unknown_model.thinking is None)
+  assert_true(kimi_model.thinking is None)
+  assert_eq(kimi_model.system_prompt, Some(""))
+}
+
+///|
+/// Re-project every conversation of `channel` in `workspace` onto `dev`'s
+/// worktree registry. A conversation whose worktree disappeared falls back to
+/// the project: the checkout is gone, so every placement derived from it goes
+/// too. `forget_git` retires probes already in flight for the removed
+/// checkout; the enum transition simultaneously makes every file, LSP,
+/// terminal and launcher root re-project to the project.
+fn Model::rebind_project_conversations(
+  self : Model,
+  channel : @interop.ChannelId,
+  workspace : @common.Uri,
+  dev : DeviceState,
+  fence~ : Int32,
+) -> Array[Conversation] {
+  self.conversations.map(conv => {
+    guard conv.device == channel && conv.project() == workspace else {
+      return conv
+    }
+    let placement = dev.conversation_workspace(
+      workspace,
+      conv.session_id,
+      conv.workspace,
+    )
+    if conv.workspace is Worktree(..) && placement is Project(..) {
+      { ..conv.forget_git(fence~), workspace: placement, }
+    } else {
+      { ..conv, workspace: placement, }
+    }
+  })
 }

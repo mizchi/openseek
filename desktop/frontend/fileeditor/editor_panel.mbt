@@ -60,7 +60,10 @@ const DiagnosticsOwner = "moon-lsp"
 const DefaultEditorFontFamily = "ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, \"Liberation Mono\", \"Courier New\", monospace"
 
 ///|
-const DefaultEditorFontSize : Double = 13.0
+/// Startup fallback before `apply_app_font_size` supplies the actual CSS size.
+/// Keep in sync with the root default `--font-size-base` in
+/// `desktop/styles/tokens.css`, not the Viewer's independent library defaults.
+const DefaultEditorFontSize : Double = 15.0
 
 ///|
 /// The viewer's imperative state — the attached widget, its services, and the
@@ -75,10 +78,18 @@ priv struct ViewerHost {
   // batched behind a mount request whose after-render tick precedes the async
   // reply, so by the time a document arrives the viewer exists.
   mut viewer : @viewer.Viewer?
+  // The stable source host lives for the app's lifetime. Observe its box so
+  // CSS drawer animations keep the code viewport measured through the final
+  // frame, just as the Markdown and diff widgets observe their own hosts.
+  mut _viewer_resize_observer : @common.Disposable?
   // Kept separate from the source Viewer so a Diff/Source toggle preserves
   // the source model, selection, folding, and scroll state. DiffEditor owns
   // two code kernels directly rather than wrapping public Viewers.
   mut diff_editor : @viewer.DiffEditor?
+  review_hunk_actions : Ref[ReviewHunkActionBinding?]
+  // Exact host inputs for the installed review pair. Models normalize CRLF,
+  // so model text cannot identify the original input across async updates.
+  mut review_diff_inputs : (String, String)?
   // Rich Markdown is a separate public surface, never a presentation branch
   // inside the code Viewer. It shares product services but owns its own model
   // and view-state lifetime.
@@ -114,34 +125,34 @@ priv struct ViewerHost {
   // Viewer's public handle API. They receive language-server diagnostics and
   // turn inline reviews into composer chips without requiring editor internals.
   mut services : DesktopViewerServices?
-  // The absolute path of the file the viewer currently shows, so a
-  // diagnostics push that arrives for a different file (or after the panel
-  // cleared its document) is dropped rather than drawn over the wrong
-  // document. `None` when the viewer shows a notice or nothing.
-  mut absolute : @common.Uri?
-  // The same file as the conversation names it — the workspace-relative path
-  // the panel read it by. A comment filed on the shown document takes this
-  // as its chip path, so the chip never has to reverse-engineer a relative
-  // name from the absolute one. `None` when the viewer shows a notice or
+  // The dock document the viewer currently shows: the key its scroll
+  // position is parked under, and the identity a diagnostics push or a
+  // review hunk bridge must match. `None` when the viewer shows a notice or
   // nothing.
-  mut relative : @pathx.Relative?
-  // The active host/workspace route for Definition/References targets and
+  mut document : @common.Uri?
+  // Whether a live file on disk backs `document`. A deleted or unreadable
+  // review file still shows its HEAD baseline under an inert model URI, so
+  // that preview takes no diagnostics and no working-side comments.
+  mut live : Bool
+  // Workspace-relative feedback applies to both Host and Cloud files.
+  mut feedback_root : @common.Uri?
+  // The active conversation/workspace route for Definition/References and
   // cross-file Peek previews. Cleared together with the document so a late
   // navigation request can never reopen a previous conversation's file.
   mut navigation : NavigationContext?
   // Monotonic model version; the viewer treats a new version as a new
   // document.
-  mut version : Int
+  mut version : Int32
   // Imperative canvas/Markdown renderers must receive theme changes through
   // their options API; CSS data attributes alone cannot repaint their pixels.
   mut theme : String
   // Desired family survives before the Viewer mounts, so startup settings and
   // a later first file open cannot race back to the editor package default.
-  mut font_family : String
+  font_family : String
   // Desired size has the same pre-mount lifetime as the family. The Viewer
   // consumes pixels as a Double and re-measures whenever this value changes.
   mut font_size : Double
-  // Each open tab's last scroll position, keyed by workspace-relative path,
+  // Each open tab's last scroll position, keyed by absolute resource URI,
   // saved as the viewer switches away and restored when the tab returns.
   // Scroll is DOM state, so it lives here beside the viewer rather than in
   // the Rabbita model.
@@ -152,7 +163,10 @@ priv struct ViewerHost {
 ///|
 let viewer_state : ViewerHost = {
   viewer: None,
+  _viewer_resize_observer: None,
   diff_editor: None,
+  review_hunk_actions: Ref(None),
+  review_diff_inputs: None,
   markdown_viewer: None,
   mbti_resource: None,
   mbti_source: None,
@@ -174,8 +188,9 @@ let viewer_state : ViewerHost = {
   point_range_highlight: None,
   search_match_highlights: None,
   services: None,
-  absolute: None,
-  relative: None,
+  document: None,
+  live: false,
+  feedback_root: None,
   navigation: None,
   version: 0,
   theme: "light",
@@ -273,37 +288,58 @@ fn layout_active_editor_surface() -> Unit {
 
 ///|
 /// Resolves feedback for the live working document. The code source Viewer is
-/// normally authoritative; when rich Markdown is selected it is detached, so
-/// the modified DiffEditor kernel becomes the working-document surface.
+/// authoritative for source presentation; rich Markdown owns its separate
+/// model. A detached source surface can still have a modified diff model.
 fn working_feedback_model(
   source_model : @model.TextModel?,
+  markdown_model : @viewer.MarkdownViewerModel?,
   diff_model : @viewer.DiffEditorModel?,
   resource : @common.Uri,
 ) -> @model.TextModel? {
   match source_model {
     Some(model) if model.uri.to_string() == resource.to_string() => Some(model)
     _ =>
-      match diff_model {
-        Some(model) if model.modified.uri.to_string() == resource.to_string() =>
-          Some(model.modified)
-        _ => None
+      match markdown_model {
+        Some(markdown) if markdown.model.uri.to_string() == resource.to_string() =>
+          Some(markdown.model)
+        _ =>
+          match diff_model {
+            Some(model) if model.modified.uri.to_string() ==
+              resource.to_string() => Some(model.modified)
+            _ => None
+          }
       }
   }
 }
 
 ///|
+/// Rendered selections provide their visible text while the source range only
+/// locates the enclosing block. Source editors still quote their exact range.
+fn working_feedback_message(
+  file : @pathx.Relative,
+  model : @model.TextModel,
+  feedback : @agent_feedback_api.AgentFeedback,
+) -> Msg {
+  EditorCommentAdded(
+    resource=ModelUri(feedback.resource.to_string()),
+    file~,
+    range=feedback.range,
+    quote=match feedback.selected_text {
+      Some(selected) if !selected.trim().is_empty() => selected
+      _ => model.get_value_in_range(feedback.range)
+    },
+    comment=feedback.text,
+    feedback_id=feedback.id,
+  )
+}
+
+///|
 /// Register syntax highlighting for the languages the panel can recognize.
-/// `.mbtx` scripts register under their own id but use the MoonBit tokenizer,
-/// so they color exactly like `.mbt` source. Files of any other type render
-/// as plain text.
+/// MoonBit source and standalone `.mbtx` scripts share a tokenizer and language
+/// services. Files of any other type render as plain text.
 fn register_tokenizers() -> Unit {
   @languages.languages.set_tokens_provider(
     "moonbit",
-    @lang_moonbit.MoonBitTokenizer(),
-  )
-  |> ignore
-  @languages.languages.set_tokens_provider(
-    "mbtx",
     @lang_moonbit.MoonBitTokenizer(),
   )
   |> ignore
@@ -358,7 +394,7 @@ fn markdown_resource_kind(name : String) -> @viewer.MarkdownResourceKind {
 /// tokenizers and hover provider register with it). A no-op if already
 /// mounted or the host element is not in the DOM yet.
 ///
-/// Mounting also wires both code-pane comment flows into the update
+/// Mounting also wires code and rendered Markdown feedback into the update
 /// loop. Working-side feedback becomes `EditorCommentAdded`; feedback filed on
 /// the original pane becomes `DiffCommentAdded` with original-revision
 /// identity. The main package turns either event into a composer chip.
@@ -371,14 +407,18 @@ fn request_viewer_mount(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
         register_tokenizers()
         register_hover_provider()
         let services = DesktopViewerServices(
-          navigation_location_opener((owner, path, range) => {
+          navigation_location_opener((owner, path, range, cloud_epoch) => {
             scheduler.add(
-              dispatch(OpenNavigationLocation(owner~, path~, range~)),
+              dispatch(
+                OpenNavigationLocation(owner~, path~, range~, cloud_epoch~),
+              ),
             )
           }),
           navigation_text_model_resolver(),
-          (owner, message) => {
-            scheduler.add(dispatch(LanguageRequestFailed(owner~, message~)))
+          (owner, message, cloud_epoch) => {
+            scheduler.add(
+              dispatch(LanguageRequestFailed(owner~, message~, cloud_epoch~)),
+            )
           },
         )
         viewer_state.services = Some(services)
@@ -387,12 +427,16 @@ fn request_viewer_mount(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
           services=services.viewer_services,
           options=@viewer.ViewerOptions(
             theme=viewer_state.theme,
-            placeholder="Select a file to view",
+            placeholder=file_placeholder(false),
             font_family=viewer_state.font_family,
             font_size=viewer_state.font_size,
           ),
         )
         viewer_state.viewer = Some(viewer)
+        viewer_state._viewer_resize_observer = @base_browser.observe_element_resize(
+          host,
+          () => if editor_surface_host_visible(ViewerHostId) { viewer.layout() },
+        )
         viewer_state.point_range_highlight = Some(
           viewer.create_decorations_collection(),
         )
@@ -417,37 +461,37 @@ fn request_viewer_mount(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
                   range,
                   projection.model.get_value_in_range(event.feedback.range),
                   event.feedback.text,
-                  ModelUri(event.feedback.resource.to_string()),
+                  feedback_model_uri(event.feedback.resource),
                   event.feedback.id,
                 ),
               ),
             )
             return
           }
-          guard viewer_state.relative is Some(file) else { return }
-          // The modified pane and code source use the same live URI. Rich
-          // Markdown detaches that source Viewer, so resolve the modified diff
-          // model as the fallback working-document owner.
+          // Chips name the file the way the conversation does, relative to
+          // the navigation root; a file outside every root takes no chip.
+          guard viewer_state.document is Some(document) &&
+            viewer_state.feedback_root is Some(root) &&
+            @resource.relative_to(document, root) is Some(file) else {
+            return
+          }
+          // Each presentation owns its model; rich Markdown detaches the code
+          // source Viewer. Resolve its model for source-location ownership.
+          let markdown_model = viewer_state.markdown_viewer.bind(editor => {
+            editor.get_model()
+          })
           let diff_model = viewer_state.diff_editor.bind(editor => {
             editor.get_model()
           })
           if working_feedback_model(
               viewer.get_model(),
+              markdown_model,
               diff_model,
               event.feedback.resource,
             )
             is Some(model) {
             scheduler.add(
-              dispatch(
-                EditorCommentAdded(
-                  resource=ModelUri(event.feedback.resource.to_string()),
-                  file~,
-                  range=event.feedback.range,
-                  quote=model.get_value_in_range(event.feedback.range),
-                  comment=event.feedback.text,
-                  feedback_id=event.feedback.id,
-                ),
-              ),
+              dispatch(working_feedback_message(file, model, event.feedback)),
             )
             return
           }
@@ -473,7 +517,7 @@ fn request_viewer_mount(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
                 modified_line_number=None,
                 quote~,
                 comment=event.feedback.text,
-                resource=ModelUri(event.feedback.resource.to_string()),
+                resource=feedback_model_uri(event.feedback.resource),
                 feedback_id=event.feedback.id,
               ),
             ),
@@ -485,7 +529,9 @@ fn request_viewer_mount(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
           // chip before this apply action. Ignore batches without user review
           // items; only the inline user's explicit action should send a prompt.
           if event.user_count > 0 {
-            scheduler.add(dispatch(ApplyAllFeedback))
+            scheduler.add(
+              dispatch(ApplyEditorFeedback(feedback_model_uri(event.resource))),
+            )
           }
         })
         |> ignore
@@ -500,7 +546,7 @@ fn request_viewer_mount(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
             services=services.viewer_services,
             options=@viewer.MarkdownViewerOptions(
               theme=viewer_state.theme,
-              placeholder="Select a Markdown file to view",
+              placeholder=file_placeholder(true),
             ),
           ),
         )
@@ -528,6 +574,11 @@ fn request_viewer_mount(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
               ReviewDiffNavigationAvailabilityChanged(navigation_available),
             ),
           )
+          publish_line_review_hunk_context(diff_editor)
+        })
+        |> ignore
+        diff_editor.on_did_change_active_hunk(_active_index => {
+          publish_line_review_hunk_context(diff_editor)
         })
         |> ignore
         viewer_state.diff_editor = Some(diff_editor)
@@ -538,25 +589,57 @@ fn request_viewer_mount(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
 }
 
 ///|
-/// Reveal the previous change through DiffEditor's existing cyclic navigation.
-/// This deliberately leaves focus where it is so toolbar clicks do not change
-/// keyboard ownership beyond the editor's own cursor update.
-fn reveal_previous_review_diff_change() -> @cmd.Cmd {
-  @cmd.custom_cmd(_scheduler => {
-    if viewer_state.diff_editor is Some(diff_editor) {
-      diff_editor.reveal_previous_change() |> ignore
+/// Skip reviewed hunks inside a file; the host owns file boundaries.
+fn navigate_line_review_change(
+  dispatch : @cmd.Emit[Msg],
+  state : State,
+  ctx : Ctx,
+  previous : Bool,
+) -> @cmd.Cmd {
+  @cmd.custom_cmd(scheduler => {
+    guard viewer_state.diff_editor is Some(editor) &&
+      editor.is_diff_up_to_date() else {
+      return
+    }
+    let change = active_review_change(state, ctx)
+    if review_editor_navigation_index(
+        state,
+        change,
+        editor,
+        Some(0),
+        Some(0),
+        previous,
+        edge=false,
+      )
+      is Some(index) {
+      reveal_review_editor_hunk(editor, index)
+    } else {
+      scheduler.add(dispatch(ReviewDiffFileBoundary(previous)))
     }
   })
 }
 
 ///|
-/// Reveal the next change through DiffEditor's existing cyclic navigation.
-fn reveal_next_review_diff_change() -> @cmd.Cmd {
-  @cmd.custom_cmd(_scheduler => {
-    if viewer_state.diff_editor is Some(diff_editor) {
-      diff_editor.reveal_next_change() |> ignore
-    }
-  })
+fn reveal_line_review_edge(state : State, ctx : Ctx, last : Bool) -> @cmd.Cmd {
+  @cmd.custom_cmd(
+    _scheduler => {
+      let change = active_review_change(state, ctx)
+      if viewer_state.diff_editor is Some(editor) &&
+        review_editor_navigation_index(
+          state,
+          change,
+          editor,
+          Some(0),
+          Some(0),
+          last,
+          edge=true,
+        )
+        is Some(index) {
+        reveal_review_editor_hunk(editor, index)
+      }
+    },
+    kind=@cmd.after_render,
+  )
 }
 
 ///|
@@ -618,20 +701,6 @@ pub fn apply_theme(theme : String) -> @cmd.Cmd {
 }
 
 ///|
-/// Retain the selected family for future mounts and update an attached Viewer
-/// through its public options API. Updating options re-measures glyph widths
-/// and recomputes wrapping before the next render.
-pub fn apply_font_family(font_family : String) -> @cmd.Cmd {
-  @cmd.custom_cmd(_scheduler => {
-    viewer_state.font_family = font_family
-    if viewer_state.viewer is Some(viewer) {
-      viewer.update_options(viewer.get_options().with_font_family(font_family))
-    }
-    refresh_diff_pane_options()
-  })
-}
-
-///|
 /// Retain the selected size for future mounts and update an attached Viewer.
 /// ViewerOptions owns the rebuild decision, including glyph measurement and
 /// wrapping changes caused by the new pixel size.
@@ -651,8 +720,8 @@ pub fn apply_font_size(font_size : Double) -> @cmd.Cmd {
 /// retained for the main update loop to interpret.
 fn diff_comment_message(
   file : @pathx.Relative,
-  original_line_number~ : Int?,
-  modified_line_number~ : Int?,
+  original_line_number~ : Int32?,
+  modified_line_number~ : Int32?,
   quote~ : String,
   comment~ : String,
   resource? : ModelUri,
@@ -685,7 +754,7 @@ pub fn remove_editor_feedback(
       guard viewer_state.services is Some(services) else { return }
       // The string is the `to_string()` of a URI this package minted, so the
       // re-parse cannot fail; a stray unparsable string has no bubble anyway.
-      let uri = @common.Uri::parse(resource.0) catch { _ => return }
+      let uri = @common.Uri::parse(resource.uri) catch { _ => return }
       services.feedback.remove_feedback(uri, feedback_id)
     },
     kind=@cmd.after_render,
@@ -709,20 +778,16 @@ pub fn request_viewer_remeasure() -> @cmd.Cmd {
 /// path remains useful for feedback identity and display, but the distinct
 /// scheme prevents every live-checkout language selector from matching it.
 fn original_revision_model_uri(
-  owner : @interop.ConversationKey,
-  absolute : @common.Uri?,
-  relative : @pathx.Relative?,
-  fallback_name : String,
+  owner : @interop.ConversationIdentity,
+  document : @common.Uri,
 ) -> @common.Uri? {
-  let path = match (absolute, relative) {
-    (Some(absolute), _) => absolute.path
-    (None, Some(relative)) => "/" + relative.0
-    (None, None) => "/" + fallback_name
-  }
   let uri = @common.Uri::from(
     scheme=OriginalRevisionScheme,
-    authority=owner.channel.uri_authority(),
-    path~,
+    authority=match owner {
+      Host(host) => host.channel.uri_authority()
+      Cloud(..) => document.authority
+    },
+    path=document.path,
   ) catch {
     _ => return None
   }
@@ -746,6 +811,7 @@ fn dispose_diff_comparison_models(previous : @viewer.DiffEditorModel) -> Unit {
 /// this: the last complete pair stays parked behind the inactive surface until
 /// its successor is ready. Hard owner/workspace boundaries clear it here.
 fn clear_diff_comparison() -> Unit {
+  viewer_state.review_diff_inputs = None
   guard viewer_state.diff_editor is Some(diff_editor) else { return }
   let previous = diff_editor.set_model(None)
   if previous is Some(previous) {
@@ -762,26 +828,30 @@ fn clear_diff_comparison() -> Unit {
 /// source Viewer. Equal inputs retain the current pair so selection, scroll,
 /// and feedback UI survive an unchanged review refresh.
 fn show_diff_comparison(
-  owner : @interop.ConversationKey,
+  owner : @interop.ConversationIdentity,
   name : String,
   modified_uri : @common.Uri,
-  absolute : @common.Uri?,
-  relative : @pathx.Relative?,
+  document : @common.Uri,
   original_content : String,
   modified_content : String,
 ) -> Unit {
   guard viewer_state.diff_editor is Some(diff_editor) &&
     viewer_state.services is Some(services) &&
-    original_revision_model_uri(owner, absolute, relative, name)
-    is Some(original_uri) else {
+    original_revision_model_uri(owner, document) is Some(original_uri) else {
     return
+  }
+  // The HEAD side takes comments only while the document has a workspace
+  // name for their chips.
+  let commentable = match owner {
+    Host(_) => viewer_state.navigation is Some(_)
+    Cloud(..) => viewer_state.feedback_root is Some(_)
   }
   if diff_editor.get_model() is Some(current) &&
     current.original.uri.to_string() == original_uri.to_string() &&
     current.modified.uri.to_string() == modified_uri.to_string() &&
-    current.original.get_value() == original_content &&
-    current.modified.get_value() == modified_content {
-    services.feedback.set_feedback_enabled(original_uri, relative is Some(_))
+    viewer_state.review_diff_inputs ==
+    Some((original_content, modified_content)) {
+    services.feedback.set_feedback_enabled(original_uri, commentable)
     return
   }
   let current = diff_editor.get_model()
@@ -796,7 +866,7 @@ fn show_diff_comparison(
     name,
     language,
     model_version,
-    "head-v" + model_version.to_string(),
+    "head-v\{model_version}",
     original_content,
   )
   let modified_model = @model.TextModel(
@@ -804,18 +874,19 @@ fn show_diff_comparison(
     name,
     language,
     model_version,
-    "diff-v" + model_version.to_string(),
+    "diff-v\{model_version}",
     modified_content,
   )
   let previous = diff_editor.set_model(
     Some(@viewer.DiffEditorModel(original_model, modified_model)),
   )
+  viewer_state.review_diff_inputs = Some((original_content, modified_content))
   // Match VS Code's TextDiffEditor host policy: a genuinely new comparison
   // with no restored view state starts at its first raw diff mapping. The
   // equality guard above deliberately keeps Source/Diff toggles and unchanged
   // review refreshes at the reviewer's existing position.
   diff_editor.reveal_first_diff()
-  services.feedback.set_feedback_enabled(original_uri, relative is Some(_))
+  services.feedback.set_feedback_enabled(original_uri, commentable)
   if previous is Some(previous) {
     dispose_diff_comparison_models(previous)
   }
@@ -823,15 +894,22 @@ fn show_diff_comparison(
 
 ///|
 fn history_revision_model_uri(
-  owner : @interop.ConversationKey,
+  owner : @interop.ConversationIdentity,
   revision : String,
   side : String,
   path : @pathx.Relative,
 ) -> @common.Uri? {
   let uri = @common.Uri::from(
     scheme=HistoryRevisionScheme,
-    authority=owner.channel.uri_authority(),
-    path="/\{revision}/\{side}/\{path.0}",
+    authority=match owner {
+      Host(host) => host.channel.uri_authority()
+      Cloud(..) => "cloud"
+    },
+    path=match owner {
+      Host(_) => "/\{revision}/\{side}/\{path.0}"
+      Cloud(account~, session~) =>
+        "/\{account}/\{session}/\{revision}/\{side}/\{path.0}"
+    },
   ) catch {
     _ => return None
   }
@@ -843,7 +921,7 @@ fn history_revision_model_uri(
 /// model represents the working tree, so feedback, quick diff, diagnostics,
 /// and language navigation stay disabled on both sides.
 fn show_history_diff_in_viewer(
-  owner : @interop.ConversationKey,
+  owner : @interop.ConversationIdentity,
   diff : @dock.GitHistoryDiff,
   original_content : String,
   modified_content : String,
@@ -853,6 +931,7 @@ fn show_history_diff_in_viewer(
       viewer_state.services is Some(services) else {
       return
     }
+    viewer_state.review_diff_inputs = None
     let original_revision = diff.parent.unwrap_or("empty-tree")
     let original_path = diff.original_path.unwrap_or(diff.path)
     guard history_revision_model_uri(
@@ -888,7 +967,7 @@ fn show_history_diff_in_viewer(
       name,
       language,
       version,
-      "history-original-v" + version.to_string(),
+      "history-original-v\{version}",
       original_content,
     )
     let modified_model = @model.TextModel(
@@ -896,7 +975,7 @@ fn show_history_diff_in_viewer(
       name,
       language,
       version,
-      "history-modified-v" + version.to_string(),
+      "history-modified-v\{version}",
       modified_content,
     )
     let previous = diff_editor.set_model(
@@ -908,14 +987,14 @@ fn show_history_diff_in_viewer(
     diff_editor.reveal_first_diff()
     services.feedback.set_feedback_enabled(original_uri, false)
     services.feedback.set_feedback_enabled(modified_uri, false)
-    viewer_state.absolute = None
-    viewer_state.relative = None
+    viewer_state.document = None
+    viewer_state.live = false
     viewer_state.navigation = None
     if previous is Some(previous) {
       dispose_diff_comparison_models(previous)
     }
   })
-  @cmd.batch([show, request_viewer_remeasure()])
+  @cmd.batch([clear_office_surface(), show, request_viewer_remeasure()])
 }
 
 ///|
@@ -1058,7 +1137,12 @@ fn mount_generated_svg_viewport(
   wrapper.set_attribute("data-diagram-language", "uml")
   wrapper.set_inner_html(svg)
   host.append_child(wrapper.as_node())
-  @diagram_viewport.DiagramViewports(host, () => (), fill_container=true)
+  @diagram_viewport.DiagramViewports(
+    host,
+    () => (),
+    fill_container=true,
+    localization=viewer_localization,
+  )
 }
 
 ///|
@@ -1068,8 +1152,10 @@ fn mount_generated_svg_viewport(
 /// with the source toggle still available in the breadcrumb.
 fn show_mbti_diagram(resource : @common.Uri, source : String) -> Unit {
   let resource_key = resource.to_string()
-  if viewer_state.mbti_resource == Some(resource_key) &&
-    viewer_state.mbti_source == Some(source) {
+  if viewer_state.mbti_resource is Some(resource_shown) &&
+    resource_shown == resource_key &&
+    viewer_state.mbti_source is Some(source_shown) &&
+    source_shown == source {
     return
   }
   guard @dom.document().get_element_by_id(MbtiDiagramHostId).to_option()
@@ -1090,7 +1176,19 @@ fn show_mbti_diagram(resource : @common.Uri, source : String) -> Unit {
     None => {
       let message =
         #|<div class="mbti-diagram-error" role="status">This interface could not be rendered as a UML diagram. View the source for details.</div>
-      host.set_inner_html(message)
+      host.set_inner_html(
+        match viewer_locale() {
+          SimplifiedChinese =>
+            "<div class=\"mbti-diagram-error\" role=\"status\">无法将此接口渲染为 UML 图，请查看源码了解详情。</div>"
+          TraditionalChinese =>
+            "<div class=\"mbti-diagram-error\" role=\"status\">無法將此介面渲染為 UML 圖，請檢視原始碼瞭解詳情。</div>"
+          Japanese =>
+            "<div class=\"mbti-diagram-error\" role=\"status\">このインターフェースを UML 図として表示できません。詳細はソースを確認してください。</div>"
+          English => message
+          Spanish =>
+            "<div class=\"mbti-diagram-error\" role=\"status\">No se pudo representar esta interfaz como un diagrama UML. Consulta el código fuente para más detalles.</div>"
+        },
+      )
     }
   }
 }
@@ -1137,13 +1235,22 @@ fn show_package_graph_in_viewer(state : PackageGraphState) -> @cmd.Cmd {
       is Some(host) else {
       return
     }
-    if viewer_state.package_graph == Some(state) {
+    if viewer_state.package_graph is Some(graph_shown) && graph_shown == state {
       return
     }
     viewer_state.package_graph = Some(state)
     match state {
       PackageGraphLoading(_) =>
-        show_package_diagram_status(host, "Loading dependency graph…")
+        show_package_diagram_status(
+          host,
+          match viewer_locale() {
+            SimplifiedChinese => "正在加载依赖图…"
+            TraditionalChinese => "正在載入依賴圖…"
+            Japanese => "依存関係グラフを読み込み中…"
+            English => "Loading dependency graph…"
+            Spanish => "Cargando grafo de dependencias…"
+          },
+        )
       PackageGraphReady(_, source) =>
         match @viewer.render_package_dep_diagram_svg(source) {
           Some(svg) => {
@@ -1156,13 +1263,32 @@ fn show_package_graph_in_viewer(state : PackageGraphState) -> @cmd.Cmd {
           }
           None =>
             show_package_diagram_status(
-              host, "This dependency graph could not be rendered. View the source for details.",
+              host,
+              match viewer_locale() {
+                SimplifiedChinese =>
+                  "无法渲染此依赖图，请查看源码了解详情。"
+                TraditionalChinese =>
+                  "無法渲染此依賴圖，請檢視原始碼瞭解詳情。"
+                Japanese =>
+                  "この依存関係グラフを表示できません。詳細はソースを確認してください。"
+                English =>
+                  "This dependency graph could not be rendered. View the source for details."
+                Spanish =>
+                  "No se pudo representar este grafo de dependencias. Consulta el código fuente para más detalles."
+              },
             )
         }
       PackageGraphFailed(_, message) =>
         show_package_diagram_status(
           host,
-          "Could not load dependency graph: \{message}",
+          match viewer_locale() {
+            SimplifiedChinese => "无法加载依赖图：\{message}"
+            TraditionalChinese => "無法載入依賴圖：\{message}"
+            Japanese =>
+              "依存関係グラフを読み込めません：\{message}"
+            English => "Could not load dependency graph: \{message}"
+            Spanish => "No se pudo cargar el grafo de dependencias: \{message}"
+          },
         )
     }
   })
@@ -1199,7 +1325,7 @@ fn after_render_effect(action : () -> Unit) -> @cmd.Cmd {
 /// `range` — the bubble the chip replaced when the comment was filed.
 ///
 /// The outgoing document's scroll position is always saved under its
-/// relative path; `restore_scroll` (a tab switch or an in-place reload)
+/// absolute resource URI; `restore_scroll` (a tab switch or an in-place reload)
 /// brings the incoming document back to its saved position instead of the
 /// top — the Monaco save/restore-view-state contract around `set_model`.
 /// `review_original`, when present, is the Git HEAD baseline used by the
@@ -1210,15 +1336,17 @@ fn after_render_effect(action : () -> Unit) -> @cmd.Cmd {
 /// after-render layout pass: a sibling host may have just left `display: none`,
 /// where its child widget could only measure Monaco's 5px minimum.
 fn show_file_in_viewer(
-  owner : @interop.ConversationKey,
+  owner : @interop.ConversationIdentity,
   root~ : @common.Uri?,
+  cloud? : CloudFiles,
   name : String,
   content : String,
-  absolute? : @common.Uri,
-  relative? : @pathx.Relative,
-  range? : @common.Range? = None,
+  document~ : @common.Uri,
+  live~ : Bool,
+  feedback_enabled~ : Bool,
+  range~ : @common.Range? = None,
   annotation? : String,
-  restore_scroll? : Bool = false,
+  restore_scroll~ : Bool = false,
   review_original? : String,
   diff? : (String, String),
   search_highlights? : @grep_search.EditorHighlights,
@@ -1237,18 +1365,15 @@ fn show_file_in_viewer(
     // provider pairs it with the active navigation root. A notice document
     // (withheld binary/oversized file) has no file behind it, so its inert
     // scheme never parses as a model path and hover stays off.
-    let uri = match absolute {
-      Some(absolute) => model_uri_of(absolute)
-      None =>
-        // Deleted previews have no absolute file URI. Use the full relative
-        // path when one exists so equal basenames in different directories do
-        // not alias one Viewer model and leak its view state across tabs.
-        @common.Uri::from(
-          scheme="openseek-notice",
-          path="/" + relative.map(path => path.0).unwrap_or(name),
-        ) catch {
-          _ => return
-        }
+    let uri = if live {
+      document
+    } else {
+      // A deleted preview has no file behind it. Keep the document's full
+      // path so equal basenames in different directories do not alias one
+      // Viewer model and leak its view state across tabs.
+      @common.Uri::from(scheme="openseek-notice", path=document.path) catch {
+        _ => return
+      }
     }
     if uses_mbti_presentation(name) {
       show_mbti_diagram(uri, content)
@@ -1304,13 +1429,13 @@ fn show_file_in_viewer(
       viewer.restore_view_state(current_view_state)
     } else if !same_document {
       // Park the outgoing document's view state for its tab's return.
-      if viewer_state.relative is Some(prev) {
+      if viewer_state.document is Some(prev) {
         if code_model is Some(_) && viewer.save_view_state() is Some(view_state) {
-          viewer_state.view_states[prev.0] = view_state
+          viewer_state.view_states[prev.to_string()] = view_state
         }
         if markdown_model is Some(_) &&
           markdown_viewer.save_view_state() is Some(view_state) {
-          viewer_state.markdown_view_states[prev.0] = view_state
+          viewer_state.markdown_view_states[prev.to_string()] = view_state
         }
       }
       viewer_state.version += 1
@@ -1320,7 +1445,7 @@ fn show_file_in_viewer(
         name,
         language_id(name),
         version,
-        "v" + version.to_string(),
+        "v\{version}",
         content,
       )
       if show_markdown {
@@ -1341,8 +1466,8 @@ fn show_file_in_viewer(
           None => ()
         }
         if restore_view_state &&
-          relative is Some(rel) &&
-          viewer_state.markdown_view_states.get(rel.0) is Some(saved) {
+          viewer_state.markdown_view_states.get(document.to_string())
+          is Some(saved) {
           markdown_viewer.restore_view_state(Some(saved))
         }
       } else {
@@ -1356,8 +1481,7 @@ fn show_file_in_viewer(
         viewer.set_model(Some(text_model))
         dispose_source_model(code_model)
         let restored_code_view_state = if restore_view_state &&
-          relative is Some(rel) &&
-          viewer_state.view_states.get(rel.0) is Some(saved) {
+          viewer_state.view_states.get(document.to_string()) is Some(saved) {
           viewer.restore_view_state(Some(saved))
           true
         } else {
@@ -1381,16 +1505,17 @@ fn show_file_in_viewer(
         None => ()
       }
     }
-    // Gate incoming diagnostics to the file now on screen (a notice document,
-    // with no absolute path, takes no diagnostics). The relative name rides
-    // along for comments filed on this document (see `ViewerHost::relative`).
-    viewer_state.absolute = absolute
-    viewer_state.relative = relative
-    viewer_state.navigation = match (absolute, relative) {
-      (Some(absolute), Some(relative)) =>
-        navigation_context_for_file(owner, root, absolute, relative)
-      _ => None
-    }
+    // Gate incoming diagnostics and navigation to the file now on screen; a
+    // deleted preview or a notice document takes neither.
+    viewer_state.document = Some(document)
+    viewer_state.feedback_root = root
+    viewer_state.live = live
+    viewer_state.navigation = navigation_context_for_file(
+      owner,
+      root,
+      document,
+      cloud?,
+    )
     // Commenting (select → inline input → composer chip) is for real files;
     // a notice document has nothing behind it to comment on.
     if viewer_state.services is Some(services) {
@@ -1412,11 +1537,13 @@ fn show_file_in_viewer(
           review_original
         },
       )
-      // MarkdownViewer has no code-feedback contribution, but the same live
-      // resource may be mounted in DiffEditor's modified code kernel. Keep the
-      // resource enabled so review comments remain available there.
-      services.feedback.set_feedback_enabled(uri, absolute is Some(_))
-      if absolute is Some(_) && !show_markdown {
+      // Code, rendered Markdown, and modified diff panes share the live
+      // resource's feedback permission.
+      services.feedback.set_feedback_enabled(
+        uri,
+        live && feedback_enabled && document.scheme != "openseek-cloud-stdlib",
+      )
+      if live && !show_markdown {
         // A fresh document view starts with no bubbles (comments become
         // chips the moment they are filed, so anything lingering here is a
         // previous jump's re-display); an annotation chip's jump then
@@ -1442,9 +1569,7 @@ fn show_file_in_viewer(
     }
     match diff {
       Some((original, modified)) =>
-        show_diff_comparison(
-          owner, name, uri, absolute, relative, original, modified,
-        )
+        show_diff_comparison(owner, name, uri, document, original, modified)
       // The sibling comparison is intentionally parked when the source
       // surface is active or a replacement pair is still loading. CSS alone
       // selects the visible surface; keeping this bounded two-model cache
@@ -1485,7 +1610,7 @@ fn show_file_in_viewer(
       }
     }
   })
-  @cmd.batch([show, request_viewer_remeasure()])
+  @cmd.batch([clear_office_surface(), show, request_viewer_remeasure()])
 }
 
 ///|
@@ -1528,44 +1653,24 @@ fn should_auto_fold_top_level(text_model : @model.TextModel) -> Bool {
 
 ///|
 /// Drop the viewer's current document so it falls back to the placeholder.
-/// Used when the active conversation changes (which also invalidates every
-/// parked scroll position — they belong to the previous workspace's tabs)
+/// Used when the active conversation changes. Cloud reading positions stay
+/// with their open documents; Host checkout positions keep their old lifecycle.
 /// and when the last tab closes: the viewer is imperative state outside the
 /// model, so it would otherwise keep showing the previous document. A no-op
 /// until the viewer has been attached.
 fn clear_viewer() -> @cmd.Cmd {
-  @cmd.custom_cmd(_scheduler => {
-    viewer_state.view_states.clear()
-    viewer_state.markdown_view_states.clear()
-    if viewer_state.viewer is Some(viewer) {
-      if viewer_state.point_range_highlight is Some(highlight) {
-        highlight.clear()
-      }
-      if viewer_state.search_match_highlights is Some(highlights) {
-        highlights.clear()
-      }
-      if viewer_state.services is Some(services) &&
-        viewer.get_model() is Some(model) {
-        services.quick_diff.set_original_content(model.uri, None)
-      }
-      let previous = viewer.get_model()
-      viewer.set_model(None)
-      dispose_source_model(previous)
-    }
-    if viewer_state.markdown_viewer is Some(markdown_viewer) {
-      match markdown_viewer.set_model(None) {
-        Some(previous) => dispose_markdown_model(previous)
-        None => ()
-      }
-    }
-    viewer_state.absolute = None
-    viewer_state.relative = None
-    viewer_state.navigation = None
-    clear_mbti_diagram()
-    clear_package_graph()
+  let clear = @cmd.custom_cmd(_scheduler => {
+    detach_viewer_models()
+    viewer_state.view_states.retain((key, _) => {
+      key.has_prefix("openseek-cloud:")
+    })
+    viewer_state.markdown_view_states.retain((key, _) => {
+      key.has_prefix("openseek-cloud:")
+    })
     clear_diff_comparison()
     clear_semantic_review_editors()
   })
+  @cmd.batch([clear, clear_office_surface()])
 }
 
 ///|
@@ -1575,44 +1680,52 @@ fn clear_viewer() -> @cmd.Cmd {
 /// CSS, while the next complete comparison replaces it atomically. Its memory
 /// stays bounded to one pair and `clear_viewer` retires it at an owner boundary.
 fn clear_document() -> @cmd.Cmd {
-  @cmd.custom_cmd(_scheduler => {
-    if viewer_state.viewer is Some(viewer) {
-      if viewer_state.point_range_highlight is Some(highlight) {
-        highlight.clear()
-      }
-      if viewer_state.search_match_highlights is Some(highlights) {
-        highlights.clear()
-      }
-      if viewer_state.services is Some(services) &&
-        viewer.get_model() is Some(model) {
-        services.quick_diff.set_original_content(model.uri, None)
-      }
-      let previous = viewer.get_model()
-      viewer.set_model(None)
-      dispose_source_model(previous)
+  let clear = @cmd.custom_cmd(_scheduler => detach_viewer_models())
+  @cmd.batch([clear, clear_office_surface()])
+}
+
+///|
+/// Detach and dispose the mounted source and markdown models, clearing their
+/// highlights and the generated diagram surfaces. Cloud reading positions are
+/// parked first so they survive the disposal.
+fn detach_viewer_models() -> Unit {
+  park_cloud_view_state()
+  if viewer_state.viewer is Some(viewer) {
+    if viewer_state.point_range_highlight is Some(highlight) {
+      highlight.clear()
     }
-    if viewer_state.markdown_viewer is Some(markdown_viewer) {
-      match markdown_viewer.set_model(None) {
-        Some(previous) => dispose_markdown_model(previous)
-        None => ()
-      }
+    if viewer_state.search_match_highlights is Some(highlights) {
+      highlights.clear()
     }
-    viewer_state.absolute = None
-    viewer_state.relative = None
-    viewer_state.navigation = None
-    clear_mbti_diagram()
-    clear_package_graph()
-  })
+    if viewer_state.services is Some(services) &&
+      viewer.get_model() is Some(model) {
+      services.quick_diff.set_original_content(model.uri, None)
+    }
+    let previous = viewer.get_model()
+    viewer.set_model(None)
+    dispose_source_model(previous)
+  }
+  if viewer_state.markdown_viewer is Some(markdown_viewer) {
+    match markdown_viewer.set_model(None) {
+      Some(previous) => dispose_markdown_model(previous)
+      None => ()
+    }
+  }
+  viewer_state.document = None
+  viewer_state.live = false
+  viewer_state.navigation = None
+  clear_mbti_diagram()
+  clear_package_graph()
 }
 
 ///|
 /// Forget a closed tab's parked scroll position. Batched after the
 /// neighbor's `show_file_in_viewer` (which re-parks the outgoing document,
 /// closed tab included), so the closed tab's entry does not linger.
-fn forget_view_state(path : @pathx.Relative) -> @cmd.Cmd {
+fn forget_view_state(path : @common.Uri) -> @cmd.Cmd {
   @cmd.custom_cmd(_scheduler => {
-    viewer_state.view_states.remove(path.0)
-    viewer_state.markdown_view_states.remove(path.0)
+    viewer_state.view_states.remove(path.to_string())
+    viewer_state.markdown_view_states.remove(path.to_string())
   })
 }
 
@@ -1623,16 +1736,14 @@ fn forget_view_state(path : @pathx.Relative) -> @cmd.Cmd {
 /// model's own URI, so the viewer's marker-decoration service renders their
 /// squiggles on the document on screen.
 fn apply_diagnostics(
-  channel : @interop.ChannelId,
   absolute : @common.Uri,
   diagnostics : Array[@protocol.LspDiagnostic],
 ) -> @cmd.Cmd {
   @cmd.custom_cmd(_scheduler => {
-    if @resource.belongs_to(absolute, channel) &&
-      viewer_state.absolute is Some(current) &&
-      current == absolute &&
+    if viewer_state.live &&
+      viewer_state.document == Some(absolute) &&
       viewer_state.services is Some(services) {
-      let uri = model_uri_of(absolute)
+      let uri = absolute
       services.markers.set_diagnostics(
         DiagnosticsOwner,
         uri,
@@ -1645,17 +1756,15 @@ fn apply_diagnostics(
 
 ///|
 /// The viewer language id for a file name. MoonBit source (`.mbt`, `.mbti`,
-/// `.mbt.md`), `.mbtx` scripts, MoonBit manifests, JavaScript, JSON, and JSONL have
-/// tokenizers; everything else falls back to unhighlighted plain text. A
-/// `.mbtx` script carries its own id but shares the MoonBit tokenizer, so its
-/// top-of-file `import` block highlights exactly as MoonBit source does.
+/// `.mbt.md`, `.mbtx`), MoonBit manifests, JavaScript, JSON, and JSONL have
+/// tokenizers; everything else falls back to unhighlighted plain text.
+/// Standalone scripts use the same MoonBit language services as package source.
 fn language_id(name : String) -> String {
   let lower = name.to_lower()
   if lower == "moon.pkg" || lower == "moon.mod" {
     "moonbit-config"
-  } else if lower.has_suffix(".mbtx") {
-    "mbtx"
-  } else if lower.has_suffix(".mbt") ||
+  } else if lower.has_suffix(".mbtx") ||
+    lower.has_suffix(".mbt") ||
     lower.has_suffix(".mbti") ||
     lower.has_suffix(".mbt.md") {
     "moonbit"
@@ -1670,4 +1779,63 @@ fn language_id(name : String) -> String {
   } else {
     "plaintext"
   }
+}
+
+///|
+/// Save value-only reading positions before the mounted model is disposed.
+fn park_cloud_view_state() -> Unit {
+  guard viewer_state.document is Some(path) && path.scheme == "openseek-cloud" else {
+    return
+  }
+  if viewer_state.viewer is Some(viewer) &&
+    viewer.get_model() is Some(_) &&
+    viewer.save_view_state() is Some(position) {
+    viewer_state.view_states[path.to_string()] = position
+  }
+  if viewer_state.markdown_viewer is Some(viewer) &&
+    viewer.get_model() is Some(_) &&
+    viewer.save_view_state() is Some(position) {
+    viewer_state.markdown_view_states[path.to_string()] = position
+  }
+}
+
+///|
+fn forget_cloud_view_states(root : @common.Uri) -> @cmd.Cmd {
+  @cmd.custom_cmd(_ => {
+    let prefix = root.to_string()
+    viewer_state.view_states.retain((key, _) => !key.has_prefix(prefix))
+    viewer_state.markdown_view_states.retain((key, _) => !key.has_prefix(prefix))
+  })
+}
+
+///|
+/// Refresh read-only permission without replacing the current text model.
+pub fn sync_feedback_permission(ctx : Ctx) -> @cmd.Cmd {
+  after_render_effect(() => {
+    if viewer_state.document is Some(document) &&
+      viewer_state.services is Some(services) {
+      services.feedback.set_feedback_enabled(
+        document,
+        viewer_state.live &&
+        ctx.feedback_enabled &&
+        ctx.root().map_or(false, root => @resource.contains(root, document)),
+      )
+    }
+  })
+}
+
+///|
+/// Revision and semantic models keep their own feedback keys while routing
+/// Cloud comments through the owning workspace file and composer.
+fn feedback_model_uri(resource : @common.Uri) -> ModelUri {
+  let source = viewer_state.document.filter(document => {
+    document.scheme == "openseek-cloud" &&
+    (
+      semantic_feedback_model_projection(resource) is Some(_) ||
+      viewer_state.diff_editor
+      .bind(editor => editor.get_model())
+      .map_or(false, pair => pair.original.uri == resource)
+    )
+  })
+  ModelUri(resource.to_string(), feedback_source?=source)
 }

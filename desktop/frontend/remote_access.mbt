@@ -1,28 +1,17 @@
-// The host's relay sign-in, over the wire: `auth.status` seeds the mirror
-// at bridge time, `auth.connect`/`auth.disconnect` drive it from the
-// Settings page, and the `auth.changed` broadcast keeps it fresh (projected
-// in bridge.mbt through the same `RemoteAccess::from_status`). Desktop-window
-// ops by convention — a browser signs in with the relay directly — so every
-// call here is pinned to the `Local` channel: the section describes this
-// host's own relay registration, never a focused remote device's.
+// The native host's presentation-only remote-access mirror. Account sign-in
+// and the independent device toggle share Settings; credentials are retrieved
+// only through this window's account.session endpoint. These operations never
+// target a focused remote computer. auth.changed refreshes the status mirror.
 
 ///|
 /// Project the shared auth status used by both replies and broadcasts.
 fn RemoteAccess::from_status(
   payload : @protocol.AuthStatusPayload,
 ) -> RemoteAccess {
-  let user_login = payload.user.map(user => user.login)
-  let (device_name, device_url) = match payload.device {
-    Some(device) => (Some(device.name), Some(device.url))
-    None => (None, None)
-  }
   {
-    server_url: payload.server_url,
     connected: payload.connected,
     managed_by_env: payload.managed_by_env.unwrap_or(false),
-    user_login,
-    device_name,
-    device_url,
+    device_url: payload.device.map(device => device.url),
   }
 }
 
@@ -31,7 +20,7 @@ fn RemoteAccess::from_status(
 /// current mirror in place — `auth.changed` corrects it on the next move.
 fn fetch_remote_status(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let status = @interop.bridge_request(
         Local,
         @commands.auth_status,
@@ -43,6 +32,7 @@ fn fetch_remote_status(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
         dispatch(RemoteStatusLoaded(RemoteAccess::from_status(status))),
       )
     })
+    |> ignore
   })
 }
 
@@ -50,34 +40,71 @@ fn fetch_remote_status(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
 /// Run the loopback sign-in. The reply arrives only after the user's
 /// browser round-trip, minutes later at the worst — the section shows an
 /// in-progress state the whole while.
-fn connect_remote(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
+fn connect_remote(
+  dispatch : @cmd.Emit[Msg],
+  epoch : Int32,
+  rejected_token? : String,
+) -> @cmd.Cmd {
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
-      let status = @interop.bridge_request(
-        Local,
-        @commands.auth_connect,
-        @protocol.EmptyPayload::NoPayload,
-      ) catch {
+    @js.Promise::from_async(() => {
+      try {
+        // auth.connect reuses a stored account. Clear the rejected credential
+        // before opening sign-in, leaving a newer host account alone.
+        if rejected_token is Some(token) &&
+          @interop.bridge_request(
+            Local,
+            @commands.account_session,
+            @protocol.NoPayload,
+          ).session
+          is Some(account) &&
+          account.token == token {
+          @interop.bridge_request(
+            Local,
+            @commands.auth_disconnect,
+            @protocol.NoPayload,
+          )
+          |> ignore
+        }
+        @interop.bridge_request(
+          Local,
+          @commands.auth_connect,
+          @protocol.NoPayload,
+        )
+        |> ignore
+      } catch {
         error => {
+          // These are the existing auth.connect failure messages. Translate
+          // expected outcomes at the host boundary and keep other diagnostics.
+          let message = @interop.bridge_error_text(error)
           scheduler.add(
-            dispatch(RemoteConnectFailed(@interop.bridge_error_text(error))),
+            dispatch(
+              match message {
+                "the sign-in was cancelled" => AccountLoginCancelled(epoch)
+                "sign-in timed out waiting for the browser" =>
+                  AccountLoginTimedOut(epoch)
+                _ =>
+                  AccountLoaded(
+                    epoch,
+                    Err(Bridge(@interop.bridge_problem(error))),
+                  )
+              },
+            ),
           )
           return
         }
       }
-      scheduler.add(
-        dispatch(RemoteConnectFinished(RemoteAccess::from_status(status))),
-      )
+      scheduler.add(fetch_account(dispatch, true, epoch))
     })
+    |> ignore
   })
 }
 
 ///|
-/// Abort a waiting sign-in. The connect's own failure reply settles the
-/// section, so this only surfaces its *own* failure (a dead bridge).
-fn cancel_remote(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
+/// Abort a waiting sign-in. Retry waits for both this acknowledgement and
+/// the original connect reply so cancellation cannot affect the next attempt.
+fn cancel_remote(dispatch : @cmd.Emit[Msg], epoch : Int32) -> @cmd.Cmd {
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
+    @js.Promise::from_async(() => {
       let _ = @interop.bridge_request(
         Local,
         @commands.auth_cancel,
@@ -85,35 +112,62 @@ fn cancel_remote(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
       ) catch {
         error => {
           scheduler.add(
-            dispatch(RemoteDisconnectFailed(@interop.bridge_error_text(error))),
+            dispatch(
+              AccountCancelFailed(epoch, Bridge(@interop.bridge_problem(error))),
+            ),
           )
           return
         }
       }
+      scheduler.add(dispatch(AccountCancelFinished(epoch)))
     })
+    |> ignore
   })
 }
 
 ///|
 /// Sign out. Success comes back as the post-sign-out status.
-fn disconnect_remote(dispatch : @cmd.Emit[Msg]) -> @cmd.Cmd {
+fn disconnect_remote(dispatch : @cmd.Emit[Msg], epoch : Int32) -> @cmd.Cmd {
   @cmd.custom_cmd(scheduler => {
-    @js.async_run(() => {
-      let reply = @interop.bridge_request(
+    @js.Promise::from_async(() => {
+      let _ = @interop.bridge_request(
         Local,
         @commands.auth_disconnect,
         @protocol.EmptyPayload::NoPayload,
       ) catch {
         error => {
           scheduler.add(
-            dispatch(RemoteDisconnectFailed(@interop.bridge_error_text(error))),
+            dispatch(
+              AccountLoaded(epoch, Err(Bridge(@interop.bridge_problem(error)))),
+            ),
+          )
+          return
+        }
+      }
+      scheduler.add(dispatch(AccountLoaded(epoch, Ok(None))))
+    })
+    |> ignore
+  })
+}
+
+///|
+fn set_remote_access(dispatch : @cmd.Emit[Msg], enabled : Bool) -> @cmd.Cmd {
+  @cmd.custom_cmd(scheduler => {
+    @js.Promise::from_async(() => {
+      let status = @interop.bridge_request(Local, @commands.remote_access_set, @protocol.RemoteAccessPayload::{
+        enabled,
+      }) catch {
+        error => {
+          scheduler.add(
+            dispatch(RemoteAccessSetFailed(@interop.bridge_error_text(error))),
           )
           return
         }
       }
       scheduler.add(
-        dispatch(RemoteStatusLoaded(RemoteAccess::from_status(reply))),
+        dispatch(RemoteStatusLoaded(RemoteAccess::from_status(status))),
       )
     })
+    |> ignore
   })
 }
