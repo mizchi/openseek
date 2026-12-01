@@ -8,9 +8,8 @@ async test "package download streams to disk and reports byte progress" {
       }
       error => raise error
     }
-    // Closing the listener lets the background run_forever task leave before
-    // the task group waits for it during either success or assertion failure.
-    defer server.close()
+    // Cancel the accept loop before closing its listener.
+    group.add_defer(() => server.close())
     group.spawn_bg(no_wait=true) <| () => {
       server.run_forever(
         (_request, conn) => {
@@ -53,9 +52,8 @@ async test "package download follows HTTP 302 redirects" {
       }
       error => raise error
     }
-    // Closing the listener lets the background run_forever task leave before
-    // the task group waits for it during either success or assertion failure.
-    defer server.close()
+    // Cancel the accept loop before closing its listener.
+    group.add_defer(() => server.close())
     group.spawn_bg(no_wait=true) <| () => {
       server.run_forever(
         (request, conn) => {
@@ -113,7 +111,7 @@ async test "package download reports redirect and final response failures" {
   @async.with_timeout(5000) <| () => {
     @async.with_task_group() <| group => {
       let server = @http.Server(@socket.Addr::parse("127.0.0.1:0"))
-      defer server.close()
+      group.add_defer(() => server.close())
       let mut loop_requests = 0
       group.spawn_bg(no_wait=true) <| () => {
         server.run_forever(
