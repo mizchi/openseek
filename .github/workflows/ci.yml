@@ -2,6 +2,8 @@ name: CI
 
 on:
   pull_request:
+  push:
+    branches: [main, codex/moonbit-rc1-upstream]
 
 # Validate before merging; a newer PR head supersedes its older checks.
 concurrency:
